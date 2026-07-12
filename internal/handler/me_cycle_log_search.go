@@ -66,6 +66,23 @@ func MeCycleLogSearch(c *gin.Context) {
 
 	appDir := resolveAppDir(userID, app)
 	if appDir == "" {
+		// Cross-node: the cycle's transcript/journal/step-errors live on the
+		// scheduler PVC, not mounted on this identity replica. Rather than a
+		// misleading "app not found" 404 for a run that demonstrably exists,
+		// fall back to searching the DB-materialized run-store row (its
+		// metrics/summary blob, which IS replicated off-node). Transcripts stay
+		// node-local — the response says so. (nil → the cycle is genuinely
+		// unknown to the store, which is a real 404.)
+		if matches, capped, exists := searchRunStoreCycle(userID, app, loop, ts, q); exists {
+			ok(c, "ok", gin.H{
+				"app": app, "loop": loop, "ts": ts,
+				"q": q, "type": kind,
+				"matches": matches, "count": len(matches), "capped": capped,
+				"source": "run_store",
+				"note":   "transcript/journal live on the run's home node (not replicated off-node); searched the run's materialized summary only",
+			})
+			return
+		}
 		fail(c, http.StatusNotFound, 1404, "app not found")
 		return
 	}
@@ -173,6 +190,30 @@ func searchCycleLog(appDir, loop, ts, q, kind string) ([]searchMatch, bool) {
 		}
 	}
 	return matches, capped
+}
+
+// searchRunStoreCycle greps the DB-materialized run-store row for one cycle
+// (its metrics/summary blob) when the on-disk transcript isn't visible on this
+// replica. Returns (matches, capped, exists): exists=false means no run matches
+// the ts (a genuine 404); exists=true with a possibly-empty matches means the
+// cycle is known cross-node but its transcript is node-local. Read-only.
+func searchRunStoreCycle(userID, app, loop, ts, q string) ([]searchMatch, bool, bool) {
+	needle := strings.ToLower(q)
+	for _, r := range appRunsFor(userID, app, loop) {
+		if runTsToCycleTs(r.RunTs) != ts {
+			continue
+		}
+		matches := []searchMatch{}
+		if blob := r.Metrics; blob != "" && blob != "{}" &&
+			strings.Contains(strings.ToLower(blob), needle) {
+			matches = append(matches, searchMatch{
+				Ts: ts, Event: "summary", Field: "metrics",
+				Snippet: searchSnippet(blob, needle), Index: 0,
+			})
+		}
+		return matches, false, true
+	}
+	return nil, false, false
 }
 
 // scanCycleSearchJSONL streams a JSONL file line by line, calling fn for each

@@ -188,6 +188,20 @@ func MeCasebook(c *gin.Context) {
 	}
 	scores, metricEvo, scoredVia := casebookScoresFromExperiments(appDir, expAllow, loop != "")
 
+	// Cross-node fallback (WS-4c): the app bundle IS on this pod's disk (appDir
+	// non-empty) but the RUNTIME experiment files (data/experiments/) live on
+	// the scheduler PVC identity can't reach — so the on-disk mine came back
+	// empty. Fall back to the scheduler-materialized per-case score doc
+	// (me_docs kind app_case_scores). Local PVC read still wins when present.
+	if len(scores) == 0 {
+		if dbScores, dbEvo, dbVia := casebookScoresFromDoc(userID, app, loop); len(dbScores) > 0 {
+			scores, scoredVia = dbScores, dbVia
+			if len(metricEvo) == 0 {
+				metricEvo = dbEvo
+			}
+		}
+	}
+
 	// 2. The case roster (per-case files, then a flat single-file casebook).
 	cases := casebookRoster(appDir, scores)
 
@@ -288,6 +302,32 @@ func crossNodeCasebook(userID, app, loop string) ([]casebookCase, []casebookVers
 		if len(pts) >= 2 { // a trajectory needs at least two points (local rule)
 			evo = append(evo, casebookMetricEvolution{Metric: strings.ReplaceAll(mname, "_", " "), Points: pts})
 			scoredVia = "run_store"
+		}
+	}
+
+	// 2b. Per-case scores from the scheduler-materialized doc (WS-4c). This is
+	//     the cross-node per-case sparkline the run-store trajectory couldn't
+	//     provide — attach latest_score + score_history onto the roster, and
+	//     surface any case that exists ONLY as a scored row.
+	if dbScores, dbEvo, dbVia := casebookScoresFromDoc(userID, app, loop); len(dbScores) > 0 {
+		seen := map[string]bool{}
+		for i := range cases {
+			attachScores(&cases[i], dbScores)
+			seen[cases[i].ID] = true
+		}
+		for caseID, hist := range dbScores {
+			if seen[caseID] || len(hist) == 0 {
+				continue
+			}
+			cc := casebookCase{ID: caseID, Label: caseID}
+			attachScores(&cc, dbScores)
+			cases = append(cases, cc)
+		}
+		// Per-case scores are stronger provenance than the run-store metric
+		// series; prefer the doc's attribution when present.
+		scoredVia = dbVia
+		if len(evo) == 0 {
+			evo = dbEvo
 		}
 	}
 

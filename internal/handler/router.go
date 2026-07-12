@@ -488,6 +488,12 @@ func Register(r *gin.Engine) {
 			// half is the PUT /me/apps/:app/config + PATCH /me/loops handlers).
 			internal.POST("/app-config-override/fetch", InternalAppConfigOverrideFetch)
 			internal.POST("/app-loop-overrides/fetch", InternalAppLoopOverridesFetch)
+			// Cross-node PER-CASE casebook scores (WS-4c): the scheduler
+			// materializes the latest per-case score map into me_docs
+			// (kind app_case_scores, one row per app/loop) at cycle end, so the
+			// casebook handler can show scored cases cross-node (identity has no
+			// PVC mount → casebookScoresFromExperiments returns empty).
+			internal.POST("/app-case-scores", InternalAppCaseScoresUpsert)
 		}
 
 		// Inbound webhook for Power Automate's Outlook bridge. The

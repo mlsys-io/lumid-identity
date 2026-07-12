@@ -183,6 +183,17 @@ func toolCasebook(userID, app, loop string) (map[string]any, bool) {
 		expAllow[x] = true
 	}
 	scores, metricEvo, scoredVia := casebookScoresFromExperiments(appDir, expAllow, loop != "")
+	// Cross-node fallback (WS-4c): runtime experiment files live on the
+	// scheduler PVC; when the on-disk mine is empty, fall back to the
+	// scheduler-materialized per-case score doc (me_docs app_case_scores).
+	if len(scores) == 0 {
+		if dbScores, dbEvo, dbVia := casebookScoresFromDoc(userID, app, loop); len(dbScores) > 0 {
+			scores, scoredVia = dbScores, dbVia
+			if len(metricEvo) == 0 {
+				metricEvo = dbEvo
+			}
+		}
+	}
 	cases := casebookRoster(appDir, scores)
 	return map[string]any{
 		"app": app, "loop": loop,

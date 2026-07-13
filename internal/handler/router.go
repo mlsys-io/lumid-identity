@@ -305,6 +305,12 @@ func Register(r *gin.Engine) {
 			me.POST("/agent/chat/stream", MeAgentChatStream)
 			// Tool approval — unblocks a destructive tool pending user consent.
 			me.POST("/agent/chat/tool-approve", MeAgentToolApprove)
+			// Interview mode — human-in-the-loop escalation/audit queue an
+			// app raises mid-cycle; answered from Studio, claimed back by the
+			// app (internal endpoints below). See me_interviews.go.
+			me.GET("/interviews", MeInterviewsList)
+			me.POST("/interviews/:id/answer", MeInterviewAnswer)
+			me.POST("/interviews/answer-batch", MeInterviewAnswerBatch)
 			// Persistent "always allow" grants for destructive tools —
 			// written by tool-approve with always=true; listed/revoked here.
 			me.GET("/agent/tool-grants", MeAgentToolGrants)
@@ -494,6 +500,11 @@ func Register(r *gin.Engine) {
 			// casebook handler can show scored cases cross-node (identity has no
 			// PVC mount → casebookScoresFromExperiments returns empty).
 			internal.POST("/app-case-scores", InternalAppCaseScoresUpsert)
+			// Interview mode app-side: enqueue a question, claim answered
+			// rows, ack them once folded in. See me_interviews.go.
+			internal.POST("/interviews/enqueue", InternalInterviewEnqueue)
+			internal.POST("/interviews/claim", InternalInterviewClaim)
+			internal.POST("/interviews/ack", InternalInterviewAck)
 		}
 
 		// Inbound webhook for Power Automate's Outlook bridge. The

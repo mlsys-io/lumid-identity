@@ -29,6 +29,7 @@ var AllTables = []interface{}{
 	&MeAppSpec{},
 	&MeDoc{},
 	&MeToolApproval{},
+	&MeInterview{},
 }
 
 func AutoMigrate(db *gorm.DB) error {

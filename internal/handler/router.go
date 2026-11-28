@@ -305,6 +305,7 @@ func Register(r *gin.Engine) {
 			me.POST("/apps/:app/update", MeAppUpdate) // pull upstream updates (three-way merge)
 			me.POST("/apps/:app/fork", MeAppFork)
 			me.POST("/apps/:app/publish", MeAppPublish)
+			me.POST("/apps/new", MeAppNew) // a brand-new app from the research-app starter
 			me.POST("/apps/:app/propose", MeAppPropose)
 			// Experiments — read-only observability for experiments[]
 			// (hypothesis × variants × dataset/casebook × metric).

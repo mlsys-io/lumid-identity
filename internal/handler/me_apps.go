@@ -330,7 +330,9 @@ type pendingCard struct {
 func pendingInstallCards(userSub string, onDisk map[string]bool) []pendingCard {
 	var rows []models.MeAppIntent
 	if err := common.DB.
-		Where("user_sub = ? AND action IN ?", userSub, []string{"install", "uninstall"}).
+		// new_app: an app created in Studio (POST /me/apps/new) is installed
+		// the moment the scheduler scaffolds it, like an install.
+		Where("user_sub = ? AND action IN ?", userSub, []string{"install", "uninstall", "new_app"}).
 		Order("created_at desc").
 		Limit(400).
 		Find(&rows).Error; err != nil {
@@ -396,6 +398,10 @@ func cardsFromIntents(rows []models.MeAppIntent, onDisk map[string]bool) []pendi
 			// failure is a redundant attempt, not a broken install.
 			if installedEarlier(rows[i+1:], appName) {
 				cards = append(cards, pendingCard{name: appName, status: "ready"})
+				continue
+			}
+			// A failed create made nothing: no card (the form said why).
+			if r.Action == "new_app" {
 				continue
 			}
 			_, msg := installResultOK([]byte(r.Result))

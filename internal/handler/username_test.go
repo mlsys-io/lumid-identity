@@ -30,10 +30,36 @@ func TestCheckUsername(t *testing.T) {
 		{"x" + string(make([]byte, 0)) + "abcdefghijabcdefghijabcdefghijab", false, "", errUsernameInvalid},
 		{"good_name-1", false, "good_name-1", nil},
 	} {
-		got, err := checkUsername(c.in, c.admin)
+		got, err := checkUsername(c.in, c.admin, "someone@x.org")
 		if !errors.Is(err, c.wantErr) || got != c.want {
 			t.Errorf("checkUsername(%q, %v) = (%q, %v), want (%q, %v)", c.in, c.admin, got, err, c.want, c.wantErr)
 		}
+	}
+}
+
+// A "name=email" entry is reserved for everyone EXCEPT that email: the person who already owns the sandbox or login.
+func TestReservedForOwner(t *testing.T) {
+	t.Setenv("RESERVED_USERNAMES", "jyshen44=JYShen44@gmail.com, szyh, both=a@x.org, both=b@x.org")
+	for _, c := range []struct {
+		name, email string
+		wantErr     error
+	}{
+		{"jyshen44", "jyshen44@gmail.com", nil},
+		{"jyshen44", "stranger@gmail.com", errUsernameReserved},
+		{"szyh", "anyone@x.org", errUsernameReserved},
+		{"both", "a@x.org", errUsernameReserved}, // two owners claim it: nobody self-serves
+		{"root", "root@x.org", errUsernameReserved},
+		{"fresh", "anyone@x.org", nil},
+	} {
+		if _, err := checkUsername(c.name, false, c.email); !errors.Is(err, c.wantErr) {
+			t.Errorf("checkUsername(%q, %q) err = %v, want %v", c.name, c.email, err, c.wantErr)
+		}
+	}
+	if got := suggestUsername("jyshen44@gmail.com"); got != "jyshen44" {
+		t.Errorf("owner suggestion = %q, want jyshen44", got)
+	}
+	if got := suggestUsername("szyh@x.org"); got != "" {
+		t.Errorf("suggestion for a plain-reserved local part = %q, want empty", got)
 	}
 }
 

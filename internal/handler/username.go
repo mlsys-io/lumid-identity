@@ -35,19 +35,35 @@ var baseReserved = []string{
 	"support", "postgres", "mysql", "redis", "minio", "git", "ci", "runner", "test", "guest", "user",
 }
 
-// reservedUsernames = base list + RESERVED_USERNAMES (comma-separated; the existing host logins not yet bound to a
-// lum.id account, so a stranger cannot claim someone's login). An admin binds those with the admin endpoint.
-func reservedUsernames() map[string]bool {
-	m := map[string]bool{}
+// reservedOwners = base list + RESERVED_USERNAMES: every name that already exists somewhere (host logins on any
+// cluster, sandbox names) and is not yet a lum.id username, so a stranger cannot take someone's login or sandbox.
+// Entries are comma-separated, either "name" (nobody may choose it; an admin binds it) or "name=email" (only the
+// account with that email may choose it — the person who already owns that sandbox or login).
+// The value is the owner's lowercased email, or "" when nobody may choose it.
+func reservedOwners() map[string]string {
+	m := map[string]string{}
 	for _, n := range baseReserved {
-		m[n] = true
+		m[n] = ""
 	}
-	for _, n := range strings.Split(os.Getenv("RESERVED_USERNAMES"), ",") {
-		if n = strings.TrimSpace(strings.ToLower(n)); n != "" {
-			m[n] = true
+	for _, e := range strings.Split(os.Getenv("RESERVED_USERNAMES"), ",") {
+		name, owner, _ := strings.Cut(strings.TrimSpace(e), "=")
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "" {
+			continue
 		}
+		owner = strings.ToLower(strings.TrimSpace(owner))
+		if prev, seen := m[name]; seen && prev != owner {
+			owner = "" // two different claims on one name: nobody self-serves it, an admin decides
+		}
+		m[name] = owner
 	}
 	return m
+}
+
+// reservedFor reports whether name is reserved against the account with this email.
+func reservedFor(name, email string) bool {
+	owner, ok := reservedOwners()[name]
+	return ok && (owner == "" || owner != strings.ToLower(strings.TrimSpace(email)))
 }
 
 var (
@@ -56,20 +72,43 @@ var (
 	errUsernameTaken    = errors.New("that name is taken")
 )
 
-// checkUsername validates shape and reservation. allowReserved is for admins binding an existing host login.
-func checkUsername(name string, allowReserved bool) (string, error) {
+// checkUsername validates shape and reservation for the account with this email. allowReserved is for admins
+// binding an existing host login.
+func checkUsername(name string, allowReserved bool, email string) (string, error) {
 	n := strings.ToLower(strings.TrimSpace(name))
 	if !usernameRe.MatchString(n) {
 		return "", errUsernameInvalid
 	}
-	if !allowReserved && reservedUsernames()[n] {
+	if !allowReserved && reservedFor(n, email) {
 		return "", errUsernameReserved
 	}
 	return n, nil
 }
 
-// suggestUsername derives a valid suggestion from an email local part ("Su.Zheng+x@..." -> "suzheng").
+// usernameTaken: another account holds the name now, or held it before (old names keep pointing at their owner).
+func usernameTaken(tx *gorm.DB, name, userID string) bool {
+	var n int64
+	tx.Model(&models.User{}).Where("username = ? AND id <> ?", name, userID).Count(&n)
+	if n > 0 {
+		return true
+	}
+	tx.Model(&models.UsernameChange{}).Where("(old_name = ? OR new_name = ?) AND user_id <> ?", name, name, userID).Count(&n)
+	return n > 0
+}
+
+// suggestUsername: the name this person already owns (a reserved "name=email" entry, e.g. their sandbox), else
+// one derived from the email local part ("Su.Zheng+x@..." -> "suzheng").
 func suggestUsername(email string) string {
+	e := strings.ToLower(strings.TrimSpace(email))
+	owned := ""
+	for name, owner := range reservedOwners() {
+		if owner != "" && owner == e && (owned == "" || name < owned) {
+			owned = name
+		}
+	}
+	if owned != "" {
+		return owned
+	}
 	local := strings.ToLower(strings.SplitN(email, "@", 2)[0])
 	local = strings.SplitN(local, "+", 2)[0]
 	var b strings.Builder
@@ -85,7 +124,7 @@ func suggestUsername(email string) string {
 	if len(s) > 32 {
 		s = s[:32]
 	}
-	if len(s) < 2 || reservedUsernames()[s] {
+	if len(s) < 2 || !usernameRe.MatchString(s) || reservedFor(s, email) {
 		return "" // never suggest a name Save would refuse (e.g. "admin")
 	}
 	return s
@@ -104,13 +143,7 @@ func setUsername(userID, name, by string) (*models.User, error) {
 			out = u
 			return nil
 		}
-		var n int64
-		tx.Model(&models.User{}).Where("username = ? AND id <> ?", name, userID).Count(&n)
-		if n > 0 {
-			return errUsernameTaken
-		}
-		tx.Model(&models.UsernameChange{}).Where("(old_name = ? OR new_name = ?) AND user_id <> ?", name, name, userID).Count(&n)
-		if n > 0 {
+		if usernameTaken(tx, name, userID) {
 			return errUsernameTaken
 		}
 		old := ""
@@ -180,7 +213,12 @@ func UsernameSetHandler(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1001, "username required")
 		return
 	}
-	name, err := checkUsername(body.Username, false)
+	var me models.User
+	if err := common.DB.Where("id = ?", userID).First(&me).Error; err != nil {
+		fail(c, http.StatusNotFound, 1004, "user not found")
+		return
+	}
+	name, err := checkUsername(body.Username, false, me.Email)
 	if err != nil {
 		fail(c, http.StatusBadRequest, 1001, err.Error())
 		return
@@ -195,6 +233,30 @@ func UsernameSetHandler(c *gin.Context) {
 		return
 	}
 	ok_(c, "ok", usernameView(u))
+}
+
+// GET /api/v1/user/username/check?name=... — would Save accept this name for me? {name, ok, problem}. Lets the
+// page say "taken" while the person types instead of after Save. Same rules as PUT.
+func UsernameCheckHandler(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "auth required")
+		return
+	}
+	var me models.User
+	if err := common.DB.Where("id = ?", userID).First(&me).Error; err != nil {
+		fail(c, http.StatusNotFound, 1004, "user not found")
+		return
+	}
+	name, err := checkUsername(c.Query("name"), false, me.Email)
+	if err == nil && usernameTaken(common.DB, name, userID) {
+		err = errUsernameTaken
+	}
+	if err != nil {
+		ok_(c, "ok", gin.H{"name": strings.ToLower(strings.TrimSpace(c.Query("name"))), "ok": false, "problem": err.Error()})
+		return
+	}
+	ok_(c, "ok", gin.H{"name": name, "ok": true})
 }
 
 // GET /api/v1/admin/usernames — every person with a username: what sandbox-control and the host agents apply.
@@ -229,7 +291,12 @@ func AdminUsernameSetHandler(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1001, "username required")
 		return
 	}
-	name, err := checkUsername(body.Username, body.AllowReserved)
+	var target models.User
+	if err := common.DB.Where("id = ?", c.Param("id")).First(&target).Error; err != nil {
+		fail(c, http.StatusNotFound, 1004, "user not found")
+		return
+	}
+	name, err := checkUsername(body.Username, body.AllowReserved, target.Email)
 	if err != nil {
 		fail(c, http.StatusBadRequest, 1001, err.Error())
 		return

@@ -151,6 +151,7 @@ func Register(r *gin.Engine) {
 		// Unified username + uid (username.go): chosen on the Sandboxes page, applied on every cluster.
 		v1.GET("/user/username", UsernameGetHandler)
 		v1.PUT("/user/username", UsernameSetHandler)
+		v1.GET("/user/username/check", UsernameCheckHandler)
 		v1.GET("/user/ssh-keys", SSHKeysListHandler)
 		v1.POST("/user/ssh-keys", SSHKeysUploadHandler)
 		v1.DELETE("/user/ssh-keys/:id", SSHKeysDeleteHandler)

@@ -159,6 +159,10 @@ type llmSpend struct {
 	RunsOmitted int                 `json:"runs_omitted,omitempty"`
 }
 
+// llmAttributedSince: usage_events gained app/run_id on 2026-11-28 (#206);
+// every earlier row has app NULL. A day of margin for the ts column's zone.
+var llmAttributedSince = time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC)
+
 // llmSpent sums the caller's attributed model calls for app ("" = every app,
 // attributed rows only) since t (zero = all time). ok=false when there are
 // none: an unmetered block is left out, never written as zeros.
@@ -185,9 +189,14 @@ func llmSpent(sub, app string, since time.Time) (llmSpend, bool) {
 	} else {
 		q = q.Where("app IS NOT NULL")
 	}
-	if !since.IsZero() {
-		q = q.Where("ts >= ?", since)
+	// Rows from before app/run attribution are all NULL and can never match,
+	// so the floor is exact; it turns the read into a range on
+	// idx_usage_user_ts instead of every row the user ever wrote (1.1 s for
+	// admin on an all-time budget, with zero rows matched).
+	if since.Before(llmAttributedSince) {
+		since = llmAttributedSince
 	}
+	q = q.Where("ts >= ?", since)
 	// has_cost splits a model's rows by whether they carry a stored cost, so a
 	// group is priced by one rule (llmUSD) and the sum stays linear.
 	var groups []group

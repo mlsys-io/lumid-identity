@@ -179,6 +179,10 @@ func llmSpec(t *testing.T, sub, app, spec string) {
 func TestLLMSpentSumsAttributedCallsExcludingMeasurements(t *testing.T) {
 	sub := llmTestUser(t)
 	app, now := "llm-sum-test", time.Now().UTC()
+	// Its run-old row is attributed 72 h back; the production floor (no
+	// attributed row predates #206) would hide it.
+	defer func(f time.Time) { llmAttributedSince = f }(llmAttributedSince)
+	llmAttributedSince = time.Time{}
 	// run-a: one proxied Sonnet call ($0.25 stored) and the cycle's own count of
 	// the same call (cycle_llm, no cost) — counted once, through the proxy.
 	llmEvent(t, sub, "claude_proxy", app, "run-a", "claude-sonnet-4-6", 50_000, 10_000, 25, now.Add(-time.Hour))
@@ -379,5 +383,18 @@ func TestBudgetVerdictRunCredentialIsBoundToItsUserAndApp(t *testing.T) {
 		if w.Code != c.want {
 			t.Errorf("%s → %d, want %d", c.body, w.Code, c.want)
 		}
+	}
+}
+
+// All-time reads start at llmAttributedSince: nothing earlier can carry an app,
+// and reading from there keeps the query on idx_usage_user_ts.
+func TestLLMSpentAllTimeStartsAtAttribution(t *testing.T) {
+	sub := llmTestUser(t)
+	app := "llm-floor-test"
+	llmEvent(t, sub, "claude_proxy", app, "run-pre", "claude-sonnet-4-6", 1, 1, 500, llmAttributedSince.Add(-time.Hour))
+	llmEvent(t, sub, "claude_proxy", app, "run-post", "claude-sonnet-4-6", 1, 1, 25, time.Now().UTC().Add(-time.Minute))
+	l, ok := llmSpent(sub, app, time.Time{})
+	if !ok || l.Calls != 1 || l.CostUSD != 0.25 {
+		t.Fatalf("all time should read from the attribution floor: ok=%v calls=%d usd=%v", ok, l.Calls, l.CostUSD)
 	}
 }

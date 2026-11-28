@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -179,22 +180,36 @@ func MeAppPublish(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid app")
 		return
 	}
-	if st, err := os.Stat(filepath.Join(tenantAppsDir(userID), app)); err != nil || !st.IsDir() {
+	// identity on UKS can't read the scheduler's app volume, so the tenant
+	// dir is never on THIS disk (the os.Stat check here 404'd every Studio
+	// publish). The scheduler, which can see it, refuses an app that isn't
+	// installed; here, the installed spec it echoed or an install card is
+	// enough to queue the work.
+	if !tenantHasApp(userID, app) {
 		fail(c, http.StatusNotFound, 1404, "app not installed in your account")
 		return
 	}
 	var body struct {
 		Summary string `json:"summary"`
+		// "public" lists it in the Marketplace; "private" keeps it to you;
+		// empty keeps whatever it was.
+		Visibility string `json:"visibility"`
 	}
 	_ = c.ShouldBindJSON(&body)
+	if body.Visibility != "" && body.Visibility != "public" && body.Visibility != "private" {
+		fail(c, http.StatusBadRequest, 1400, "visibility must be public or private")
+		return
+	}
 	bearer, err := xpcloudUserJWT(userID)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "mint token: "+err.Error())
 		return
 	}
-	intentID := writeIntentDirect(userID, "publish_app", map[string]any{
-		"app": app, "summary": body.Summary, "bearer": bearer,
-	})
+	payload := map[string]any{"app": app, "summary": strings.TrimSpace(body.Summary), "bearer": bearer}
+	if body.Visibility != "" {
+		payload["visibility"] = body.Visibility
+	}
+	intentID := writeIntentDirect(userID, "publish_app", payload)
 	if intentID == "" {
 		fail(c, http.StatusInternalServerError, 1500, "queue publish intent")
 		return
@@ -274,5 +289,75 @@ func MeAppPropose(c *gin.Context) {
 			"pull":      resp,
 			"pulls_url": "https://xp.io/" + upstream + "/pulls",
 		},
+	})
+}
+
+// tenantHasApp: the app is in the caller's account — on this disk (dev), in
+// the spec store the scheduler echoes, or as a ready install card.
+func tenantHasApp(userID, app string) bool {
+	if st, err := os.Stat(filepath.Join(tenantAppsDir(userID), app)); err == nil && st.IsDir() {
+		return true
+	}
+	if storedAppSpec(userID, app) != nil {
+		return true
+	}
+	for _, pc := range pendingInstallCards(userID, map[string]bool{}) {
+		if pc.name == app && pc.status == "ready" {
+			return true
+		}
+	}
+	return false
+}
+
+// newAppNameRe: the scheduler's APP_NAME_RE (sdk/ops/apps.py) — lowercase,
+// 3–64 chars, starts with a letter, hyphens inside only.
+var newAppNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{1,62}[a-z0-9]$`)
+
+// MeAppNew — POST /me/apps/new {name, title?, summary?}
+// Creates a brand-new app in the caller's account from the research-app
+// starter (the simple scheme: data, workflows, experiments, pages — all
+// empty). Queued for the scheduler, which scaffolds it in the tenant tree;
+// it shows in Your Apps as installing, then ready. Nothing is published
+// (POST /me/apps/:app/publish) and nothing runs.
+func MeAppNew(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	var body struct {
+		Name    string `json:"name"`
+		Title   string `json:"title"`
+		Summary string `json:"summary"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		fail(c, http.StatusBadRequest, 1400, "invalid body")
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if !newAppNameRe.MatchString(name) {
+		fail(c, http.StatusBadRequest, 1400, "the name is 3–64 lowercase letters, digits and hyphens, starting with a letter")
+		return
+	}
+	if tenantHasApp(userID, name) {
+		fail(c, http.StatusConflict, 1409, "you already have an app named "+name)
+		return
+	}
+	title, summary := strings.TrimSpace(body.Title), strings.TrimSpace(body.Summary)
+	if len(title) > 120 || len(summary) > 500 {
+		fail(c, http.StatusBadRequest, 1400, "the title is at most 120 characters and the summary 500")
+		return
+	}
+	intentID := writeIntentDirect(userID, "new_app", map[string]any{
+		"as": name, "name": name, "title": title, "summary": summary,
+		"kind": "autoresearch", "template": "default",
+	})
+	if intentID == "" {
+		fail(c, http.StatusInternalServerError, 1500, "queue new app intent")
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{
+		"ret_code": 0, "message": "creating",
+		"data": gin.H{"intent_id": intentID, "app": name},
 	})
 }

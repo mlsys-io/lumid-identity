@@ -149,7 +149,7 @@ func TestAdminClaudeUserUsage_FixedWindowJoin(t *testing.T) {
 	}
 
 	r := adminClaudeUsageRouter()
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/claude-user-usage", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/claude-user-usage?fresh=1", nil)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {

@@ -2164,7 +2164,65 @@ func InternalClaudeTokenLease(c *gin.Context) {
 // the account quota table.
 //
 // GET /api/v1/admin/claude-user-usage  (RequireAdmin)
+// claudeUserUsageCache: the table is computed at most once per claudeUserUsageTTL and shared by every viewer. The
+// bulk query scans a week of usage_events (~340k rows, 6-11 s on the data node, 2026-11-29) and the DB connection's
+// readTimeout is 10 s, so an uncached call per viewer every 2 min turned into intermittent 500s — and /code then
+// silently showed no per-user table at all. A failed refresh serves the last good table (marked stale) instead.
+var (
+	claudeUserUsageMu     sync.Mutex
+	claudeUserUsageData   gin.H
+	claudeUserUsageAt     time.Time
+	claudeUserUsageBusy   bool
+	claudeUserUsageTTL    = 60 * time.Second
+	claudeUserUsageMaxAge = 30 * time.Minute
+)
+
+// AdminClaudeUserUsage serves the per-user pool table from the shared cache; ?fresh=1 forces a recompute.
 func AdminClaudeUserUsage(c *gin.Context) {
+	fresh := c.Query("fresh") == "1"
+	claudeUserUsageMu.Lock()
+	data, at, busy := claudeUserUsageData, claudeUserUsageAt, claudeUserUsageBusy
+	if !fresh && data != nil && (time.Since(at) < claudeUserUsageTTL || busy) {
+		claudeUserUsageMu.Unlock()
+		ok_(c, "ok", withCacheAge(data, at, false)) // fresh enough, or another request is already refreshing
+		return
+	}
+	claudeUserUsageBusy = true
+	claudeUserUsageMu.Unlock()
+
+	d, err := claudeUserUsageCompute()
+
+	claudeUserUsageMu.Lock()
+	claudeUserUsageBusy = false
+	if err == nil {
+		claudeUserUsageData, claudeUserUsageAt = d, time.Now()
+	}
+	data, at = claudeUserUsageData, claudeUserUsageAt
+	claudeUserUsageMu.Unlock()
+	if err != nil {
+		if data != nil && time.Since(at) < claudeUserUsageMaxAge {
+			ok_(c, "ok", withCacheAge(data, at, true))
+			return
+		}
+		fail(c, http.StatusInternalServerError, 1500, err.Error())
+		return
+	}
+	ok_(c, "ok", withCacheAge(d, time.Now(), false))
+}
+
+// withCacheAge copies the cached table and says how old it is, so the page can show "as of" instead of guessing.
+func withCacheAge(d gin.H, at time.Time, stale bool) gin.H {
+	out := gin.H{}
+	for k, v := range d {
+		out[k] = v
+	}
+	out["computed_at"] = at.UTC().Format(time.RFC3339)
+	out["stale"] = stale
+	return out
+}
+
+// claudeUserUsageCompute builds the per-user pool table (the expensive part).
+func claudeUserUsageCompute() (gin.H, error) {
 	now := time.Now().UTC()
 	far := now.AddDate(100, 0, 0)
 
@@ -2294,8 +2352,7 @@ func AdminClaudeUserUsage(c *gin.Context) {
 		trail7d). // WHERE: widened lower bound
 		Scan(&rows).Error
 	if err != nil {
-		fail(c, http.StatusInternalServerError, 1500, "query usage: "+err.Error())
-		return
+		return nil, fmt.Errorf("query usage: %w", err)
 	}
 
 	// Per-model breakdown, anchor-bounded to the 7d window (same seven_eff
@@ -2637,31 +2694,28 @@ func AdminClaudeUserUsage(c *gin.Context) {
 		openRouterSpendCents += u.Providers[string(common.ProviderOpenRouter)].CostCents
 	}
 	opusAdmin5, opusAdmin7 := common.ClaudeOpusLimitsForRole("admin")
-	c.JSON(http.StatusOK, gin.H{
-		"ret_code": 0, "message": "ok",
-		"data": gin.H{
-			"users":            users,
-			"five_hour_tokens": cap5,
-			"seven_day_tokens": cap7,
-			// Upper bound: no prefix-cache credit. See the comment above.
-			"onprem_savings_cents_7d_max": onPremSavingsCents,
-			// Same tokens valued with cache reads at 1/5 of input, the discount a
-			// real buyer would get on this workload. The truth sits between.
-			"onprem_savings_cents_7d_min": onPremSavingsCents / 5,
-			// What the overflow actually cost, for the comparison that matters:
-			// savings are only impressive next to what we still pay.
-			"openrouter_spend_cents_7d": openRouterSpendCents,
-			// The short window is env-tunable (LUMID_QUOTA_CLAUDE_SHORT_WINDOW)
-			// and is no longer 5h, so the UI must render this rather than a
-			// hardcoded "5h" — otherwise the dashboard silently lies the next
-			// time the window moves. The JSON keys above keep their historical
-			// five_hour_* names for wire compatibility.
-			"short_window_label": shortWindowLabel(),
-			// Per-admin Opus cap (role=admin), for the panel header.
-			"opus_admin_five_hour_tokens": opusAdmin5,
-			"opus_admin_seven_day_tokens": opusAdmin7,
-		},
-	})
+	return gin.H{
+		"users":            users,
+		"five_hour_tokens": cap5,
+		"seven_day_tokens": cap7,
+		// Upper bound: no prefix-cache credit. See the comment above.
+		"onprem_savings_cents_7d_max": onPremSavingsCents,
+		// Same tokens valued with cache reads at 1/5 of input, the discount a
+		// real buyer would get on this workload. The truth sits between.
+		"onprem_savings_cents_7d_min": onPremSavingsCents / 5,
+		// What the overflow actually cost, for the comparison that matters:
+		// savings are only impressive next to what we still pay.
+		"openrouter_spend_cents_7d": openRouterSpendCents,
+		// The short window is env-tunable (LUMID_QUOTA_CLAUDE_SHORT_WINDOW)
+		// and is no longer 5h, so the UI must render this rather than a
+		// hardcoded "5h" — otherwise the dashboard silently lies the next
+		// time the window moves. The JSON keys above keep their historical
+		// five_hour_* names for wire compatibility.
+		"short_window_label": shortWindowLabel(),
+		// Per-admin Opus cap (role=admin), for the panel header.
+		"opus_admin_five_hour_tokens": opusAdmin5,
+		"opus_admin_seven_day_tokens": opusAdmin7,
+	}, nil
 }
 
 // shortWindowLabel renders the per-user short window for display ("4h", "90m").

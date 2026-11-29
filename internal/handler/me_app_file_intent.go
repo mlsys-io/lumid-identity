@@ -62,8 +62,8 @@ var appFileIntentPathRes = []*regexp.Regexp{
 }
 
 const (
-	appFileIntentMaxBytes     = 256 * 1024 // picker cap for prompts/UI
-	appFileIntentSpecMaxBytes = 64 * 1024  // picker cap for .xpcloud.yaml
+	appFileIntentMaxBytes     = 256 * 1024     // picker cap for prompts/UI
+	appFileIntentSpecMaxBytes = configMaxBytes // picker cap for .xpcloud.yaml (512 KB, same as the picker)
 	appFileSpecRel            = ".xpcloud.yaml"
 )
 

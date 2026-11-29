@@ -6,7 +6,7 @@ package handler
 //   PUT /me/apps/:app/config  — validate (YAML parse check) + write atomically
 //
 // Same security model as the surface editor: resolveAppDir (tenant-first,
-// operator-shared fallback), size cap (64 KB), no path traversal.
+// operator-shared fallback), size cap (512 KB), no path traversal.
 // The PUT validates that the submitted text is parseable YAML before writing
 // so a syntax error never silently breaks the app's runtime manifest.
 //
@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -97,7 +98,27 @@ func contentSHA(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-const configMaxBytes = 64 * 1024 // 64 KB — xpcloud.yaml is always small
+// configMaxBytes caps a spec read or written here. It was 64 KB ("xpcloud.yaml
+// is always small") until a real research app passed it (quant-research:
+// 13 versions x 5 experiments, 2026-11-29). The scheduler's app_file_write
+// and spec echo take the same 512 KB.
+const configMaxBytes = 512 * 1024
+
+// specTooBig is the error a reader gets for a spec over the cap. Never
+// truncate: a cut that lands on a line boundary still parses, and the editor
+// would save the cut copy back, deleting the end of the spec.
+func specTooBig(n int) string {
+	return fmt.Sprintf("this app's spec is %d KB, over the %d KB the editor handles", (n+1023)/1024, configMaxBytes/1024)
+}
+
+// specForEditor is the one rule for handing a spec to an editor: whole, or
+// not at all (with the reason). Both the GET and the chat's app_config_get use it.
+func specForEditor(b []byte) ([]byte, string) {
+	if len(b) > configMaxBytes {
+		return nil, specTooBig(len(b))
+	}
+	return b, ""
+}
 
 // readAppSpecBytes returns the app's spec as the caller should SEE it:
 //
@@ -150,8 +171,10 @@ func MeAppConfig(c *gin.Context) {
 		fail(c, http.StatusNotFound, 1404, "xpcloud.yaml not found")
 		return
 	}
-	if len(b) > configMaxBytes {
-		b = b[:configMaxBytes]
+	b, tooBig := specForEditor(b)
+	if tooBig != "" {
+		fail(c, http.StatusRequestEntityTooLarge, 1413, tooBig)
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"ret_code": 0, "message": "ok",
@@ -194,7 +217,7 @@ func MeUpdateAppConfig(c *gin.Context) {
 		return
 	}
 	if len(body.YAML) > configMaxBytes {
-		fail(c, http.StatusRequestEntityTooLarge, 1413, "config exceeds 64 KB limit")
+		fail(c, http.StatusRequestEntityTooLarge, 1413, specTooBig(len(body.YAML)))
 		return
 	}
 

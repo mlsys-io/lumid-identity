@@ -844,6 +844,8 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 		_ = yaml.Unmarshal(spec, &ver)
 		dsDetail := readAppDatasetsBytes(spec) // mounted dataset repos → Data tab
 		measureByLoop := readYamlLoopMeasurementBytes(spec)
+		// Pause / resume / reschedule the scheduler applied on its own disk.
+		patches := loopPatches(userID, app)
 		for _, L := range loops {
 			if L.Name == "" {
 				continue
@@ -885,6 +887,14 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 			// The only run evidence that survives the node boundary. Without
 			// it an app whose loop is @trigger — "it runs when you talk" —
 			// showed last_run_ts: null however many turns it had served.
+			if p, ok := patches[L.Name]; ok {
+				if p.Enabled != nil {
+					row.Enabled = *p.Enabled
+				}
+				if p.Schedule != nil {
+					row.Trigger = *p.Schedule
+				}
+			}
 			if dts, dok, dver, dprev, okRun := lastRunDetailFromDB(userID, app, L.Name); okRun {
 				row.PrevRunOK = dprev
 				row.LastRunTS = dts

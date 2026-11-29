@@ -13,6 +13,9 @@ func TestAppDataFilesAreOwnerWritable(t *testing.T) {
 		if !appFileIntentPathOK(p) {
 			t.Errorf("%s: not on the scheduler allowlist", p)
 		}
+		if !appFileIntentOpOK(p, "write") || !appFileIntentOpOK(p, "delete") {
+			t.Errorf("%s: write/delete not allowed in a batch", p)
+		}
 		if appFileIsCode(p) {
 			t.Errorf("%s: data is not code (non-admins may save it)", p)
 		}

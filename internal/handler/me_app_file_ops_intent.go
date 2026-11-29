@@ -51,6 +51,8 @@ var appFileIntentOps = []struct {
 	{regexp.MustCompile(`^workflows/[A-Za-z0-9._-]+\.ya?ml$`), []string{"write", "delete"}},
 	{regexp.MustCompile(`^notes/[A-Za-z0-9._-]+\.md$`), []string{"write", "delete"}},
 	{regexp.MustCompile(`^commands/[A-Za-z0-9_]+\.py$`), []string{"write"}},
+	// An app's own data files (Studio "Add data"); LumidOS #201 is the picker's row.
+	{regexp.MustCompile(`^data/sets/[A-Za-z0-9._-]+\.(json|jsonl|csv)$`), []string{"write", "delete"}},
 	{regexp.MustCompile(`^\.lumid/control/signals\.jsonl$`), []string{"append"}},
 	{regexp.MustCompile(`^\.lumid/journal\.jsonl$`), []string{"append"}},
 	{regexp.MustCompile(`^data/improvements\.jsonl$`), []string{"append"}},

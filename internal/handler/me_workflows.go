@@ -910,10 +910,16 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 // tenantInstalledAppNames returns the caller's installed app names from the
 // me-intents DB queue (the node-agnostic install registry). Used by the
 // cross-node workflow fallback since identity can't enumerate the tenant PVC.
+//
+// A completed `new_app` (Studio "+ New app") is an install too: it made the
+// app in the caller's tree. Counting only `install` left every brand-new app
+// unwritable — no install row and no runs yet, so ownerWriteTarget found no
+// owner path and every edit (goal, workflows, data) failed 403 "operator-shared
+// (read-only)" (2026-11-29, found walking step 1 of building an app).
 func tenantInstalledAppNames(userSub string) []string {
 	var rows []models.MeAppIntent
 	if err := common.DB.
-		Where("user_sub = ? AND action = ? AND status = ?", userSub, "install", "done").
+		Where("user_sub = ? AND action IN ? AND status = ?", userSub, []string{"install", "new_app"}, "done").
 		Order("created_at desc").Limit(200).Find(&rows).Error; err != nil {
 		return nil
 	}

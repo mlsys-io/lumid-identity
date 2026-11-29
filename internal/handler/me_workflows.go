@@ -438,9 +438,12 @@ type WorkflowRow struct {
 	LastRunTS     float64  `json:"last_run_ts,omitempty"`
 	LastRunOK     *bool    `json:"last_run_ok,omitempty"`
 	// The experiment version the last run ran, when it ran one (see RunRow.Version).
-	LastRunVersion string  `json:"last_run_version,omitempty"`
-	NextRunTS      float64 `json:"next_run_ts,omitempty"`
-	Description    string  `json:"description,omitempty"`
+	LastRunVersion string `json:"last_run_version,omitempty"`
+	// Whether the run before the last succeeded: the run spark says it for a
+	// journal-backed install; a cloud install has no spark, only this.
+	PrevRunOK   *bool   `json:"prev_run_ok,omitempty"`
+	NextRunTS   float64 `json:"next_run_ts,omitempty"`
+	Description string  `json:"description,omitempty"`
 	// The workflow graph (2026-11-25, spec_v2.go). Title is the human name;
 	// Parent the workflow this is a variant of; Node the child node it sits in;
 	// Role "helper" folds it into its parent on the graph; Feedback the ordered
@@ -781,7 +784,8 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 				// simply absent — an interactive @trigger cycle would report
 				// "never ran" forever. Newest of the two wins, so a real
 				// scheduled run is never masked by an older interactive one.
-				if dts, dok, dver, ok := lastRunDetailFromDB(userID, e.Name(), L.Name); ok && dts >= row.LastRunTS {
+				if dts, dok, dver, dprev, ok := lastRunDetailFromDB(userID, e.Name(), L.Name); ok && dts >= row.LastRunTS {
+					row.PrevRunOK = dprev
 					// >=: the same run in both sources — the store may know its version.
 					if dts > row.LastRunTS || row.LastRunVersion == "" {
 						row.LastRunVersion = dver
@@ -881,7 +885,8 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 			// The only run evidence that survives the node boundary. Without
 			// it an app whose loop is @trigger — "it runs when you talk" —
 			// showed last_run_ts: null however many turns it had served.
-			if dts, dok, dver, okRun := lastRunDetailFromDB(userID, app, L.Name); okRun {
+			if dts, dok, dver, dprev, okRun := lastRunDetailFromDB(userID, app, L.Name); okRun {
+				row.PrevRunOK = dprev
 				row.LastRunTS = dts
 				row.LastRunOK = &dok
 				row.LastRunVersion = dver

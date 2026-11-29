@@ -18,6 +18,9 @@ func TestRunVersionOf(t *testing.T) {
 		{map[string]any{"metrics": map[string]any{"arm": "b"}}, "b"},
 		{map[string]any{"metrics": map[string]any{"cost": 1.0}}, ""},
 		{map[string]any{}, ""},
+		// a chain stage's label names the stage, not a version
+		{map[string]any{"branch_label": "stage 1 of screen"}, ""},
+		{map[string]any{"branch_label": "stage 2 of screen", "metrics": map[string]any{"arm": "a1"}}, "a1"},
 	}
 	for _, c := range cases {
 		if got := runVersionOf(c.row); got != c.want {

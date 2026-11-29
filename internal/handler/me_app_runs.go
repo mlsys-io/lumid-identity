@@ -420,29 +420,37 @@ func expStateFromRuns(runs []models.MeAppRun, metricName string, baseline float6
 // cloud-installed app the journal is absent and this is the only evidence a
 // cycle ever happened.
 func lastRunFromDB(userSub, app, loop string) (float64, bool, bool) {
-	ts, ok, _, found := lastRunDetailFromDB(userSub, app, loop)
+	ts, ok, _, _, found := lastRunDetailFromDB(userSub, app, loop)
 	return ts, ok, found
 }
 
 // lastRunDetailFromDB is lastRunFromDB plus the experiment version that run
-// ran ("" for a plain run).
-func lastRunDetailFromDB(userSub, app, loop string) (float64, bool, string, bool) {
+// ran ("" for a plain run) and whether the run before it succeeded (nil when
+// there is none) — together they tell a failure on one version from a broken
+// workflow (Studio's lib/version-failure).
+func lastRunDetailFromDB(userSub, app, loop string) (float64, bool, string, *bool, bool) {
 	if common.DB == nil {
-		return 0, false, "", false
+		return 0, false, "", nil, false
 	}
-	var row models.MeAppRun
+	var rows []models.MeAppRun
 	// Alias-aware like appRunsFor: a renamed app must not appear to have never
 	// run. The WRITE path (upsertAppRun) deliberately keeps its exact key — a
 	// write matching several names would merge histories rather than record one.
 	err := common.DB.Where("user_sub = ? AND app IN ? AND `loop` = ?", userSub, appAliases(app), loop).
-		Order("run_ts DESC").Limit(1).First(&row).Error
-	if err != nil || row.RunTs == 0 {
-		return 0, false, "", false
+		Order("run_ts DESC").Limit(2).Find(&rows).Error
+	if err != nil || len(rows) == 0 || rows[0].RunTs == 0 {
+		return 0, false, "", nil, false
+	}
+	row := rows[0]
+	var prev *bool
+	if len(rows) > 1 {
+		p := rows[1].Ok
+		prev = &p
 	}
 	version := ""
 	var m map[string]any
 	if row.Metrics != "" && json.Unmarshal([]byte(row.Metrics), &m) == nil {
 		version = runVersionOf(map[string]any{"metrics": m})
 	}
-	return float64(row.RunTs), row.Ok, version, true
+	return float64(row.RunTs), row.Ok, version, prev, true
 }

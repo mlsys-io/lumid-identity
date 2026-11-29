@@ -1161,7 +1161,17 @@ func MeAppExperiments(c *gin.Context) {
 		// node; kind=agent apps in .xp/agents). Fall back to the published spec
 		// for the experiment DECLARATIONS (runtime ledger state stays absent —
 		// that's PVC-only). Kills the hard 404 + surfaces declared experiments.
-		if spec, okf := fetchRepoSpecForParse(userID, app); okf {
+		// The user's OWN spec first — their applied save, then the install's
+		// echoed spec, then the published one (readAppSpecBytes) — not the
+		// published repo alone: a repo fetch that failed made an installed app
+		// with 12 experiments read "0 experiments" (round 11, 2026-11-29), and a
+		// user's own experiments are never in the published spec.
+		spec := readAppSpecForParse(userID, app, "")
+		okf := len(spec) > 0
+		if !okf {
+			spec, okf = fetchRepoSpecForParse(userID, app)
+		}
+		if okf {
 			m := parseExpManifestBytes(spec)
 			loops := expLoops(m)
 			// Overlay run-store metrics (me_app_runs) onto the declaration —
@@ -1205,8 +1215,14 @@ func MeAppExperiments(c *gin.Context) {
 				"definitions": pendingStudyDefinitions(userID, app, experimentIDSet(exps))})
 			return
 		}
-		// Not resolvable anywhere — graceful empty (the app may still be
-		// installing); the UI renders a clean empty state, not a console 404.
+		// Not resolvable anywhere. For an app the user has INSTALLED that is a
+		// read failure, not "no experiments": say so (503) so the page says it
+		// didn't load and retries. Otherwise graceful empty (the app may still
+		// be installing); the UI renders a clean empty state, not a console 404.
+		if appInstalledBy(userID, app) {
+			fail(c, http.StatusServiceUnavailable, 1503, "couldn't read this app's experiments right now")
+			return
+		}
 		ok(c, "ok", gin.H{"experiments": []gin.H{}, "count": 0,
 			"definitions": pendingStudyDefinitions(userID, app, nil)})
 		return
@@ -1684,4 +1700,14 @@ func experimentIDSet(exps []gin.H) map[string]bool {
 		}
 	}
 	return set
+}
+
+// appInstalledBy: the user has a completed install of the app.
+func appInstalledBy(userID, app string) bool {
+	for _, a := range tenantInstalledAppNames(userID) {
+		if a == app {
+			return true
+		}
+	}
+	return false
 }

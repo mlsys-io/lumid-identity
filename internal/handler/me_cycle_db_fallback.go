@@ -289,6 +289,7 @@ func runRowFromStore(r models.MeAppRun) (RunRow, bool) {
 	}
 	var m map[string]any
 	if r.Metrics != "" && json.Unmarshal([]byte(r.Metrics), &m) == nil {
+		row.Version = runVersionOf(map[string]any{"metrics": m})
 		// SPECIFIC BEATS TERSE — and this used to run the other way round:
 		// `outcome` ("bad_cases") overwrote a step error already found above,
 		// replacing the CAUSE with its CATEGORY.
@@ -312,13 +313,43 @@ func mergeRunRows(disk, db []RunRow) []RunRow {
 	for _, d := range disk {
 		seen[d.RunID] = true
 	}
+	// The store knows a run's version even when the journal row does not
+	// (a stopped cycle's journal line carries only its error): fill it in.
+	ver := make(map[string]string, len(db))
+	for _, d := range db {
+		if d.Version != "" {
+			ver[d.RunID] = d.Version
+		}
+	}
 	out := disk
+	for i := range out {
+		if out[i].Version == "" {
+			out[i].Version = ver[out[i].RunID]
+		}
+	}
 	for _, d := range db {
 		if !seen[d.RunID] {
 			out = append(out, d)
 		}
 	}
 	return out
+}
+
+// runVersionOf — the experiment version a run row (journal line or store
+// metrics) ran: its branch_label, else the variant's arm. "" for a plain run.
+func runVersionOf(r map[string]any) string {
+	if s, _ := r["branch_label"].(string); s != "" {
+		return s
+	}
+	if m, ok := r["metrics"].(map[string]any); ok {
+		if s, _ := m["branch_label"].(string); s != "" {
+			return s
+		}
+		if s, _ := m["arm"].(string); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // runFailureReason — the most specific explanation a failed cycle offers.

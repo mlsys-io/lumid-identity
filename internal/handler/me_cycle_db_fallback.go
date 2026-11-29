@@ -29,6 +29,7 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -337,20 +338,23 @@ func mergeRunRows(disk, db []RunRow) []RunRow {
 
 // runVersionOf — the experiment version a run row (journal line or store
 // metrics) ran: its branch_label, else the variant's arm. "" for a plain run.
+//
+// The arm first: a chain's stage runs carry branch_label "stage 1 of screen",
+// which names the stage, not a version (seen live 2026-11-29).
 func runVersionOf(r map[string]any) string {
-	if s, _ := r["branch_label"].(string); s != "" {
+	m, _ := r["metrics"].(map[string]any)
+	if s, _ := m["arm"].(string); s != "" {
 		return s
 	}
-	if m, ok := r["metrics"].(map[string]any); ok {
-		if s, _ := m["branch_label"].(string); s != "" {
-			return s
-		}
-		if s, _ := m["arm"].(string); s != "" {
-			return s
+	for _, s := range []any{r["branch_label"], m["branch_label"]} {
+		if v, _ := s.(string); v != "" && !stageLabelRe.MatchString(v) {
+			return v
 		}
 	}
 	return ""
 }
+
+var stageLabelRe = regexp.MustCompile(`^stage \d+ of `)
 
 // runFailureReason — the most specific explanation a failed cycle offers.
 //

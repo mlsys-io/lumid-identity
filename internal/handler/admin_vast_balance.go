@@ -23,8 +23,8 @@ import (
 )
 
 const (
-	vastAPIBase       = "https://console.vast.ai/api/v0"
-	vastBalanceTTL    = 2 * time.Minute
+	vastAPIBase        = "https://console.vast.ai/api/v0"
+	vastBalanceTTL     = 2 * time.Minute
 	vastBalanceTimeout = 15 * time.Second
 )
 

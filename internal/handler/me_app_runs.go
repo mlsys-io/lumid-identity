@@ -420,8 +420,15 @@ func expStateFromRuns(runs []models.MeAppRun, metricName string, baseline float6
 // cloud-installed app the journal is absent and this is the only evidence a
 // cycle ever happened.
 func lastRunFromDB(userSub, app, loop string) (float64, bool, bool) {
+	ts, ok, _, found := lastRunDetailFromDB(userSub, app, loop)
+	return ts, ok, found
+}
+
+// lastRunDetailFromDB is lastRunFromDB plus the experiment version that run
+// ran ("" for a plain run).
+func lastRunDetailFromDB(userSub, app, loop string) (float64, bool, string, bool) {
 	if common.DB == nil {
-		return 0, false, false
+		return 0, false, "", false
 	}
 	var row models.MeAppRun
 	// Alias-aware like appRunsFor: a renamed app must not appear to have never
@@ -430,7 +437,12 @@ func lastRunFromDB(userSub, app, loop string) (float64, bool, bool) {
 	err := common.DB.Where("user_sub = ? AND app IN ? AND `loop` = ?", userSub, appAliases(app), loop).
 		Order("run_ts DESC").Limit(1).First(&row).Error
 	if err != nil || row.RunTs == 0 {
-		return 0, false, false
+		return 0, false, "", false
 	}
-	return float64(row.RunTs), row.Ok, true
+	version := ""
+	var m map[string]any
+	if row.Metrics != "" && json.Unmarshal([]byte(row.Metrics), &m) == nil {
+		version = runVersionOf(map[string]any{"metrics": m})
+	}
+	return float64(row.RunTs), row.Ok, version, true
 }

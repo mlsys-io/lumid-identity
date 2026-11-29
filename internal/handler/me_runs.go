@@ -43,7 +43,11 @@ type RunRow struct {
 	StartedISO   string  `json:"started_iso,omitempty"`
 	DurationSec  float64 `json:"duration_s,omitempty"`
 	Reason       string  `json:"reason,omitempty"`
-	CostCents    float64 `json:"cost_cents,omitempty"` // W4 fills this in
+	// The experiment version this run ran (its branch label / arm), when it
+	// ran one. A run that fails ON a version is that version's result, not the
+	// workflow's health (Studio reports it per version, 2026-11-29).
+	Version   string  `json:"version,omitempty"`
+	CostCents float64 `json:"cost_cents,omitempty"` // W4 fills this in
 	// The artifact dir + step log path for the drill-down view. Empty
 	// for visual (n8n keeps its own state).
 	CycleDir string `json:"cycle_dir,omitempty"`
@@ -573,6 +577,7 @@ func journalRowToRun(app string, r map[string]any) RunRow {
 		duration = v
 	}
 	return RunRow{
+		Version:      runVersionOf(r),
 		RunID:        "scheduled:" + app + ":" + loop + ":" + tsStr,
 		WorkflowSlug: app + ":" + loop,
 		Kind:         "scheduled",

@@ -437,8 +437,10 @@ type WorkflowRow struct {
 	ExperimentIDs []string `json:"experiment_ids,omitempty"`
 	LastRunTS     float64  `json:"last_run_ts,omitempty"`
 	LastRunOK     *bool    `json:"last_run_ok,omitempty"`
-	NextRunTS     float64  `json:"next_run_ts,omitempty"`
-	Description   string   `json:"description,omitempty"`
+	// The experiment version the last run ran, when it ran one (see RunRow.Version).
+	LastRunVersion string  `json:"last_run_version,omitempty"`
+	NextRunTS      float64 `json:"next_run_ts,omitempty"`
+	Description    string  `json:"description,omitempty"`
 	// The workflow graph (2026-11-25, spec_v2.go). Title is the human name;
 	// Parent the workflow this is a variant of; Node the child node it sits in;
 	// Role "helper" folds it into its parent on the graph; Feedback the ordered
@@ -768,9 +770,10 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 				// for tenant loops (frozen at the last operator run). The
 				// per-app journal is the real run log — prefer it so
 				// last-run reflects what actually ran.
-				if jts, jok, ok := lastRunFromJournal(journalPath, L.Name); ok {
+				if jts, jok, jver, ok := lastRunFromJournal(journalPath, L.Name); ok {
 					row.LastRunTS = jts
 					row.LastRunOK = &jok
+					row.LastRunVersion = jver
 				}
 				// ...and the DB run record, which is the only source that
 				// crosses nodes. The journal lives on the scheduler's PVC that
@@ -778,7 +781,11 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 				// simply absent — an interactive @trigger cycle would report
 				// "never ran" forever. Newest of the two wins, so a real
 				// scheduled run is never masked by an older interactive one.
-				if dts, dok, ok := lastRunFromDB(userID, e.Name(), L.Name); ok && dts > row.LastRunTS {
+				if dts, dok, dver, ok := lastRunDetailFromDB(userID, e.Name(), L.Name); ok && dts >= row.LastRunTS {
+					// >=: the same run in both sources — the store may know its version.
+					if dts > row.LastRunTS || row.LastRunVersion == "" {
+						row.LastRunVersion = dver
+					}
 					row.LastRunTS = dts
 					row.LastRunOK = &dok
 				}
@@ -874,9 +881,10 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 			// The only run evidence that survives the node boundary. Without
 			// it an app whose loop is @trigger — "it runs when you talk" —
 			// showed last_run_ts: null however many turns it had served.
-			if dts, dok, okRun := lastRunFromDB(userID, app, L.Name); okRun {
+			if dts, dok, dver, okRun := lastRunDetailFromDB(userID, app, L.Name); okRun {
 				row.LastRunTS = dts
 				row.LastRunOK = &dok
+				row.LastRunVersion = dver
 			}
 			out = append(out, row)
 		}
@@ -1127,16 +1135,17 @@ func lastRunRecovered(journalPath, loop string) bool {
 	return rec
 }
 
-func lastRunFromJournal(journalPath, loop string) (float64, bool, bool) {
+func lastRunFromJournal(journalPath, loop string) (float64, bool, string, bool) {
 	f, err := os.Open(journalPath)
 	if err != nil {
-		return 0, false, false
+		return 0, false, "", false
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	var bestTs float64
 	var bestOk bool
+	bestVer := ""
 	found := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -1155,10 +1164,11 @@ func lastRunFromJournal(journalPath, loop string) (float64, bool, bool) {
 			bestTs = ts
 			ok, _ := row["ok"].(bool)
 			bestOk = ok
+			bestVer = runVersionOf(row)
 			found = true
 		}
 	}
-	return bestTs, bestOk, found
+	return bestTs, bestOk, bestVer, found
 }
 
 // buildRunSpark returns just the char string (back-compat shim).

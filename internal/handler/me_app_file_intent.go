@@ -59,6 +59,7 @@ var appFileIntentPathRes = []*regexp.Regexp{
 	regexp.MustCompile(`^workflows/[A-Za-z0-9._-]+\.ya?ml$`),
 	regexp.MustCompile(`^notes/[A-Za-z0-9._-]+\.md$`),
 	regexp.MustCompile(`^commands/[A-Za-z0-9_]+\.py$`),
+	regexp.MustCompile(`^data/sets/[A-Za-z0-9._-]+\.(json|jsonl|csv)$`),
 }
 
 const (

@@ -37,13 +37,17 @@ func TestDraftWorkflowRendersStepsAndSavesNothing(t *testing.T) {
 	}
 	y := out["steps_yaml"].(string)
 	var doc struct {
-		Ops []map[string]any `yaml:"ops"`
+		Ops     []map[string]any    `yaml:"ops"`
+		Outputs []map[string]string `yaml:"outputs"`
 	}
 	if err := yaml.Unmarshal([]byte(y), &doc); err != nil {
 		t.Fatalf("steps file isn't YAML: %v\n%s", err, y)
 	}
 	if len(doc.Ops) != 2 || doc.Ops[0]["id"] != "weather" || doc.Ops[1]["op"] != "LLMChatOp" || doc.Ops[0]["fn_name"] != "fetch" {
 		t.Fatalf("ops: %#v", doc.Ops)
+	}
+	if len(doc.Outputs) != 1 || doc.Outputs[0]["ref"] != "decide" {
+		t.Fatalf("the run returns the last step by default: %v", doc.Outputs)
 	}
 	if !strings.HasPrefix(y, "# Umbrella check") || strings.Index(y, "id: decide") > strings.Index(y, "messages:") {
 		t.Fatalf("id/op/inputs should lead each step:\n%s", y)

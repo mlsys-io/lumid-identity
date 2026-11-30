@@ -141,7 +141,22 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		cards = append(cards, map[string]any{"id": id, "op": op, "inputs": inputs, "note": strings.TrimSpace(fmt.Sprint(orEmpty(s["note"])))})
 	}
 
-	stepsYAML, err := draftStepsYAML(title, about, ops)
+	// What the run returns: the steps named in outputs, else the last step. Without
+	// a top-level outputs: the job fails with "Missing output for workflow" (the
+	// canvas flags it too — caught on the operator's umbrella example).
+	var outs []string
+	for _, o := range draftStrings(args["outputs"]) {
+		if seen[o] {
+			outs = append(outs, o)
+		} else {
+			problems = append(problems, fmt.Sprintf("outputs names %q, which isn't a step", o))
+		}
+	}
+	if len(outs) == 0 && len(ops) > 0 {
+		outs = []string{fmt.Sprint(ops[len(ops)-1]["id"])}
+	}
+
+	stepsYAML, err := draftStepsYAML(title, about, ops, outs)
 	if err != nil {
 		return map[string]any{"error": "couldn't write the steps file: " + err.Error()}, false
 	}
@@ -183,7 +198,7 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 }
 
 // draftStepsYAML renders `ops:` with id, op, inputs first, then the op's params in name order.
-func draftStepsYAML(title, about string, ops []map[string]any) (string, error) {
+func draftStepsYAML(title, about string, ops []map[string]any, outputs []string) (string, error) {
 	seq := &yaml.Node{Kind: yaml.SequenceNode}
 	for _, o := range ops {
 		m := &yaml.Node{Kind: yaml.MappingNode}
@@ -221,6 +236,17 @@ func draftStepsYAML(title, about string, ops []map[string]any) (string, error) {
 		seq.Content = append(seq.Content, m)
 	}
 	root := &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{{Kind: yaml.ScalarNode, Value: "ops"}, seq}}
+	if len(outputs) > 0 {
+		outs := make([]map[string]string, 0, len(outputs))
+		for _, o := range outputs {
+			outs = append(outs, map[string]string{"name": o, "ref": o})
+		}
+		var on yaml.Node
+		if err := on.Encode(outs); err != nil {
+			return "", err
+		}
+		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "outputs"}, &on)
+	}
 	b, err := yaml.Marshal(root)
 	if err != nil {
 		return "", err
@@ -326,6 +352,7 @@ func draftWorkflowToolDef() map[string]any {
 						"required": []string{"id", "op"},
 					},
 				},
+				"outputs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids of the steps whose results the run returns (default: the last step)"},
 				"data":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids of THIS app's data it reads (only ones that exist); leave out if the steps fetch their own"},
 				"compute":  map[string]any{"type": "object", "description": "{site, gpu} — leave out for the app's default"},
 				"feedback": map[string]any{"type": "array", "description": "what judges each run: [{step, metrics: [{name, better: higher|lower}]}] — metric names are numbers a step returns"},

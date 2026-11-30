@@ -60,6 +60,12 @@ type cycleListItem struct {
 	// a reused result without a detail fetch per row. Omitted when unsaid.
 	Reused     bool   `json:"reused,omitempty"`
 	MeasuredOn string `json:"measured_on,omitempty"`
+	// InFlight: a run pressed but not yet finished — its queue row, not a
+	// cycle (me_cycle_in_flight.go). It cannot be opened, only watched; Queued
+	// says it has not started, Job is the fleet job it submitted.
+	InFlight bool          `json:"in_flight,omitempty"`
+	Queued   bool          `json:"queued,omitempty"`
+	Job      *cycleLiveJob `json:"job,omitempty"`
 }
 
 // cycleKeyMetric is a named measurement: which metric, and what it measured.
@@ -166,6 +172,8 @@ func MeCyclesList(c *gin.Context) {
 	// install on the scheduler's own volume is genuinely readable here and
 	// carries step counts and in-flight state the store does not have.
 	rows = mergeCycleRows(rows, cycleRowsFromDB(userID, appFilter, loopFilter))
+	// Runs pressed but not yet finished: the store has them only at the end.
+	rows = append(rows, inFlightCycleRows(userID, appFilter, loopFilter, rows, time.Now())...)
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Ts != rows[j].Ts {
 			return rows[i].Ts > rows[j].Ts

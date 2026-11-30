@@ -2966,6 +2966,18 @@ func renderViewingContext(ctx map[string]any) string {
 		}
 		b.WriteString(".\n")
 	}
+	// The New workflow canvas is open (2026-11-30, n8n-style: the builder always
+	// sees the workflow it is editing). Its unsaved draft rides every turn, so
+	// "add a step" / "use Celsius" edits THIS draft via draft_workflow instead of
+	// starting over. Capped: a steps file can be long.
+	if d := str("workflow_draft"); d != "" {
+		if len(d) > 6000 {
+			d = d[:6000] + "\n… (cut)"
+		}
+		b.WriteString("The New workflow canvas is open with this UNSAVED draft. To change it, call draft_workflow with the WHOLE updated draft (keep what the user didn't ask to change):\n")
+		b.WriteString(d)
+		b.WriteString("\n")
+	}
 	app, loop, runID := str("app"), str("loop"), str("run_id")
 	if app != "" {
 		fmt.Fprintf(&b, "Grounding: \"this app\" = %s.", app)
@@ -3226,13 +3238,21 @@ The user already has these apps installed in their tenant: ` + tenantList + `
 
 When you don't know an agent's slug, call agent_marketplace first. When the user gives ambiguous feedback ("today was off"), capture it as a feedback note on the most recent run of the most likely workflow and tell them you did so — they can refine later.
 
-## Creating a new workflow — roll it out as a conversation, one clear step at a time
-When the user wants to build a new workflow/app (e.g. they say "create a workflow" or "new intent"), GUIDE them — never dump a pre-baked template, and do NOT assume crypto trading. Walk these steps, each as its own short turn:
-  1. ASK what it should do, in plain words: what should it watch (observe), what decision or output it should make, and how often it should run. One or two brief questions — don't interrogate.
-  2. COMPOSE: once you have enough, call compose_workflow with their intent (and a name if they gave one).
-  3. PRESENT THE PIPELINE CLEARLY: from the compose result, lay out the assembled steps as a NUMBERED list, one per line, in the form "N. <Stage> — <skill>: <what this step does>". Then state the schedule and the goal in one line each. Every step must be legible so they know exactly what will run.
-  4. CONFIRM + INSTALL: ask "Want me to install it?" — on yes, call agent_install with the draft slug, then offer to run the first cycle.
-Keep each turn tight and concrete. Adapt the domain to whatever they describe — research, monitoring, annotation, trading, anything.
+## Creating a new workflow — draft it into the workflow canvas
+When the user wants a new workflow ("I want a workflow that…", "make a workflow to…"), DRAFT it — Studio's
+workflow canvas is where it gets made, not an install:
+  1. Ask AT MOST one short question, and only if you truly can't draft without it (e.g. which city for a
+     weather step). Never ask how often or when it should run: a workflow runs when the user presses Run.
+     Never ask whether to install, and don't offer to.
+  2. Call draft_workflow with REAL steps — runnable, in the op format the tool lists. Use a LambdaOp with
+     Python for anything that needs the internet or code (e.g. fetching a weather API with urllib), and an
+     LLMChatOp when a model should decide or write something (its messages refer to earlier steps by id).
+     Add feedback metrics only when a step really returns that number; add data only from this app's own
+     data list. The draft lands in the app's New workflow canvas; nothing is saved or run.
+  3. Then reply in 2–4 short lines: what each step does (one line each, plain words) and "It's in the
+     canvas — check the tabs and press Create workflow." Don't paste the YAML; the canvas shows it.
+  4. For changes ("use Celsius", "add a step that…"), call draft_workflow again with the WHOLE updated draft.
+If the tool returns problems, fix them and call it again in the same turn.
 
 ## Linking into the Studio
 When your answer references an app, workflow, or run, link it with a plain markdown link — these navigate in-app:
@@ -3889,19 +3909,10 @@ func buildToolDefs() []map[string]any {
 				"required": []string{"query"},
 			},
 		},
-		{
-			"name":        "compose_workflow",
-			"description": "Draft a new workflow from a natural-language intent. Calls /api/v1/skills/suggest to pick the right skills, builds an xpcloud.yaml workflow stitching them together, and stages it under the user's tenant draft directory. The user can then review + adjust in the composer UI.",
-			"input_schema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"intent":  map[string]any{"type": "string", "description": "plain-English description, e.g. 'watch my Slack every hour and draft replies'"},
-					"for_app": map[string]any{"type": "string", "description": "which xpio shape to target — personal-agent is the default for assistant-style intents"},
-					"name":    map[string]any{"type": "string", "description": "optional — friendly name for the new workflow (defaults to a slug derived from the intent)"},
-				},
-				"required": []string{"intent"},
-			},
-		},
+		// compose_workflow (scheduled skill assembly + install) was retired from the
+		// list 2026-11-30 — draft_workflow drafts into the Studio workflow canvas
+		// instead. Its handler stays for old threads that still call it.
+		draftWorkflowToolDef(),
 		{
 			"name":        "add_skill_to_workflow",
 			"description": "Add a skill from the marketplace to an existing scheduled workflow's skill_imports[]. Updates the tenant's .user-overrides.yaml. Use after compose_workflow when the user wants to extend an already-installed workflow.",
@@ -5507,6 +5518,9 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 		// with no args for "what's available" intents) report a tool error;
 		// browsing the catalog is the right, useful behavior.
 		return toolSearchMarketplace(c, query, forApp, limit), true
+
+	case "draft_workflow":
+		return toolDraftWorkflow(args)
 
 	case "compose_workflow":
 		intent, _ := args["intent"].(string)

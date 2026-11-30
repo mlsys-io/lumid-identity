@@ -538,6 +538,7 @@ func Register(r *gin.Engine) {
 			// Dataset / casebook explorer for the app-overview page.
 			me.GET("/apps/:app/datasets", MeAppDatasets)
 			me.GET("/apps/:app/dataset-file", MeAppDatasetFile)
+			me.GET("/apps/:app/data-file", MeAppDataFile) // an app's own data/sets/ file (direct, else as last saved)
 			me.GET("/apps/:app/casebook", MeCasebook)
 			// One case, analyst-safe (no ground truth) — the Studio case
 			// browser's detail read. See MeCasebookCase for why this is a

@@ -1,0 +1,119 @@
+package handler
+
+// Runs still in flight, in the run list (2026-11-30).
+//
+// The list was built from cycle dirs (a cloud pod has none) and the run store,
+// which a run reaches only when it ends — so a run was invisible from the
+// moment Run was pressed until it finished: 220 s for a scratch umbrella run,
+// with Runs, the graph and the run page all saying nothing. The queue the
+// press creates (a run_loop intent: pending → claimed → done) IS the in-flight
+// record; each pending or claimed one becomes a row, and the fleet job the run
+// submitted (named <app>:<workflow>:<run> by the runner, LumidOS #203) rides on
+// it so Studio can show the run's live step progress.
+
+import (
+	"encoding/json"
+	"strings"
+	"time"
+
+	"lumid_identity/internal/common"
+	"lumid_identity/models"
+)
+
+// inFlightWindow bounds how old a still-open run intent may be and still be
+// shown as running: a scheduler that died mid-run leaves its claim behind.
+const inFlightWindow = 6 * time.Hour
+
+// cycleLiveJob is the fleet job a running run submitted.
+type cycleLiveJob struct {
+	ID     string `json:"id"`
+	Site   string `json:"site"`
+	Status string `json:"status"`
+}
+
+// inFlightCycleRows are the caller's queued and running runs, newest first,
+// minus any that already have a real row in `have`.
+func inFlightCycleRows(userSub, appFilter, loopFilter string, have []cycleListItem, now time.Time) []cycleListItem {
+	if common.DB == nil || userSub == "" {
+		return nil
+	}
+	q := common.DB.Where("user_sub = ? AND action = ? AND status IN ? AND created_at > ?",
+		userSub, "run_loop", []string{"pending", "claimed"}, now.Add(-inFlightWindow))
+	if appFilter != "" {
+		appJSON, _ := json.Marshal(appFilter)
+		q = q.Where("payload LIKE ?", `%"app":`+string(appJSON)+`%`)
+	}
+	var intents []models.MeAppIntent
+	if q.Order("created_at desc").Limit(20).Find(&intents).Error != nil {
+		return nil
+	}
+	out := []cycleListItem{}
+	for _, it := range intents {
+		app, loop := runIntentTarget(it.Payload)
+		if app == "" || loop == "" || (appFilter != "" && app != appFilter) || (loopFilter != "" && loop != loopFilter) {
+			continue
+		}
+		row := inFlightRow(it, app, loop)
+		if hasRealRunSince(have, app, loop, it.CreatedAt) {
+			continue
+		}
+		if j := runFleetJob(userSub, app, loop, it.CreatedAt); j != nil {
+			row.Job = j
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+// inFlightRow is one open run intent as a list row: not a cycle yet, so it
+// cannot be opened, only watched.
+func inFlightRow(it models.MeAppIntent, app, loop string) cycleListItem {
+	return cycleListItem{
+		App: app, Loop: loop, Ts: it.CreatedAt.UTC().Format("20060102T150405Z"),
+		Running: true, InFlight: true, Queued: it.Status == "pending",
+	}
+}
+
+// runIntentTarget reads app and loop off a run_loop payload.
+func runIntentTarget(payload string) (string, string) {
+	var p struct {
+		App  string `json:"app"`
+		Loop string `json:"loop"`
+	}
+	if json.Unmarshal([]byte(payload), &p) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(p.App), strings.TrimSpace(p.Loop)
+}
+
+// hasRealRunSince: a cycle of app/loop started at or after the press (the
+// runner's own ts trails the press by seconds) — the run is listed already.
+func hasRealRunSince(have []cycleListItem, app, loop string, pressed time.Time) bool {
+	since := pressed.UTC().Add(-5 * time.Second).Format("20060102T150405Z")
+	for _, r := range have {
+		if r.App == app && r.Loop == loop && !r.InFlight && r.Ts >= since {
+			return true
+		}
+	}
+	return false
+}
+
+// runFleetJob is the newest fleet job this run submitted: named after its
+// app and workflow, created after the press.
+func runFleetJob(userSub, app, loop string, pressed time.Time) *cycleLiveJob {
+	var row models.MeFleetJob
+	err := common.DB.Where("user_sub = ? AND name LIKE ? AND created_at >= ?",
+		userSub, likePrefix(app+":"+loop+":"), pressed.Add(-5*time.Second)).
+		Order("created_at desc").Take(&row).Error
+	if err != nil {
+		return nil
+	}
+	id := fleetJobID{Site: row.Site, Kind: row.Kind, Native: row.NativeID}
+	return &cycleLiveJob{ID: id.String(), Site: row.Site, Status: row.Status}
+}
+
+// likePrefix escapes LIKE's wildcards in s and appends %.
+func likePrefix(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s) + "%"
+}

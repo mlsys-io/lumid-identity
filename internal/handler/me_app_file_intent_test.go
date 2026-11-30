@@ -277,3 +277,24 @@ func funcBlock(t *testing.T, file, fn string) string {
 	}
 	return block
 }
+
+// A new workflow is saved as ONE batch intent (files[]: the steps file and the
+// spec). Readers must see each file in it, newest write per path still winning
+// (my-serving-lab new_workflow_2, 2026-11-30).
+func TestAppFileOverlay_BatchFilesAreRead(t *testing.T) {
+	writes := []models.MeAppIntent{
+		afwWrite("single", "done", afwAt(9), `{"app":"a","path":".xpcloud.yaml","op":"write","content":"SPEC2"}`),
+		afwWrite("batch", "done", afwAt(5), `{"app":"a","files":[{"path":"workflows/w.yaml","op":"write","content":"STEPS"},{"path":".xpcloud.yaml","op":"write","content":"SPEC1"},{"path":"notes/old.md","op":"delete"}]}`),
+		afwWrite("other", "done", afwAt(7), `{"app":"b","files":[{"path":"workflows/w.yaml","op":"write","content":"OTHER"}]}`),
+	}
+	ov := overlaysFromIntents(writes, nil, "a")
+	if e := ov["workflows/w.yaml"]; string(e.Content) != "STEPS" || e.IntentID != "batch" {
+		t.Fatalf("batch file: %q (%s)", e.Content, e.IntentID)
+	}
+	if e := ov[".xpcloud.yaml"]; string(e.Content) != "SPEC2" {
+		t.Fatalf("the newer single write wins: %q", e.Content)
+	}
+	if e := ov["notes/old.md"]; !e.Deleted {
+		t.Fatalf("a batch delete is a delete: %+v", e)
+	}
+}

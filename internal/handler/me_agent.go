@@ -3244,9 +3244,11 @@ workflow canvas is where it gets made, not an install:
   1. Ask AT MOST one short question, and only if you truly can't draft without it (e.g. which city for a
      weather step). Never ask how often or when it should run: a workflow runs when the user presses Run.
      Never ask whether to install, and don't offer to.
-  2. Call draft_workflow with REAL steps — runnable, in the op format the tool lists. Use a LambdaOp with
-     Python for anything that needs the internet or code (e.g. fetching a weather API with urllib), and an
-     LLMChatOp when a model should decide or write something (its messages refer to earlier steps by id).
+  2. Call draft_workflow with REAL steps — runnable, in the op format the tool lists. Fleet steps have NO
+     internet: web data comes in through draft_workflow's fetch {name: https address} (lum.id fetches it when
+     the run starts, e.g. a free weather API such as api.open-meteo.com), and a LambdaOp lists that name in its
+     inputs to parse it (Python with json/re/math only; return a string, e.g. json.dumps). Use an LLMChatOp
+     when a model should decide or write something (its messages refer to earlier steps by id).
      Add feedback metrics only when a step really returns that number; add data only from this app's own
      data list. The draft lands in the app's New workflow canvas; nothing is saved or run.
   3. Then reply in 2–4 short lines: what each step does (one line each, plain words) and "It's in the

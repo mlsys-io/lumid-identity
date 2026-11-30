@@ -19,6 +19,7 @@ package handler
 // the same turn.
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
@@ -30,12 +31,12 @@ import (
 // The step kinds the canvas edits (the Lumilake ops; lumid-ui
 // src/workflow/registry/lumilake.ts). Each line is what the model is told.
 var draftOps = []struct{ op, about string }{
-	{"LambdaOp", "Python (per row): fn_name + code (`def <fn_name>(inputs: tuple) -> ...`; inputs arrive as a tuple in the order listed). Use it for anything that needs code or the internet (HTTP APIs, parsing, maths)."},
-	{"LLMChatOp", "A model call: messages (a list of {role, content}; refer to an input step by its id inside content) and optional config.model."},
+	{"LambdaOp", "Python (per row): fn_name + code (`def <fn_name>(inputs: tuple) -> str`; inputs arrive as a tuple of strings in the order listed; return a string — json.dumps a dict). Only json, re, math, np, pd are available. Fleet steps have NO internet: never call HTTP from code — put a web API's address in `fetch` and read that input instead."},
+	{"LLMChatOp", "A model call: messages (a list of {role, content}; refer to an input step by its id inside content) and config.model (default " + draftDefaultModel + ")."},
 	{"FormatOp", "String formatting: template with {name} placeholders filled from its inputs."},
 	{"DataRetrievalOp", "Read the lumid-data warehouse: data_spec {mode: sql, template: <SQL>}."},
 	{"MessageOp", "A fixed value: content."},
-	{"DataOp", "Inline literal values: data."},
+	{"DataOp", "Inline literal values: data, a list of strings (one per row; a JSON object goes in as its JSON text)."},
 	{"LLMVisionOp", "A vision + text model call: messages with images from its inputs."},
 	{"EmbeddingOp", "Text embeddings over its inputs: optional config.model."},
 	{"ImageGenerationOp", "Text-to-image: optional config.model."},
@@ -61,6 +62,60 @@ func draftOpsHelp() string {
 
 var draftStepIDRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,47}$`)
 
+// draftDefaultModel is what a model step runs when the draft names none:
+// Lumilake refuses an LLMChatOp without config.model.
+const draftDefaultModel = "Qwen/Qwen2.5-7B-Instruct"
+
+// draftNetCodeRe spots step code that reaches for the network, which fails on
+// the fleet ("Temporary failure in name resolution").
+var draftNetCodeRe = regexp.MustCompile(`\b(urllib|requests|httpx|http\.client|aiohttp|socket)\b`)
+
+// draftDataRows turns DataOp data into the list of strings Lumilake takes
+// ("DataOp requires 'data: list[str]'"): a string stays, anything else goes
+// in as its JSON text.
+func draftDataRows(v any) []string {
+	list, ok := v.([]any)
+	if !ok {
+		if v == nil {
+			return nil
+		}
+		list = []any{v}
+	}
+	out := make([]string, 0, len(list))
+	for _, x := range list {
+		if s, isStr := x.(string); isStr {
+			out = append(out, s)
+			continue
+		}
+		b, err := json.Marshal(x)
+		if err != nil {
+			out = append(out, fmt.Sprint(x))
+			continue
+		}
+		out = append(out, string(b))
+	}
+	return out
+}
+
+// draftFetches reads the tool's `fetch` map {input name: https address}.
+func draftFetches(v any, problems *[]string) map[string]string {
+	m, _ := v.(map[string]any)
+	out := map[string]string{}
+	for name, raw := range m {
+		addr := strings.TrimPrefix(strings.TrimSpace(fmt.Sprint(orEmpty(raw))), fleetFetchPrefix)
+		if !draftStepIDRe.MatchString(name) {
+			*problems = append(*problems, fmt.Sprintf("fetch %q: a name must start with a letter and use letters, digits or _", name))
+			continue
+		}
+		if _, err := fleetFetchURL(addr); err != nil {
+			*problems = append(*problems, fmt.Sprintf("fetch %s: %s %s", name, addr, err.Error()))
+			continue
+		}
+		out[name] = addr
+	}
+	return out
+}
+
 // toolDraftWorkflow validates a draft and renders its steps file. Pure.
 func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 	title := strings.TrimSpace(fmt.Sprint(orEmpty(args["title"])))
@@ -76,6 +131,10 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 
 	var problems []string
 	seen := map[string]bool{}
+	fetches := draftFetches(args["fetch"], &problems)
+	for name := range fetches {
+		seen[name] = true
+	}
 	var ops []map[string]any
 	var cards []map[string]any
 	for i, rs := range rawSteps {
@@ -118,9 +177,29 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 			if fn == "" || !strings.Contains(code, "def "+fn) {
 				problems = append(problems, fmt.Sprintf("step %s: a LambdaOp needs fn_name and code that defines def %s(inputs)", id, orDefault(fn, "<fn_name>")))
 			}
+			if m := draftNetCodeRe.FindString(code); m != "" {
+				problems = append(problems, fmt.Sprintf("step %s uses %s, but fleet steps have no internet — put the web address in fetch {name: https://…} and read that input instead", id, m))
+			}
 		case "LLMChatOp", "LLMVisionOp":
 			if _, ok := params["messages"].([]any); !ok {
 				problems = append(problems, fmt.Sprintf("step %s: a model step needs messages (a list of {role, content}); a top-level prompt is ignored", id))
+			}
+			if params == nil {
+				params = map[string]any{}
+			}
+			cfg, _ := params["config"].(map[string]any)
+			if cfg == nil {
+				cfg = map[string]any{}
+			}
+			if strings.TrimSpace(fmt.Sprint(orEmpty(cfg["model"]))) == "" {
+				cfg["model"] = draftDefaultModel
+			}
+			params["config"] = cfg
+		case "DataOp":
+			if params == nil || params["data"] == nil {
+				problems = append(problems, fmt.Sprintf("step %s: a DataOp needs data (a list of strings)", id))
+			} else {
+				params["data"] = draftDataRows(params["data"])
 			}
 		case "FormatOp":
 			if strings.TrimSpace(fmt.Sprint(orEmpty(params["template"]))) == "" {
@@ -170,7 +249,7 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		}
 	}
 
-	stepsYAML, err := draftStepsYAML(title, about, ops, outs)
+	stepsYAML, err := draftStepsYAML(title, about, ops, outs, fetches)
 	if err != nil {
 		return map[string]any{"error": "couldn't write the steps file: " + err.Error()}, false
 	}
@@ -212,7 +291,7 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 }
 
 // draftStepsYAML renders `ops:` with id, op, inputs first, then the op's params in name order.
-func draftStepsYAML(title, about string, ops []map[string]any, outputs []string) (string, error) {
+func draftStepsYAML(title, about string, ops []map[string]any, outputs []string, fetches map[string]string) (string, error) {
 	seq := &yaml.Node{Kind: yaml.SequenceNode}
 	for _, o := range ops {
 		m := &yaml.Node{Kind: yaml.MappingNode}
@@ -249,7 +328,25 @@ func draftStepsYAML(title, about string, ops []map[string]any, outputs []string)
 		}
 		seq.Content = append(seq.Content, m)
 	}
-	root := &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{{Kind: yaml.ScalarNode, Value: "ops"}, seq}}
+	root := &yaml.Node{Kind: yaml.MappingNode}
+	if len(fetches) > 0 {
+		// Web inputs: lum.id fetches each when the run starts (me_fleet_fetch.go).
+		names := make([]string, 0, len(fetches))
+		for n := range fetches {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		in := &yaml.Node{Kind: yaml.MappingNode}
+		for _, n := range names {
+			var vn yaml.Node
+			if err := vn.Encode([]string{fleetFetchPrefix + fetches[n]}); err != nil {
+				return "", err
+			}
+			in.Content = append(in.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: n}, &vn)
+		}
+		root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "inputs"}, in)
+	}
+	root.Content = append(root.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "ops"}, seq)
 	if len(outputs) > 0 {
 		outs := make([]map[string]string, 0, len(outputs))
 		for _, o := range outputs {
@@ -366,6 +463,7 @@ func draftWorkflowToolDef() map[string]any {
 						"required": []string{"id", "op"},
 					},
 				},
+				"fetch":    map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "web data the run needs, as {input name: https address}, e.g. {forecast: \"https://api.open-meteo.com/v1/forecast?latitude=1.29&longitude=103.85&hourly=precipitation_probability\"}. lum.id fetches each when the run starts; a step lists the name in its inputs and receives the response text. Fleet steps have no internet, so this is the only way to read a web API."},
 				"outputs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids of the steps whose results the run returns (default: the last step)"},
 				"data":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids of THIS app's data it reads (only ones that exist); leave out if the steps fetch their own"},
 				"compute":  map[string]any{"type": "object", "description": "{site, gpu} — leave out for the app's default"},

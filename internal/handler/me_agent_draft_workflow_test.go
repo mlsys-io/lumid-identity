@@ -15,11 +15,12 @@ func umbrellaArgs() map[string]any {
 		"about": "Today's Singapore weather, then a model says whether to take an umbrella.",
 		"app":   "my-serving-lab",
 		"steps": []any{
-			map[string]any{"id": "weather", "op": "LambdaOp", "note": "fetch today's forecast",
-				"params": map[string]any{"fn_name": "fetch", "code": "def fetch(inputs):\n    import json, urllib.request\n    return json.load(urllib.request.urlopen('https://api.open-meteo.com/v1/forecast?latitude=1.29&longitude=103.85&daily=precipitation_probability_max&timezone=Asia%2FSingapore'))\n"}},
+			map[string]any{"id": "weather", "op": "LambdaOp", "inputs": []any{"forecast"}, "note": "read today's forecast",
+				"params": map[string]any{"fn_name": "fetch", "code": "def fetch(inputs):\n    import json\n    d = json.loads(inputs[0])\n    return json.dumps({'rain': max(d['daily']['precipitation_probability_max'])})\n"}},
 			map[string]any{"id": "decide", "op": "LLMChatOp", "inputs": []any{"weather"},
 				"params": map[string]any{"messages": []any{map[string]any{"role": "user", "content": "Given weather, answer yes or no: do I need an umbrella today?"}}}},
 		},
+		"fetch":    map[string]any{"forecast": "https://api.open-meteo.com/v1/forecast?latitude=1.29&longitude=103.85&daily=precipitation_probability_max&timezone=Asia%2FSingapore"},
 		"feedback": []any{map[string]any{"name": "rain_prob", "better": "lower"}},
 	}
 }
@@ -37,11 +38,18 @@ func TestDraftWorkflowRendersStepsAndSavesNothing(t *testing.T) {
 	}
 	y := out["steps_yaml"].(string)
 	var doc struct {
+		Inputs  map[string][]string `yaml:"inputs"`
 		Ops     []map[string]any    `yaml:"ops"`
 		Outputs []map[string]string `yaml:"outputs"`
 	}
 	if err := yaml.Unmarshal([]byte(y), &doc); err != nil {
 		t.Fatalf("steps file isn't YAML: %v\n%s", err, y)
+	}
+	if f := doc.Inputs["forecast"]; len(f) != 1 || !strings.HasPrefix(f[0], "fetch:https://api.open-meteo.com/") {
+		t.Fatalf("the web input is a fetch: row: %v", doc.Inputs)
+	}
+	if cfg, _ := doc.Ops[1]["config"].(map[string]any); cfg["model"] != draftDefaultModel {
+		t.Fatalf("a model step without a model gets the default: %v", doc.Ops[1])
 	}
 	if len(doc.Ops) != 2 || doc.Ops[0]["id"] != "weather" || doc.Ops[1]["op"] != "LLMChatOp" || doc.Ops[0]["fn_name"] != "fetch" {
 		t.Fatalf("ops: %#v", doc.Ops)
@@ -125,5 +133,38 @@ func TestFleetInputsFor(t *testing.T) {
 	got := fleetInputsFor(nil, "ops:\n  - {id: a, op: LambdaOp}\n")
 	if rows, ok := got["run"].([]any); !ok || len(rows) != 1 {
 		t.Fatalf("no inputs at all → one row: %v", got)
+	}
+}
+
+// Caught on the operator's umbrella run (2026-11-30): the steps fetched the web
+// from a LambdaOp (fleet workers have no DNS), the DataOp held dict rows and the
+// model step named no model. The draft says or fixes each.
+func TestDraftWorkflowFleetRules(t *testing.T) {
+	out, _ := toolDraftWorkflow(map[string]any{
+		"title": "t",
+		"steps": []any{
+			map[string]any{"id": "places", "op": "DataOp", "params": map[string]any{"data": []any{map[string]any{"City": "Singapore", "lat": 1.29}}}},
+			map[string]any{"id": "web", "op": "LambdaOp", "inputs": []any{"places"},
+				"params": map[string]any{"fn_name": "f", "code": "import urllib.request\ndef f(inputs):\n    return urllib.request.urlopen('https://x.org').read()\n"}},
+		},
+		"fetch": map[string]any{"bad": "http://plain.example.com/", "inner": "https://10.0.0.5/x"},
+	})
+	probs := strings.Join(problemList(out["problems"]), "\n")
+	for _, want := range []string{"step web uses urllib", "fetch bad: http://plain.example.com/ must be https", "fetch inner: https://10.0.0.5/x only public"} {
+		if !strings.Contains(probs, want) {
+			t.Fatalf("missing %q in:\n%s", want, probs)
+		}
+	}
+	var doc struct {
+		Ops []struct {
+			ID   string   `yaml:"id"`
+			Data []string `yaml:"data"`
+		} `yaml:"ops"`
+	}
+	if err := yaml.Unmarshal([]byte(out["steps_yaml"].(string)), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Ops[0].Data) != 1 || doc.Ops[0].Data[0] != `{"City":"Singapore","lat":1.29}` {
+		t.Fatalf("DataOp rows are strings: %#v", doc.Ops[0])
 	}
 }

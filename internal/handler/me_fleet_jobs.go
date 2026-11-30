@@ -376,6 +376,13 @@ func MeFleetJobRun(c *gin.Context) {
 		// defaults in its own top-level `inputs:` block — which is what the
 		// SDK's optimize_workflow falls back to as well. A caller's inputs win.
 		inputs := fleetInputsFor(b.Inputs, b.Workflow)
+		// Fleet workers are offline: a `fetch:https://…` row is fetched here
+		// and the step gets the text (me_fleet_fetch.go).
+		inputs, err = fleetResolveFetches(c.Request.Context(), inputs, b.DryRun)
+		if err != nil {
+			fail(c, http.StatusUnprocessableEntity, 1422, err.Error())
+			return
+		}
 		item := map[string]any{"workflow": b.Workflow, "inputs": inputs}
 		if !b.DryRun {
 			loc := b.OutputLocation

@@ -317,27 +317,42 @@ func overlaysFromIntents(writes, resets []models.MeAppIntent, app string) map[st
 		if !w.CompletedAt.After(resetAt) {
 			continue
 		}
-		var p struct {
-			App     string `json:"app"`
+		type afwFile struct {
 			Path    string `json:"path"`
 			Op      string `json:"op"`
 			Content string `json:"content"`
 		}
+		var p struct {
+			App string `json:"app"`
+			afwFile
+			// A batch (PUT /config with definition files): the spec and its
+			// workflows/notes/data files in one intent. Until 2026-11-30 only the
+			// single-file shape was read, so every file saved with a new workflow
+			// was invisible to readers — the steps editor said
+			// "workflows/<n>.yaml isn't in this app's files" while runs used it.
+			Files []afwFile `json:"files"`
+		}
 		if json.Unmarshal([]byte(w.Payload), &p) != nil || p.App != app {
 			continue
 		}
-		rel := normAppFileRel(p.Path)
-		if rel == "" {
-			continue
+		files := p.Files
+		if p.Path != "" {
+			files = append(files, p.afwFile)
 		}
-		if cur, has := out[rel]; has && !w.CompletedAt.After(cur.At) {
-			continue
-		}
-		out[rel] = appFileOverlayEntry{
-			Content:  []byte(p.Content),
-			Deleted:  p.Op == "delete",
-			IntentID: w.ID,
-			At:       *w.CompletedAt,
+		for _, f := range files {
+			rel := normAppFileRel(f.Path)
+			if rel == "" {
+				continue
+			}
+			if cur, has := out[rel]; has && !w.CompletedAt.After(cur.At) {
+				continue
+			}
+			out[rel] = appFileOverlayEntry{
+				Content:  []byte(f.Content),
+				Deleted:  f.Op == "delete",
+				IntentID: w.ID,
+				At:       *w.CompletedAt,
+			}
 		}
 	}
 	return out

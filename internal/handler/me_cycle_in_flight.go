@@ -117,3 +117,26 @@ func likePrefix(s string) string {
 	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	return r.Replace(s) + "%"
 }
+
+// inFlightWorkflows is the set of "<app>:<loop>" with a run pressed and not
+// finished — what makes a workflow's row (and its node on the research map)
+// say "Running now" from the press, not only once a cycle dir exists.
+func inFlightWorkflows(userSub string, now time.Time) map[string]bool {
+	out := map[string]bool{}
+	if common.DB == nil || userSub == "" {
+		return out
+	}
+	var intents []models.MeAppIntent
+	if common.DB.Select("payload").
+		Where("user_sub = ? AND action = ? AND status IN ? AND created_at > ?",
+			userSub, "run_loop", []string{"pending", "claimed"}, now.Add(-inFlightWindow)).
+		Limit(50).Find(&intents).Error != nil {
+		return out
+	}
+	for _, it := range intents {
+		if app, loop := runIntentTarget(it.Payload); app != "" && loop != "" {
+			out[app+":"+loop] = true
+		}
+	}
+	return out
+}

@@ -31,15 +31,33 @@ import (
 // The step kinds the canvas edits (the Lumilake ops; lumid-ui
 // src/workflow/registry/lumilake.ts). Each line is what the model is told.
 var draftOps = []struct{ op, about string }{
-	{"LambdaOp", "Python (per row): fn_name + code (`def <fn_name>(inputs: tuple) -> str`; inputs arrive as a tuple of strings in the order listed; return a string — json.dumps a dict). Only json, re, math, np, pd are available. Fleet steps have NO internet: never call HTTP from code — put a web API's address in `fetch` and read that input instead."},
-	{"LLMChatOp", "A model call: messages (a list of {role, content}; refer to an input step by its id inside content) and config.model (default " + draftDefaultModel + ")."},
-	{"FormatOp", "String formatting: template with {name} placeholders filled from its inputs."},
-	{"DataRetrievalOp", "Read the lumid-data warehouse: data_spec {mode: sql, template: <SQL>}."},
-	{"MessageOp", "A fixed value: content."},
-	{"DataOp", "Inline literal values: data, a list of strings (one per row; a JSON object goes in as its JSON text)."},
-	{"LLMVisionOp", "A vision + text model call: messages with images from its inputs."},
-	{"EmbeddingOp", "Text embeddings over its inputs: optional config.model."},
-	{"ImageGenerationOp", "Text-to-image: optional config.model."},
+	// 2026-12-01 (operator: "make sure the chat has enough capability to generate
+	// workflows with these ops"): every op with the fields the deployed Lumilake
+	// accepts — each shape below passed the home site's dry run. A field marked
+	// REF names an earlier step id or a workflow input (and must be in inputs).
+	{"LLMChatOp", "Ask a model, once per row. messages: [{role, content}] — a content that is exactly a step/input id is replaced by that step's text per row. config: {model, max_tokens, temperature, top_p, seed, stop: [..], presence_penalty, frequency_penalty}. Where it runs: config.api: {} calls lum.id/llm (fast, no GPU; model is a lum.id/llm name: " + draftLLMModels + ") — the default when its messages read only inputs, inline data or other model steps; a model step that reads a LambdaOp, HttpFetchOp or FormatOp must run on a fleet GPU (no api; model a HuggingFace id, e.g. " + draftFleetModel + "). Structured answers: config.output_enforcement: {json_schema: {...} | text_regex: '...', mode: retry, max_attempts: 3}. Optional messages_ref: REF to a MessageOp instead of messages."},
+	{"LambdaOp", "Python. fn_name + code (`def <fn_name>(inputs: tuple) -> str`; return a string — json.dumps a dict). mode: row (default: once per row, inputs = one value per input) | list (once over all rows, inputs = a list per input) | aligned. Optional timeout_s (<=600), memory_mb (128-8192), cache. Only json, re, math, np, pd are available; NO internet."},
+	{"HttpFetchOp", "Call a web API once per row. url with {query} in it (or in params/body), query: REF whose value fills {query}, method: GET|POST, params: {k: v}, body (POST). config: {headers, timeout_sec, retries, fail_open}. Each row's result is JSON text {status_code, json, url, truncated} — parse .json in a LambdaOp. This is how a workflow reads the web (fleet steps have no internet otherwise)."},
+	{"DataRetrievalOp", "Read the lumid-data warehouse. data_spec: {type: lumid, mode: sql, template: 'SELECT … {param}', params: [{label, node: REF, path}], output_format: jsonl} | {type: lumid, mode: s3, template: 'docs/{entity}.json', params} | {type: lumid, mode: agent, description: 'the data you want, in words', max_steps}. Use data_catalog for real table names."},
+	{"FormatOp", "Fill a text template once per row: template with {name} placeholders, format_kwargs: {name: REF}."},
+	{"DataOp", "Rows written into the workflow: data, a list of strings (a JSON object goes in as its JSON text)."},
+	{"MessageOp", "A fixed list of chat messages another model step reads via messages_ref: messages: [{role, content}]."},
+	{"ClassificationOp", "Pick the best label per row (fleet GPU). query: REF (the text), candidates: REF (a row that is a JSON list of labels), config: {model: a HuggingFace id, e.g. BAAI/bge-small-en-v1.5}."},
+	{"LLMCompletionOp", "Plain text completion (fleet GPU). prompt: REF to a step/input giving ONE prompt string per row (not a FormatOp), config: {model: a HuggingFace id, max_tokens}."},
+	{"EmbeddingOp", "Embed each row's text (fleet GPU). input: REF, config: {model, e.g. BAAI/bge-small-en-v1.5}."},
+	{"LLMVisionOp", "Ask a vision model about images (fleet GPU). image_source: REF (rows carry image URLs/paths), messages, config: {model, e.g. Qwen/Qwen2.5-VL-7B-Instruct}."},
+}
+
+// draftFleetModel runs a model step on a fleet GPU (vLLM, a HuggingFace id).
+const draftFleetModel = "Qwen/Qwen2.5-7B-Instruct"
+
+// draftLLMModels are lum.id/llm's names a draft may use in API mode.
+const draftLLMModels = "qwen3.8-27b, qwen3.8-flash-next, deepseek-v4.1-flash"
+
+// draftRefFields: per op, the fields that must name an earlier step or input.
+var draftRefFields = map[string][]string{
+	"LLMVisionOp": {"image_source"}, "EmbeddingOp": {"input"}, "ImageGenerationOp": {"content"},
+	"LLMCompletionOp": {"prompt"}, "ClassificationOp": {"query", "candidates"}, "HttpFetchOp": {"query"},
 }
 
 func draftOpKnown(op string) bool {
@@ -64,7 +82,7 @@ var draftStepIDRe = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,47}$`)
 
 // draftDefaultModel is what a model step runs when the draft names none:
 // Lumilake refuses an LLMChatOp without config.model.
-const draftDefaultModel = "Qwen/Qwen2.5-7B-Instruct"
+const draftDefaultModel = "qwen3.8-27b"
 
 // draftNetCodeRe spots step code that reaches for the network, which fails on
 // the fleet ("Temporary failure in name resolution").
@@ -131,6 +149,7 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 
 	var problems []string
 	seen := map[string]bool{}
+	autoAPI := map[string]bool{} // model steps put on lum.id/llm by default, not by the draft
 	fetches := draftFetches(args["fetch"], &problems)
 	for name := range fetches {
 		seen[name] = true
@@ -181,7 +200,9 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 				problems = append(problems, fmt.Sprintf("step %s uses %s, but fleet steps have no internet — put the web address in fetch {name: https://…} and read that input instead", id, m))
 			}
 		case "LLMChatOp", "LLMVisionOp":
-			if _, ok := params["messages"].([]any); !ok {
+			_, hasMsgs := params["messages"].([]any)
+			_, hasRef := params["messages_ref"].(string)
+			if !hasMsgs && !(op == "LLMChatOp" && hasRef) {
 				problems = append(problems, fmt.Sprintf("step %s: a model step needs messages (a list of {role, content}); a top-level prompt is ignored", id))
 			}
 			if params == nil {
@@ -191,8 +212,58 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 			if cfg == nil {
 				cfg = map[string]any{}
 			}
+			model := strings.TrimSpace(fmt.Sprint(orEmpty(cfg["model"])))
+			if op == "LLMChatOp" {
+				// lum.id/llm by default (no GPU wait); a name without "/" is a
+				// lum.id/llm name, so it needs api — a fleet model is owner/name.
+				if model == "" {
+					cfg["model"] = draftDefaultModel
+					model = draftDefaultModel
+				}
+				if _, isAPI := cfg["api"]; !isAPI && !strings.Contains(model, "/") {
+					cfg["api"] = map[string]any{}
+					autoAPI[id] = true
+				}
+			} else if model == "" {
+				cfg["model"] = "Qwen/Qwen2.5-VL-7B-Instruct"
+			}
+			params["config"] = cfg
+		case "HttpFetchOp":
+			url := strings.TrimSpace(fmt.Sprint(orEmpty(params["url"])))
+			if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+				problems = append(problems, fmt.Sprintf("step %s: a HttpFetchOp needs url, a full https:// address with {query} in it (or in params/body)", id))
+			} else if !strings.Contains(url, "{query}") && !strings.Contains(fmt.Sprint(params["params"]), "{query}") && !strings.Contains(fmt.Sprint(params["body"]), "{query}") {
+				problems = append(problems, fmt.Sprintf("step %s: put {query} in the url, a param or the body — it is filled from the query REF per row", id))
+			}
+		case "MessageOp":
+			if _, ok := params["messages"].([]any); !ok {
+				problems = append(problems, fmt.Sprintf("step %s: a MessageOp needs messages (a list of {role, content})", id))
+			}
+		case "DataRetrievalOp":
+			ds, _ := params["data_spec"].(map[string]any)
+			mode := strings.TrimSpace(fmt.Sprint(orEmpty(ds["mode"])))
+			switch {
+			case ds == nil:
+				problems = append(problems, fmt.Sprintf("step %s: a DataRetrievalOp needs data_spec {type: lumid, mode, …}", id))
+			case mode == "agent" && strings.TrimSpace(fmt.Sprint(orEmpty(ds["description"]))) == "":
+				problems = append(problems, fmt.Sprintf("step %s: agent mode needs data_spec.description (the data you want, in words)", id))
+			case mode != "agent" && strings.TrimSpace(fmt.Sprint(orEmpty(ds["template"]))) == "":
+				problems = append(problems, fmt.Sprintf("step %s: %s mode needs data_spec.template", id, orDefault(mode, "sql")))
+			}
+			if ds != nil && ds["type"] == nil {
+				ds["type"] = "lumid"
+			}
+		case "LLMCompletionOp", "ClassificationOp", "EmbeddingOp", "ImageGenerationOp":
+			if params == nil {
+				params = map[string]any{}
+			}
+			cfg, _ := params["config"].(map[string]any)
+			if cfg == nil {
+				cfg = map[string]any{}
+			}
 			if strings.TrimSpace(fmt.Sprint(orEmpty(cfg["model"]))) == "" {
-				cfg["model"] = draftDefaultModel
+				cfg["model"] = map[string]string{"LLMCompletionOp": "Qwen/Qwen2.5-0.5B-Instruct", "ClassificationOp": "BAAI/bge-small-en-v1.5",
+					"EmbeddingOp": "BAAI/bge-small-en-v1.5", "ImageGenerationOp": "stabilityai/sdxl-turbo"}[op]
 			}
 			params["config"] = cfg
 		case "DataOp":
@@ -204,6 +275,22 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		case "FormatOp":
 			if strings.TrimSpace(fmt.Sprint(orEmpty(params["template"]))) == "" {
 				problems = append(problems, fmt.Sprintf("step %s: a FormatOp needs a template", id))
+			}
+		}
+		// A REF field names an earlier step or input, and the step must list it
+		// in inputs too (the engine refuses an unlisted one): checked, and added.
+		for _, f := range draftRefFields[op] {
+			r := strings.TrimSpace(fmt.Sprint(orEmpty(params[f])))
+			if r == "" {
+				problems = append(problems, fmt.Sprintf("step %s: %s needs %s — the id of an earlier step or a workflow input", id, op, f))
+				continue
+			}
+			if !seen[r] || r == id {
+				problems = append(problems, fmt.Sprintf("step %s: %s %q isn't an earlier step or a fetch input", id, f, r))
+				continue
+			}
+			if !containsString(inputs, r) {
+				inputs = append(inputs, r)
 			}
 		}
 		node := map[string]any{"id": id, "op": op}
@@ -218,6 +305,43 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		}
 		ops = append(ops, node)
 		cards = append(cards, map[string]any{"id": id, "op": op, "inputs": inputs, "note": strings.TrimSpace(fmt.Sprint(orEmpty(s["note"])))})
+	}
+
+	// lum.id/llm (API mode) can't take a Python or Web request step's output into
+	// its messages ("a Lambda message transform is not supported in API mode";
+	// a Web request upstream 500s the planner — home Lumilake, 2026-12-01). A
+	// model step reading one runs on a fleet GPU instead, said in problems only
+	// when the draft asked for api itself.
+	opOf := map[string]string{}
+	for _, o := range ops {
+		opOf[fmt.Sprint(o["id"])] = fmt.Sprint(o["op"])
+	}
+	for _, o := range ops {
+		if o["op"] != "LLMChatOp" {
+			continue
+		}
+		cfg, _ := o["config"].(map[string]any)
+		if cfg == nil || cfg["api"] == nil {
+			continue
+		}
+		var feeds []string
+		if in, ok := o["inputs"].([]string); ok {
+			for _, r := range in {
+				if opOf[r] == "LambdaOp" || opOf[r] == "HttpFetchOp" || opOf[r] == "FormatOp" {
+					feeds = append(feeds, r)
+				}
+			}
+		}
+		if len(feeds) == 0 {
+			continue
+		}
+		delete(cfg, "api")
+		if m := fmt.Sprint(orEmpty(cfg["model"])); !strings.Contains(m, "/") {
+			cfg["model"] = draftFleetModel
+		}
+		if !autoAPI[fmt.Sprint(o["id"])] {
+			problems = append(problems, fmt.Sprintf("step %s reads %s, which lum.id/llm can't take — it runs on a fleet GPU (%s) instead", o["id"], strings.Join(feeds, ", "), cfg["model"]))
+		}
 	}
 
 	// What the run returns: the steps named in outputs, else the last step. Without
@@ -472,4 +596,13 @@ func draftWorkflowToolDef() map[string]any {
 			"required": []string{"title", "steps"},
 		},
 	}
+}
+
+func containsString(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }

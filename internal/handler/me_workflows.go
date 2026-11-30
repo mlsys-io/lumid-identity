@@ -586,6 +586,16 @@ func MeWorkflows(c *gin.Context) {
 		rows = kept
 	}
 
+	// A run pressed and not finished marks its workflow running from the press
+	// (the cycle-dir check above sees nothing on a cloud pod).
+	if live := inFlightWorkflows(userID, time.Now()); len(live) > 0 {
+		for i := range rows {
+			if rows[i].Kind == "scheduled" && live[rows[i].App+":"+rows[i].Name] {
+				rows[i].Running = true
+			}
+		}
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"ret_code": 0, "message": "ok",
 		"data": gin.H{

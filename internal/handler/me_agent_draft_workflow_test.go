@@ -104,3 +104,26 @@ func TestViewingContextCarriesTheOpenDraft(t *testing.T) {
 		t.Fatal("no draft, no draft block")
 	}
 }
+
+func TestDraftWorkflowFlagsAnOutputLumilakeRefuses(t *testing.T) {
+	args := umbrellaArgs()
+	steps := args["steps"].([]any)
+	args["steps"] = append(steps, map[string]any{"id": "words", "op": "FormatOp", "inputs": []any{"decide"}, "params": map[string]any{"template": "{decide}"}})
+	out, _ := toolDraftWorkflow(args)
+	if !strings.Contains(strings.Join(problemList(out["problems"]), " | "), "an output must be a model") {
+		t.Fatalf("a FormatOp output should be flagged: %v", out["problems"])
+	}
+}
+
+func TestFleetInputsFor(t *testing.T) {
+	if got := fleetInputsFor(map[string]any{"city": []any{"SG"}}, "ops: []"); got["city"] == nil {
+		t.Fatalf("caller wins: %v", got)
+	}
+	if got := fleetInputsFor(nil, "inputs:\n  city: [SG]\nops: []\n"); got["city"] == nil {
+		t.Fatalf("declared defaults next: %v", got)
+	}
+	got := fleetInputsFor(nil, "ops:\n  - {id: a, op: LambdaOp}\n")
+	if rows, ok := got["run"].([]any); !ok || len(rows) != 1 {
+		t.Fatalf("no inputs at all → one row: %v", got)
+	}
+}

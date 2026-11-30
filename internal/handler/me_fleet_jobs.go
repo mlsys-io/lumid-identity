@@ -375,10 +375,7 @@ func MeFleetJobRun(c *gin.Context) {
 		// inputs (422 "inputs is required" otherwise), and a workflow carries
 		// defaults in its own top-level `inputs:` block — which is what the
 		// SDK's optimize_workflow falls back to as well. A caller's inputs win.
-		inputs := b.Inputs
-		if len(inputs) == 0 {
-			inputs = declaredWorkflowInputs(b.Workflow)
-		}
+		inputs := fleetInputsFor(b.Inputs, b.Workflow)
 		item := map[string]any{"workflow": b.Workflow, "inputs": inputs}
 		if !b.DryRun {
 			loc := b.OutputLocation
@@ -1160,4 +1157,21 @@ func MeFleetJobCancel(c *gin.Context) {
 	// whichever it was, rather than this call guessing.
 	_ = row
 	ok(c, "", gin.H{"id": id.String(), "cancel_requested": true})
+}
+
+// fleetInputsFor: what a Lumilake job is given. The caller's inputs win, then
+// the workflow's own top-level `inputs:` defaults. A workflow that reads no
+// input at all (its first step fetches or computes everything itself — the
+// operator's umbrella workflow, 2026-11-30) still has to be given SOMETHING:
+// Lumilake rejects empty inputs ("inputs is required") and counts rows from
+// the input lists. One row, `run: ["1"]`, is one run of the graph. Verified by
+// a dry run against the home fleet: valid, worker assigned.
+func fleetInputsFor(given map[string]any, workflow string) map[string]any {
+	if len(given) > 0 {
+		return given
+	}
+	if declared := declaredWorkflowInputs(workflow); len(declared) > 0 {
+		return declared
+	}
+	return map[string]any{"run": []any{"1"}}
 }

@@ -48,8 +48,9 @@ func TestDraftWorkflowRendersStepsAndSavesNothing(t *testing.T) {
 	if f := doc.Inputs["forecast"]; len(f) != 1 || !strings.HasPrefix(f[0], "fetch:https://api.open-meteo.com/") {
 		t.Fatalf("the web input is a fetch: row: %v", doc.Inputs)
 	}
-	if cfg, _ := doc.Ops[1]["config"].(map[string]any); cfg["model"] != draftDefaultModel {
-		t.Fatalf("a model step without a model gets the default: %v", doc.Ops[1])
+	// It reads a Python step, which lum.id/llm can't take: a fleet model.
+	if cfg, _ := doc.Ops[1]["config"].(map[string]any); cfg["model"] != draftFleetModel || cfg["api"] != nil {
+		t.Fatalf("a model step reading Python runs on the fleet: %v", doc.Ops[1])
 	}
 	if len(doc.Ops) != 2 || doc.Ops[0]["id"] != "weather" || doc.Ops[1]["op"] != "LLMChatOp" || doc.Ops[0]["fn_name"] != "fetch" {
 		t.Fatalf("ops: %#v", doc.Ops)
@@ -166,5 +167,88 @@ func TestDraftWorkflowFleetRules(t *testing.T) {
 	}
 	if len(doc.Ops[0].Data) != 1 || doc.Ops[0].Data[0] != `{"City":"Singapore","lat":1.29}` {
 		t.Fatalf("DataOp rows are strings: %#v", doc.Ops[0])
+	}
+}
+
+// 2026-12-01: the drafter knows every op the engine accepts, and checks them.
+func TestDraftWorkflowOpCatalogChecks(t *testing.T) {
+	out, _ := toolDraftWorkflow(map[string]any{
+		"title": "t",
+		"steps": []any{
+			map[string]any{"id": "city", "op": "DataOp", "params": map[string]any{"data": []any{"Singapore"}}},
+			map[string]any{"id": "geo", "op": "HttpFetchOp", "params": map[string]any{"url": "https://geocoding-api.open-meteo.com/v1/search?name={query}", "query": "city"}},
+			map[string]any{"id": "nourl", "op": "HttpFetchOp", "params": map[string]any{"url": "https://x.org/a", "query": "city"}},
+			map[string]any{"id": "look", "op": "LLMVisionOp", "params": map[string]any{"messages": []any{map[string]any{"role": "user", "content": "x"}}}},
+			map[string]any{"id": "find", "op": "DataRetrievalOp", "params": map[string]any{"data_spec": map[string]any{"mode": "agent"}}},
+			map[string]any{"id": "say", "op": "LLMChatOp", "inputs": []any{"geo"}, "params": map[string]any{"messages": []any{map[string]any{"role": "user", "content": "geo"}}}},
+		},
+	})
+	probs := strings.Join(problemList(out["problems"]), "\n")
+	for _, want := range []string{"step nourl: put {query}", "step look: LLMVisionOp needs image_source", "step find: agent mode needs data_spec.description"} {
+		if !strings.Contains(probs, want) {
+			t.Fatalf("missing %q in:\n%s", want, probs)
+		}
+	}
+	if strings.Contains(probs, "step geo") {
+		t.Fatalf("a good HttpFetchOp was flagged:\n%s", probs)
+	}
+	var doc struct {
+		Ops []map[string]any `yaml:"ops"`
+	}
+	if err := yaml.Unmarshal([]byte(out["steps_yaml"].(string)), &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range doc.Ops {
+		switch o["id"] {
+		case "geo": // its query REF is added to inputs
+			if in, _ := o["inputs"].([]any); len(in) != 1 || in[0] != "city" {
+				t.Fatalf("geo inputs: %v", o["inputs"])
+			}
+		case "say": // reads a Web request step → a fleet GPU, not lum.id/llm
+			cfg, _ := o["config"].(map[string]any)
+			if cfg["model"] != draftFleetModel || cfg["api"] != nil {
+				t.Fatalf("say config: %v", cfg)
+			}
+		case "find":
+			if ds, _ := o["data_spec"].(map[string]any); ds["type"] != "lumid" {
+				t.Fatalf("data_spec type: %v", o["data_spec"])
+			}
+		}
+	}
+}
+
+// API mode can't read a Python / Web request step (home Lumilake, 2026-12-01):
+// such a model step drafts onto a fleet GPU.
+func TestDraftWorkflowModelAfterPythonRunsOnTheFleet(t *testing.T) {
+	out, _ := toolDraftWorkflow(map[string]any{
+		"title": "t",
+		"fetch": map[string]any{"forecast": "https://api.open-meteo.com/v1/forecast?latitude=1.29"},
+		"steps": []any{
+			map[string]any{"id": "weather", "op": "LambdaOp", "inputs": []any{"forecast"}, "params": map[string]any{"fn_name": "f", "code": "def f(inputs):\n    return inputs[0]\n"}},
+			map[string]any{"id": "brief", "op": "LLMChatOp", "inputs": []any{"weather"}, "params": map[string]any{"messages": []any{map[string]any{"role": "user", "content": "weather"}}}},
+			map[string]any{"id": "hello", "op": "LLMChatOp", "inputs": []any{"forecast"}, "params": map[string]any{"messages": []any{map[string]any{"role": "user", "content": "forecast"}}}},
+		},
+	})
+	if p := problemList(out["problems"]); len(p) != 0 {
+		t.Fatalf("a default placement isn't a problem: %v", p)
+	}
+	var doc struct {
+		Ops []map[string]any `yaml:"ops"`
+	}
+	if err := yaml.Unmarshal([]byte(out["steps_yaml"].(string)), &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range doc.Ops {
+		cfg, _ := o["config"].(map[string]any)
+		switch o["id"] {
+		case "brief":
+			if cfg["api"] != nil || cfg["model"] != draftFleetModel {
+				t.Fatalf("brief reads Python → fleet: %v", cfg)
+			}
+		case "hello":
+			if cfg["api"] == nil || cfg["model"] != draftDefaultModel {
+				t.Fatalf("hello reads an input → lum.id/llm: %v", cfg)
+			}
+		}
 	}
 }

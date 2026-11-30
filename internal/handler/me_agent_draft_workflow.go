@@ -155,6 +155,20 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 	if len(outs) == 0 && len(ops) > 0 {
 		outs = []string{fmt.Sprint(ops[len(ops)-1]["id"])}
 	}
+	// Lumilake only accepts a model, warehouse-query or Python step as an output
+	// ("OutputOp … must be an LLMOp, DataRetrievalOp or LambdaOp").
+	for _, o := range outs {
+		for _, op := range ops {
+			if fmt.Sprint(op["id"]) != o {
+				continue
+			}
+			switch fmt.Sprint(op["op"]) {
+			case "LambdaOp", "LLMChatOp", "LLMVisionOp", "DataRetrievalOp":
+			default:
+				problems = append(problems, fmt.Sprintf("the run returns %s, a %s — an output must be a model (LLMChatOp), warehouse query (DataRetrievalOp) or Python (LambdaOp) step; end with one of those", o, op["op"]))
+			}
+		}
+	}
 
 	stepsYAML, err := draftStepsYAML(title, about, ops, outs)
 	if err != nil {

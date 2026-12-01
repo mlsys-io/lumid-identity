@@ -447,6 +447,8 @@ func Register(r *gin.Engine) {
 			// me_agent_claude_code.go) — beats aborting the fetch, which
 			// SIGKILLed the CLI and discarded partial work.
 			me.POST("/agent/chat/interrupt", MeAgentChatInterrupt)
+			// Studio's tools over MCP, for Claude Code in the user's sandbox (me_mcp.go).
+			me.POST("/mcp", MeMCP)
 			// A detached turn (stream_id): replay + follow after a reload, and Stop.
 			me.GET("/agent/chat/stream/:id", MeAgentChatStreamResume)
 			me.POST("/agent/chat/stream/:id/stop", MeAgentChatStreamStop)

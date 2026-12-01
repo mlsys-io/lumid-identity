@@ -1174,11 +1174,19 @@ func MeFleetJobCancel(c *gin.Context) {
 // the input lists. One row, `run: ["1"]`, is one run of the graph. Verified by
 // a dry run against the home fleet: valid, worker assigned.
 func fleetInputsFor(given map[string]any, workflow string) map[string]any {
-	if len(given) > 0 {
-		return given
+	// MERGE, given wins per name (2026-12-01). It used to REPLACE the declared
+	// inputs whenever any were given, so a run that set only `city` dropped the
+	// graph's other inputs (a `forecast: [fetch:…]` default) and Lumilake
+	// refused the job. The runtime now passes run arguments for declared inputs.
+	out := map[string]any{}
+	for k, v := range declaredWorkflowInputs(workflow) {
+		out[k] = v
 	}
-	if declared := declaredWorkflowInputs(workflow); len(declared) > 0 {
-		return declared
+	for k, v := range given {
+		out[k] = v
 	}
-	return map[string]any{"run": []any{"1"}}
+	if len(out) == 0 {
+		return map[string]any{"run": []any{"1"}}
+	}
+	return out
 }

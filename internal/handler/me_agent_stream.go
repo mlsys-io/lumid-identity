@@ -124,6 +124,19 @@ func MeAgentChatStream(c *gin.Context) {
 	role := currentUserRole(c)
 	pa := poolAccessFor(c)
 	c.Request = c.Request.WithContext(withPoolAccess(c.Request.Context(), pa))
+	// A named turn outlives the browser (2026-12-01: a refresh mid-turn lost a
+	// 4-minute build). Its context drops the request's cancellation; Stop cancels it.
+	var sink *chatStreamSink
+	if sid := strings.TrimSpace(body.StreamID); sid != "" {
+		dctx, dcancel := context.WithCancel(context.WithoutCancel(c.Request.Context()))
+		if s, ok := openChatStreamSink(userID, sid, dcancel); ok {
+			sink = s
+			c.Request = c.Request.WithContext(dctx)
+			defer func() { sink.close(); dcancel() }()
+		} else {
+			dcancel()
+		}
+	}
 	provider, providerNote, anyOpen := resolveProviderForCaller(body.Model, role, pa)
 	if !anyOpen {
 		fail(c, http.StatusForbidden, 1005, "no model is available to your Claude pool — ask an operator to enable on-prem for it")
@@ -167,10 +180,28 @@ func MeAgentChatStream(c *gin.Context) {
 	// alongside the main loop, and the SSE writer is not safe for
 	// concurrent use.
 	var emitMu sync.Mutex
+	clientGone := false
 	emit := func(payload map[string]any) bool {
 		emitMu.Lock()
 		defer emitMu.Unlock()
 		b, _ := json.Marshal(payload)
+		if sink != nil {
+			// Detached: record every event; write to the browser while it's
+			// there; keep going when it isn't. Only Stop ends the turn early.
+			sink.add(b, payload["type"] == "done")
+			if !clientGone {
+				if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", b); err != nil {
+					clientGone = true
+				} else {
+					c.Writer.Flush()
+				}
+			}
+			if sink.stopRequested() {
+				sink.markStopped()
+				return false
+			}
+			return true
+		}
 		if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", b); err != nil {
 			return false
 		}

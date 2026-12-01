@@ -2119,6 +2119,11 @@ type meAgentChatBody struct {
 	//
 	// Names an allowlisted tool the caller already has; it cannot widen access.
 	ToolChoice string `json:"tool_choice,omitempty"`
+	// StreamID names this turn (client-chosen, 8–64 of [A-Za-z0-9-]). With it the
+	// turn is DETACHED from the browser request and recorded for resume
+	// (me_agent_stream_resume.go): a reload no longer kills it. Absent = the old
+	// request-bound behaviour.
+	StreamID string `json:"stream_id,omitempty"`
 	// Optional structured "what the user is looking at" payload from the
 	// Studio shell (ViewingContext in StudioContext.ts). Rendered into a
 	// per-request system block + tool grounding hints so "this run" /

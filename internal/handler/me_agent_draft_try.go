@@ -13,6 +13,7 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"gopkg.in/yaml.v3"
 
 	"lumid_identity/internal/common"
@@ -82,8 +84,46 @@ func draftTryInputs(given map[string]any, workflow string) map[string]any {
 	return out
 }
 
-func toolDraftTry(ctx context.Context, userID string, args map[string]any) (map[string]any, bool) {
+// Per-turn limits (2026-12-01: one turn called draft_try 53 times over 20
+// minutes, resending the same failing draft a dozen times and never answering).
+const (
+	draftTryMaxPerTurn  = 4 // tries (submissions)
+	draftTryMaxReads    = 6 // job_id reads
+	draftTryReadWait    = 30 * time.Second
+	draftTryKeyCount    = "draftTry.n"
+	draftTryKeyReads    = "draftTry.reads"
+	draftTryKeyFailures = "draftTry.failed"
+)
+
+// turnCounter bumps and returns a per-request (per-turn) counter; 0 limits when c is nil.
+func turnCounter(c *gin.Context, key string) int {
+	if c == nil {
+		return 0
+	}
+	n := c.GetInt(key) + 1
+	c.Set(key, n)
+	return n
+}
+
+func turnFailures(c *gin.Context) map[string]string {
+	if c == nil {
+		return map[string]string{}
+	}
+	if v, ok := c.Get(draftTryKeyFailures); ok {
+		if m, ok := v.(map[string]string); ok {
+			return m
+		}
+	}
+	m := map[string]string{}
+	c.Set(draftTryKeyFailures, m)
+	return m
+}
+
+func toolDraftTry(c *gin.Context, ctx context.Context, userID string, args map[string]any) (map[string]any, bool) {
 	if jid := strings.TrimSpace(argStr(args, "job_id")); jid != "" {
+		if c != nil && turnCounter(c, draftTryKeyReads) > draftTryMaxReads {
+			return map[string]any{"error": "That's enough reads of this try for one turn. Tell the person it is still running, with its job id, and stop; they can ask you to check later."}, false
+		}
 		id, valid := parseFleetJobID(jid)
 		if !valid || id.Kind != fleetKindLL {
 			return map[string]any{"error": "job_id is not a try from draft_try"}, false
@@ -92,7 +132,7 @@ func toolDraftTry(ctx context.Context, userID string, args map[string]any) (map[
 		if common.DB.Where("site = ? AND kind = ? AND native_id = ? AND user_sub = ?", id.Site, id.Kind, id.Native, userID).First(&row).Error != nil {
 			return map[string]any{"error": "no such try"}, false
 		}
-		return draftTryRead(ctx, userID, id, 0)
+		return draftTryRead(ctx, userID, id, draftTryReadWait)
 	}
 	workflow := strings.TrimSpace(argStr(args, "steps_yaml"))
 	if workflow == "" {
@@ -107,6 +147,19 @@ func toolDraftTry(ctx context.Context, userID string, args map[string]any) (map[
 	}
 	if len(workflow) > fleetMaxWorkflowBytes {
 		return map[string]any{"error": "the draft is too large to try"}, false
+	}
+	// The shape Lumilake 500s on (Lumilake#202): a lum.id/llm model step that
+	// reads a web, Python or template step. Run it on the fleet model, as
+	// draft_workflow does, and say so.
+	workflow, moved := draftTryFixAPIReads(workflow)
+	given0, _ := args["inputs"].(map[string]any)
+	key := draftTryKey(workflow, given0)
+	failures := turnFailures(c)
+	if prev, seen := failures[key]; seen {
+		return map[string]any{"error": "This exact draft already failed this turn (" + prev + "). Don't resend it: change what the error points at, or stop and tell the person what failed."}, false
+	}
+	if n := turnCounter(c, draftTryKeyCount); c != nil && n > draftTryMaxPerTurn {
+		return map[string]any{"error": fmt.Sprintf("That's %d tries this turn — stop here. Tell the person in plain words what you tried, what failed (quote the errors above) and what you would change; let them decide.", draftTryMaxPerTurn)}, false
 	}
 	site := strings.TrimSpace(argStr(args, "site"))
 	if site == "" {
@@ -131,7 +184,12 @@ func toolDraftTry(ctx context.Context, userID string, args map[string]any) (map[
 	resp, code := fleetDo(ctx, fleetCall{method: http.MethodPost, url: base + "/api/v1/jobs", bearer: bearer,
 		body: body, contentType: "application/json", headers: map[string]string{"Workflow-Format": "yaml"}})
 	if code < 200 || code >= 300 {
-		return map[string]any{"error": fmt.Sprintf("the fleet refused the draft (HTTP %d): %s", code, fleetClip(string(resp), 600))}, false
+		why := fmt.Sprintf("the fleet refused the draft (HTTP %d): %s", code, fleetClip(string(resp), 600))
+		if code >= 500 {
+			why = fmt.Sprintf("the fleet failed with an internal error (HTTP %d) — a fault in the fleet, not a detail of the draft; resending it, or small variations, won't help. Tell the person.", code)
+		}
+		failures[key] = why
+		return map[string]any{"error": why}, false
 	}
 	rec := fleetJSON(resp)
 	native := ""
@@ -151,7 +209,16 @@ func toolDraftTry(ctx context.Context, userID string, args map[string]any) (map[
 	}
 	common.DB.Create(&models.MeFleetJob{Site: site, Kind: fleetKindLL, NativeID: native, UserSub: userID,
 		Format: fleetFormatLumilake, Name: fleetClip("Try: "+title, 128), Status: "queued"})
-	return draftTryRead(ctx, userID, id, draftTryWait)
+	out, ok := draftTryRead(ctx, userID, id, draftTryWait)
+	if len(moved) > 0 {
+		out["changed"] = fmt.Sprintf("Ran %s on the fleet model (%s): a lum.id/llm model step can't read a web, Python or template step's output (a Lumilake fault). Make the same change in the draft.", strings.Join(moved, ", "), draftFleetModel)
+	}
+	if !ok {
+		if e, _ := out["error"].(string); e != "" {
+			failures[key] = fleetClip(e, 200)
+		}
+	}
+	return out, ok
 }
 
 // draftTryRead waits up to `wait` for the try to finish, then says how it went.
@@ -288,4 +355,65 @@ func workflowDeclaredInputs(userID, app, loop string) (map[string]bool, bool) {
 		return names, true
 	}
 	return nil, false
+}
+
+// draftTryFixAPIReads moves every lum.id/llm (config.api) LLMChatOp that reads a
+// LambdaOp, HttpFetchOp or FormatOp onto the fleet model; returns the new YAML
+// and the moved step ids. Unparseable YAML is returned unchanged.
+func draftTryFixAPIReads(workflow string) (string, []string) {
+	var doc map[string]any
+	if yaml.Unmarshal([]byte(workflow), &doc) != nil {
+		return workflow, nil
+	}
+	ops, _ := doc["ops"].([]any)
+	kindOf := map[string]string{}
+	for _, raw := range ops {
+		if o, ok := raw.(map[string]any); ok {
+			kindOf[fmt.Sprint(o["id"])] = fmt.Sprint(o["op"])
+		}
+	}
+	var moved []string
+	for _, raw := range ops {
+		o, ok := raw.(map[string]any)
+		if !ok || fmt.Sprint(o["op"]) != "LLMChatOp" {
+			continue
+		}
+		cfg, _ := o["config"].(map[string]any)
+		if cfg == nil {
+			continue
+		}
+		if _, api := cfg["api"]; !api {
+			continue
+		}
+		ins, _ := o["inputs"].([]any)
+		reads := false
+		for _, in := range ins {
+			switch kindOf[strings.Split(fmt.Sprint(in), ".")[0]] {
+			case "LambdaOp", "HttpFetchOp", "FormatOp":
+				reads = true
+			}
+		}
+		if !reads {
+			continue
+		}
+		delete(cfg, "api")
+		if m := fmt.Sprint(orEmpty(cfg["model"])); !strings.Contains(m, "/") {
+			cfg["model"] = draftFleetModel
+		}
+		moved = append(moved, fmt.Sprint(o["id"]))
+	}
+	if len(moved) == 0 {
+		return workflow, nil
+	}
+	b, err := yaml.Marshal(doc)
+	if err != nil {
+		return workflow, nil
+	}
+	return string(b), moved
+}
+
+// draftTryKey identifies one try: the draft and its inputs.
+func draftTryKey(workflow string, inputs map[string]any) string {
+	b, _ := json.Marshal(inputs)
+	return fmt.Sprintf("%x", sha256.Sum256(append([]byte(workflow), b...)))
 }

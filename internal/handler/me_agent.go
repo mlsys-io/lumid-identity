@@ -3266,6 +3266,9 @@ workflow canvas is where it gets made, not an install:
      inputs, e.g. {city: "Singapore"}. It runs the DRAFT once and saves nothing. workflow_run runs a SAVED
      workflow — never use it for a draft. Say what a run did only from its own result (its outputs, its
      steps); never claim an input was used, or name a step, that the result doesn't show.
+     A failed try: change only what its error points at and try once more; if that fails too, STOP and tell
+     the person what failed and what you'd change. Never resend the same draft, and never explore the fleet's
+     behaviour with throwaway drafts — draft_try allows a few tries per turn.
 If the tool returns problems, fix them and call it again in the same turn.
 
 ## Linking into the Studio
@@ -5547,7 +5550,7 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 		if c != nil && c.Request != nil {
 			ctx = c.Request.Context()
 		}
-		return toolDraftTry(ctx, userID, args)
+		return toolDraftTry(c, ctx, userID, args)
 
 	case "compose_workflow":
 		intent, _ := args["intent"].(string)

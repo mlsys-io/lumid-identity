@@ -148,6 +148,7 @@ func MeAgentChatStream(c *gin.Context) {
 		log.Printf("me_agent: provider downgrade: %s", providerNote)
 	}
 	provider, autoRouted := autoRouteForCaller(userID, body.Messages, provider, role, pa, body.Context, body.Mode)
+	provider = codeOnlyProvider(provider, role, pa) // Studio chat is Claude Code only (me_agent_code_only.go)
 	apiKey, err := provider.keyFn()
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, 1503, "chat unavailable: "+err.Error())

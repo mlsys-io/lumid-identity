@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -197,14 +198,33 @@ func fleetResolveFetches(ctx context.Context, inputs map[string]any, dryRun bool
 			}
 			list = []any{s}
 		}
-		rows := make([]any, 0, len(list))
+		// An address may name other inputs — fetch:https://wttr.in/{city}?format=j1
+		// (2026-12-01: a web request step upstream of a model step crashes
+		// Lumilake, so the web data a model reads comes in as a web input; the
+		// city has to reach its address). Each {name} is filled from that input,
+		// one fetched row per value of it.
+		expanded := make([]any, 0, len(list))
 		for _, x := range list {
+			s, isStr := x.(string)
+			if !isStr || !strings.HasPrefix(strings.TrimSpace(s), fleetFetchPrefix) {
+				expanded = append(expanded, x)
+				continue
+			}
+			for _, addr := range fleetFillAddress(strings.TrimPrefix(strings.TrimSpace(s), fleetFetchPrefix), inputs) {
+				expanded = append(expanded, fleetFetchPrefix+addr)
+			}
+		}
+		rows := make([]any, 0, len(expanded))
+		for _, x := range expanded {
 			s, isStr := x.(string)
 			if !isStr || !strings.HasPrefix(strings.TrimSpace(s), fleetFetchPrefix) {
 				rows = append(rows, x)
 				continue
 			}
 			addr := strings.TrimPrefix(strings.TrimSpace(s), fleetFetchPrefix)
+			if fleetPlaceholderRe.MatchString(addr) {
+				return nil, fmt.Errorf("input %s: %s names an input this run doesn't have (%s)", name, addr, fleetPlaceholderRe.FindString(addr))
+			}
 			u, err := fleetFetchURL(addr)
 			if err != nil {
 				return nil, fmt.Errorf("input %s: %s %s", name, addr, err.Error())
@@ -226,4 +246,63 @@ func fleetResolveFetches(ctx context.Context, inputs map[string]any, dryRun bool
 		out[name] = rows
 	}
 	return out, nil
+}
+
+var fleetPlaceholderRe = regexp.MustCompile(`\{[A-Za-z_][A-Za-z0-9_]*\}`)
+
+// fleetFillAddress fills each {name} in addr from the run's input `name` (a
+// plain value, not another web input), URL-escaped. An input with several
+// values gives one address per value (the first such input; others use their
+// first value). No placeholders → addr unchanged.
+func fleetFillAddress(addr string, inputs map[string]any) []string {
+	names := fleetPlaceholderRe.FindAllString(addr, -1)
+	if len(names) == 0 {
+		return []string{addr}
+	}
+	valuesOf := func(n string) []string {
+		var vals []string
+		switch v := inputs[n].(type) {
+		case string:
+			vals = []string{v}
+		case []any:
+			for _, x := range v {
+				vals = append(vals, fmt.Sprint(x))
+			}
+		case []string:
+			vals = v
+		}
+		var out []string
+		for _, s := range vals {
+			if !strings.HasPrefix(strings.TrimSpace(s), fleetFetchPrefix) {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	fill := func(a, ph, val string) string { return strings.ReplaceAll(a, ph, url.QueryEscape(val)) }
+	// The first placeholder with several values sets the rows.
+	var rowsFrom string
+	for _, ph := range names {
+		if len(valuesOf(strings.Trim(ph, "{}"))) > 1 {
+			rowsFrom = ph
+			break
+		}
+	}
+	base := addr
+	for _, ph := range names {
+		if ph == rowsFrom {
+			continue
+		}
+		if vals := valuesOf(strings.Trim(ph, "{}")); len(vals) > 0 {
+			base = fill(base, ph, vals[0])
+		}
+	}
+	if rowsFrom == "" {
+		return []string{base}
+	}
+	var out []string
+	for _, v := range valuesOf(strings.Trim(rowsFrom, "{}")) {
+		out = append(out, fill(base, rowsFrom, v))
+	}
+	return out
 }

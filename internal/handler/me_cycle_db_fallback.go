@@ -113,6 +113,7 @@ func cycleRowFromStore(r models.MeAppRun) (cycleListItem, bool) {
 		if v, ok := m["parent_run_id"].(string); ok {
 			item.ParentRunID = v
 		}
+		item.Args = runArgsFrom(m["args"])
 		// The run's OWN declared metric, as the runner recorded it.
 		//
 		// The runs table scored a run from the trajectory endpoint alone, so a

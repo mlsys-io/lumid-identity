@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -31,7 +32,9 @@ import (
 )
 
 const (
-	draftTryWait   = 90 * time.Second
+	// Under Claude Code's MCP tool timeout (a 90 s wait timed out client-side
+	// and the model resent the try, 2026-12-01); past it, the job id is read.
+	draftTryWait   = 45 * time.Second
 	draftTryPoll   = 3 * time.Second
 	draftTryOutMax = 6000 // bytes of outputs handed back to the model
 )
@@ -89,7 +92,7 @@ func draftTryInputs(given map[string]any, workflow string) map[string]any {
 const (
 	draftTryMaxPerTurn  = 4 // tries (submissions)
 	draftTryMaxReads    = 6 // job_id reads
-	draftTryReadWait    = 30 * time.Second
+	draftTryReadWait    = 40 * time.Second
 	draftTryKeyCount    = "draftTry.n"
 	draftTryKeyReads    = "draftTry.reads"
 	draftTryKeyFailures = "draftTry.failed"
@@ -152,6 +155,7 @@ func toolDraftTry(c *gin.Context, ctx context.Context, userID string, args map[s
 	// reads a web, Python or template step. Run it on the fleet model, as
 	// draft_workflow does, and say so.
 	workflow, moved := draftTryFixAPIReads(workflow)
+	workflow, _ = dropPreloadedImports(workflow)
 	// The shape the fleet always fails (HTTP 500): a model step downstream of a
 	// web request step. Said before sending, with the way that works.
 	if bad := llmDownstreamOfHTTPFetch(draftTryOps(workflow)); len(bad) > 0 {
@@ -433,4 +437,43 @@ func draftTryOps(workflow string) []map[string]any {
 		return nil
 	}
 	return doc.Ops
+}
+
+// A LambdaOp that feeds a model step runs inline on the worker, where import
+// statements are refused (422 "imports 'json' … not available"); json, re and
+// math are preloaded there. Drop those import lines (2026-12-01: every draft
+// the chat wrote had `import json` and needed a debugging round to remove it).
+var preloadedImportRe = regexp.MustCompile(`(?m)^[ \t]*import[ \t]+(json|re|math)([ \t]*,[ \t]*(json|re|math))*[ \t]*\r?\n`)
+
+func stripPreloadedImports(code string) string { return preloadedImportRe.ReplaceAllString(code, "") }
+
+// dropPreloadedImports applies stripPreloadedImports to every LambdaOp in a
+// steps file; returns the new YAML and whether anything changed.
+func dropPreloadedImports(workflow string) (string, bool) {
+	var doc map[string]any
+	if yaml.Unmarshal([]byte(workflow), &doc) != nil {
+		return workflow, false
+	}
+	ops, _ := doc["ops"].([]any)
+	changed := false
+	for _, raw := range ops {
+		o, ok := raw.(map[string]any)
+		if !ok || fmt.Sprint(o["op"]) != "LambdaOp" {
+			continue
+		}
+		if code, ok := o["code"].(string); ok {
+			if c := stripPreloadedImports(code); c != code {
+				o["code"] = c
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return workflow, false
+	}
+	b, err := yaml.Marshal(doc)
+	if err != nil {
+		return workflow, false
+	}
+	return string(b), true
 }

@@ -55,3 +55,16 @@ func TestDraftTryRefusesAnExactRepeatOfAFailure(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+func TestPreloadedImportsAreDropped(t *testing.T) {
+	code := "def f(inputs):\n    import json\n    import re, math\n    import requests\n    return json.dumps(inputs)\n"
+	got := stripPreloadedImports(code)
+	if strings.Contains(got, "import json") || strings.Contains(got, "import re, math") || !strings.Contains(got, "import requests") {
+		t.Fatalf("got:\n%s", got)
+	}
+	wf := "ops:\n- id: p\n  op: LambdaOp\n  fn_name: f\n  code: |\n    def f(inputs):\n        import json\n        return json.dumps(inputs)\n"
+	out, changed := dropPreloadedImports(wf)
+	if !changed || strings.Contains(out, "import json") {
+		t.Fatalf("changed=%v:\n%s", changed, out)
+	}
+}

@@ -222,6 +222,12 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		case "LambdaOp":
 			fn := strings.TrimSpace(fmt.Sprint(orEmpty(params["fn_name"])))
 			code := fmt.Sprint(orEmpty(params["code"]))
+			// json, re and math are preloaded; an import line is refused where a
+			// LambdaOp runs inline (feeding a model step) — drop it.
+			if c := stripPreloadedImports(code); c != code && params != nil {
+				params["code"] = c
+				code = c
+			}
 			if fn == "" || !strings.Contains(code, "def "+fn) {
 				problems = append(problems, fmt.Sprintf("step %s: a LambdaOp needs fn_name and code that defines def %s(inputs)", id, orDefault(fn, "<fn_name>")))
 			}

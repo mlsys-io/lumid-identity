@@ -156,6 +156,7 @@ func toolDraftTry(c *gin.Context, ctx context.Context, userID string, args map[s
 	// draft_workflow does, and say so.
 	workflow, moved := draftTryFixAPIReads(workflow)
 	workflow, _ = dropPreloadedImports(workflow)
+	workflow = raiseReasoningBudgets(workflow)
 	// The shape the fleet always fails (HTTP 500): a model step downstream of a
 	// web request step. Said before sending, with the way that works.
 	if bad := inlineLambdaProblems(draftTryOps(workflow)); len(bad) > 0 {
@@ -265,6 +266,13 @@ func draftTryRead(ctx context.Context, userID string, id fleetJobID, wait time.D
 						outputs = string(s[:draftTryOutMax]) + "…(clipped)"
 					}
 					out["outputs"] = outputs
+					src := res["result"]
+					if src == nil {
+						src = any(res)
+					}
+					if empty := emptyOutputs(src); len(empty) > 0 {
+						out["empty"] = fmt.Sprintf("%s came back empty (null). For a model step that usually means its max_tokens was spent reasoning (lum.id/llm models think first — give it 2048+), or its messages name no step/input that has text.", strings.Join(empty, ", "))
+					}
 				}
 			}
 			return out, status == "succeeded"
@@ -479,4 +487,53 @@ func dropPreloadedImports(workflow string) (string, bool) {
 		return workflow, false
 	}
 	return string(b), true
+}
+
+// raiseReasoningBudgets applies raiseReasoningBudget to every op in a steps file.
+func raiseReasoningBudgets(workflow string) string {
+	var doc map[string]any
+	if yaml.Unmarshal([]byte(workflow), &doc) != nil {
+		return workflow
+	}
+	ops, _ := doc["ops"].([]any)
+	changed := false
+	for _, raw := range ops {
+		if o, ok := raw.(map[string]any); ok && raiseReasoningBudget(o) {
+			changed = true
+		}
+	}
+	if !changed {
+		return workflow
+	}
+	b, err := yaml.Marshal(doc)
+	if err != nil {
+		return workflow
+	}
+	return string(b)
+}
+
+// emptyOutputs lists output names whose every row is empty or "null".
+func emptyOutputs(outputs any) []string {
+	m, _ := outputs.(map[string]any)
+	if inner, ok := m["outputs"].(map[string]any); ok {
+		m = inner
+	}
+	var out []string
+	for _, g := range m {
+		graph, _ := g.(map[string]any)
+		for name, rows := range graph {
+			list, _ := rows.([]any)
+			empty := len(list) > 0
+			for _, r := range list {
+				if s := strings.TrimSpace(fmt.Sprint(r)); s != "" && s != "null" && s != "<nil>" {
+					empty = false
+				}
+			}
+			if empty {
+				out = append(out, name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }

@@ -72,3 +72,18 @@ func TestInlineLambdaRulesAreCheckedUpFront(t *testing.T) {
 		t.Fatalf("problems: %v", probs)
 	}
 }
+
+// lum.id/llm models reason first: a small max_tokens comes back null.
+func TestLumidLLMStepsGetAReasoningBudget(t *testing.T) {
+	o := map[string]any{"op": "LLMChatOp", "config": map[string]any{"api": map[string]any{}, "max_tokens": 200}}
+	if !raiseReasoningBudget(o) || o["config"].(map[string]any)["max_tokens"] != reasoningMaxTokensFloor {
+		t.Fatalf("got %v", o)
+	}
+	fleet := map[string]any{"op": "LLMChatOp", "config": map[string]any{"model": "Qwen/Qwen2.5-7B-Instruct", "max_tokens": 200}}
+	if raiseReasoningBudget(fleet) {
+		t.Fatal("a fleet model step keeps its budget")
+	}
+	if got := emptyOutputs(map[string]any{"outputs": map[string]any{"graph_0": map[string]any{"verdict": []any{"null"}, "ok": []any{"x"}}}}); len(got) != 1 || got[0] != "verdict" {
+		t.Fatalf("empty = %v", got)
+	}
+}

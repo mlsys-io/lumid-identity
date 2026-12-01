@@ -35,7 +35,7 @@ var draftOps = []struct{ op, about string }{
 	// workflows with these ops"): every op with the fields the deployed Lumilake
 	// accepts — each shape below passed the home site's dry run. A field marked
 	// REF names an earlier step id or a workflow input (and must be in inputs).
-	{"LLMChatOp", "Ask a model, once per row. messages: [{role, content}] — a content that is exactly a step/input id is replaced by that step's text per row. config: {model, max_tokens, temperature, top_p, seed, stop: [..], presence_penalty, frequency_penalty}. Where it runs: config.api: {} calls lum.id/llm (fast, no GPU; model is a lum.id/llm name: " + draftLLMModels + ") — the default when its messages read only inputs, inline data or other model steps; a model step that reads a LambdaOp, HttpFetchOp or FormatOp must run on a fleet GPU (no api; model a HuggingFace id, e.g. " + draftFleetModel + "). Structured answers: config.output_enforcement: {json_schema: {...} | text_regex: '...', mode: retry, max_attempts: 3}. Optional messages_ref: REF to a MessageOp instead of messages."},
+	{"LLMChatOp", "Ask a model, once per row. messages: [{role, content}] — a content that is exactly a step/input id is replaced by that step's text per row. config: {model, max_tokens, temperature, top_p, seed, stop: [..], presence_penalty, frequency_penalty}. lum.id/llm models reason before they answer: max_tokens is at least 2048 there (a smaller budget is spent thinking and the answer comes back null). Where it runs: config.api: {} calls lum.id/llm (fast, no GPU; model is a lum.id/llm name: " + draftLLMModels + ") — the default when its messages read only inputs, inline data or other model steps; a model step that reads a LambdaOp, HttpFetchOp or FormatOp must run on a fleet GPU (no api; model a HuggingFace id, e.g. " + draftFleetModel + "). Structured answers: config.output_enforcement: {json_schema: {...} | text_regex: '...', mode: retry, max_attempts: 3}. Optional messages_ref: REF to a MessageOp instead of messages."},
 	{"LambdaOp", "Python. fn_name + code (`def <fn_name>(inputs: tuple) -> str`; return a string — json.dumps a dict). mode: row (default: once per row, inputs = one value per input) | list (once over all rows, inputs = a list per input) | aligned. Optional timeout_s (<=600), memory_mb (128-8192), cache. Only json, re, math, np, pd are available (already loaded — write no import lines); NO internet. A LambdaOp whose output a model step reads runs INLINE: no import lines and no try/except there — guard with if/else and .get() instead."},
 	{"HttpFetchOp", "Call a web API once per row. url with {query} in it (or in params/body), query: REF whose value fills {query}, method: GET|POST, params: {k: v}, body (POST). config: {headers, timeout_sec, retries, fail_open}. Each row's result is JSON text {status_code, json, url, truncated} — parse .json in a LambdaOp. This is how a workflow reads the web (fleet steps have no internet otherwise)."},
 	{"DataRetrievalOp", "Read the lumid-data warehouse. data_spec: {type: lumid, mode: sql, template: 'SELECT … {param}', params: [{label, node: REF, path}], output_format: jsonl} | {type: lumid, mode: s3, template: 'docs/{entity}.json', params} | {type: lumid, mode: agent, description: 'the data you want, in words', max_steps}. Use data_catalog for real table names."},
@@ -422,6 +422,9 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 	for _, id := range llmDownstreamOfHTTPFetch(ops) {
 		problems = append(problems, fmt.Sprintf("step %s is a model step downstream of a web request step (HttpFetchOp) — the fleet can't run that (Lumilake fault). Fetch the page with `fetch` instead: {name: \"https://…{city}…\"}; a {name} in the address is filled from that input when the run starts. Then parse it in a LambdaOp and give that to the model.", id))
 	}
+	for _, o := range ops {
+		raiseReasoningBudget(o)
+	}
 	// A LambdaOp a model step reads runs inline on the worker, where the engine
 	// refuses imports and exception handling (422 "references 'Exception'…",
 	// 2026-12-01). Caught here so the first try runs.
@@ -761,4 +764,45 @@ func inlineLambdaProblems(ops []map[string]any) []string {
 		}
 	}
 	return out
+}
+
+// lum.id/llm's models (qwen3.8, flash-next, deepseek) reason before answering;
+// with a small max_tokens the whole budget goes to reasoning and the step's
+// output is null — "succeeded", with nothing in it (2026-12-01: max_tokens 200
+// and 300 both came back null). A lum.id/llm model step gets at least this.
+const reasoningMaxTokensFloor = 2048
+
+// raiseReasoningBudget lifts a lum.id/llm (config.api) model step's max_tokens to
+// the floor; reports whether it changed anything.
+func raiseReasoningBudget(o map[string]any) bool {
+	switch fmt.Sprint(o["op"]) {
+	case "LLMChatOp", "LLMCompletionOp", "LLMVisionOp", "ClassificationOp":
+	default:
+		return false
+	}
+	cfg, _ := o["config"].(map[string]any)
+	if cfg == nil {
+		return false
+	}
+	if _, api := cfg["api"]; !api {
+		return false
+	}
+	var n float64
+	switch v := cfg["max_tokens"].(type) {
+	case int:
+		n = float64(v)
+	case float64:
+		n = v
+	case int64:
+		n = float64(v)
+	case nil:
+		n = 0
+	default:
+		return false
+	}
+	if n >= reasoningMaxTokensFloor {
+		return false
+	}
+	cfg["max_tokens"] = reasoningMaxTokensFloor
+	return true
 }

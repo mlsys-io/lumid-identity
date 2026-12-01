@@ -48,6 +48,10 @@ type cycleListItem struct {
 	// a flat linear chain. Empty for ordinary (root) runs.
 	ParentRunID string `json:"parent_run_id,omitempty"`
 	BranchLabel string `json:"branch_label,omitempty"`
+	// Args — the inputs the run was asked to run with ({"city": "Singapore"}),
+	// as the runner recorded them (LumidOS _run_args_for_record, 2026-12-01).
+	// The Runs list says them on each row. Omitted when the run had none.
+	Args map[string]any `json:"args,omitempty"`
 	// KeyMetric — the run's own declared metric value, as the runner recorded
 	// it (`primary_metric` in the cycle summary). Optional and omitted when the
 	// run recorded none, so a list row never implies a measurement that does
@@ -144,6 +148,7 @@ func MeCyclesList(c *gin.Context) {
 						if v, ok := raw["branch_label"].(string); ok {
 							item.BranchLabel = v
 						}
+						item.Args = runArgsFrom(raw["args"])
 						// Same fallback the run store provides: a cycle.json that
 						// recorded its declared metric answers the table's Metric
 						// column without a second request.
@@ -623,4 +628,26 @@ func jsoniInt(n int64) string {
 func jsoniFloat(n float64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// runArgsFrom reads a run's recorded inputs: a small map of strings (or lists
+// of strings). Anything else — or more than 12 names — is not shown.
+func runArgsFrom(v any) map[string]any {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) == 0 || len(m) > 12 {
+		return nil
+	}
+	out := map[string]any{}
+	for k, x := range m {
+		switch t := x.(type) {
+		case string:
+			out[k] = t
+		case []any:
+			out[k] = t
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

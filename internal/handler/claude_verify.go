@@ -38,9 +38,18 @@ type claudeVerifyBody struct {
 }
 
 // verifyAnthropic makes a minimal live call and returns (valid, httpStatus, reason).
+// verifyProbeModel is only the model the 1-token probe names. Validity must NOT depend on it: Anthropic checks the
+// credential before it resolves the model, so a 404 "model: ..." (model retired or not offered to this account) still
+// means the token authenticated. The old pinned claude-sonnet-4-5-20250929 started returning exactly that 404, and
+// every re-added account was then rejected as "Invalid token: model: claude-sonnet-4-5-20250929" (2026-12-01).
+const verifyProbeModel = "claude-opus-5-5"
+
+// anthropicMessagesURL is a variable so tests can point the probe at a local server.
+var anthropicMessagesURL = "https://api.anthropic.com/v1/messages"
+
 func verifyAnthropic(token string) (bool, int, string) {
-	reqBody := []byte(`{"model":"claude-sonnet-4-5-20250929","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`)
-	req, err := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", bytes.NewReader(reqBody))
+	reqBody := []byte(`{"model":"` + verifyProbeModel + `","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`)
+	req, err := http.NewRequest(http.MethodPost, anthropicMessagesURL, bytes.NewReader(reqBody))
 	if err != nil {
 		return false, 0, "request build failed"
 	}
@@ -62,6 +71,9 @@ func verifyAnthropic(token string) (bool, int, string) {
 	switch {
 	case resp.StatusCode == 200 || resp.StatusCode == 400 || resp.StatusCode == 429:
 		// Authenticated (400 = keyed but bad body; 429 = keyed but rate-limited).
+		return true, resp.StatusCode, "authenticated"
+	case resp.StatusCode == 404:
+		// Authenticated; only the probe model was not found (see verifyProbeModel).
 		return true, resp.StatusCode, "authenticated"
 	case resp.StatusCode == 401 || resp.StatusCode == 403:
 		return false, resp.StatusCode, "invalid or unauthorized credential"

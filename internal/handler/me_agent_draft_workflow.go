@@ -36,7 +36,7 @@ var draftOps = []struct{ op, about string }{
 	// accepts — each shape below passed the home site's dry run. A field marked
 	// REF names an earlier step id or a workflow input (and must be in inputs).
 	{"LLMChatOp", "Ask a model, once per row. messages: [{role, content}] — a content that is exactly a step/input id is replaced by that step's text per row. config: {model, max_tokens, temperature, top_p, seed, stop: [..], presence_penalty, frequency_penalty}. Where it runs: config.api: {} calls lum.id/llm (fast, no GPU; model is a lum.id/llm name: " + draftLLMModels + ") — the default when its messages read only inputs, inline data or other model steps; a model step that reads a LambdaOp, HttpFetchOp or FormatOp must run on a fleet GPU (no api; model a HuggingFace id, e.g. " + draftFleetModel + "). Structured answers: config.output_enforcement: {json_schema: {...} | text_regex: '...', mode: retry, max_attempts: 3}. Optional messages_ref: REF to a MessageOp instead of messages."},
-	{"LambdaOp", "Python. fn_name + code (`def <fn_name>(inputs: tuple) -> str`; return a string — json.dumps a dict). mode: row (default: once per row, inputs = one value per input) | list (once over all rows, inputs = a list per input) | aligned. Optional timeout_s (<=600), memory_mb (128-8192), cache. Only json, re, math, np, pd are available; NO internet."},
+	{"LambdaOp", "Python. fn_name + code (`def <fn_name>(inputs: tuple) -> str`; return a string — json.dumps a dict). mode: row (default: once per row, inputs = one value per input) | list (once over all rows, inputs = a list per input) | aligned. Optional timeout_s (<=600), memory_mb (128-8192), cache. Only json, re, math, np, pd are available (already loaded — write no import lines); NO internet. A LambdaOp whose output a model step reads runs INLINE: no import lines and no try/except there — guard with if/else and .get() instead."},
 	{"HttpFetchOp", "Call a web API once per row. url with {query} in it (or in params/body), query: REF whose value fills {query}, method: GET|POST, params: {k: v}, body (POST). config: {headers, timeout_sec, retries, fail_open}. Each row's result is JSON text {status_code, json, url, truncated} — parse .json in a LambdaOp. This is how a workflow reads the web (fleet steps have no internet otherwise)."},
 	{"DataRetrievalOp", "Read the lumid-data warehouse. data_spec: {type: lumid, mode: sql, template: 'SELECT … {param}', params: [{label, node: REF, path}], output_format: jsonl} | {type: lumid, mode: s3, template: 'docs/{entity}.json', params} | {type: lumid, mode: agent, description: 'the data you want, in words', max_steps}. Use data_catalog for real table names."},
 	{"FormatOp", "Fill a text template once per row: template with {name} placeholders, format_kwargs: {name: REF}."},
@@ -422,6 +422,12 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 	for _, id := range llmDownstreamOfHTTPFetch(ops) {
 		problems = append(problems, fmt.Sprintf("step %s is a model step downstream of a web request step (HttpFetchOp) — the fleet can't run that (Lumilake fault). Fetch the page with `fetch` instead: {name: \"https://…{city}…\"}; a {name} in the address is filled from that input when the run starts. Then parse it in a LambdaOp and give that to the model.", id))
 	}
+	// A LambdaOp a model step reads runs inline on the worker, where the engine
+	// refuses imports and exception handling (422 "references 'Exception'…",
+	// 2026-12-01). Caught here so the first try runs.
+	for _, id := range inlineLambdaProblems(ops) {
+		problems = append(problems, fmt.Sprintf("step %s feeds a model step, so it runs inline: no try/except and no import lines there (json/re/math are loaded) — guard with if/else and .get() instead", id))
+	}
 	// The workflow's inputs are information, not problems (2026-12-01, operator:
 	// the note belongs on the canvas — and a "problem" told the model to fix it
 	// and call again). They are returned as `inputs`; the canvas shows each as an
@@ -716,6 +722,42 @@ func llmDownstreamOfHTTPFetch(ops []map[string]any) []string {
 			if hasFetchUp(id, map[string]bool{}) {
 				out = append(out, id)
 			}
+		}
+	}
+	return out
+}
+
+var inlineForbiddenRe = regexp.MustCompile(`(?m)^\s*(try\s*:|except\b|import\s|from\s+\S+\s+import\s)|\bException\b`)
+
+// inlineLambdaProblems: LambdaOps read directly by a model step whose code uses
+// what an inline LambdaOp can't (try/except, Exception, import lines).
+func inlineLambdaProblems(ops []map[string]any) []string {
+	feedsModel := map[string]bool{}
+	for _, o := range ops {
+		switch fmt.Sprint(o["op"]) {
+		case "LLMChatOp", "LLMCompletionOp", "LLMVisionOp", "ClassificationOp", "EmbeddingOp":
+			var ins []string
+			switch v := o["inputs"].(type) {
+			case []string:
+				ins = v
+			case []any:
+				for _, x := range v {
+					ins = append(ins, fmt.Sprint(x))
+				}
+			}
+			for _, in := range ins {
+				feedsModel[strings.Split(in, ".")[0]] = true
+			}
+		}
+	}
+	var out []string
+	for _, o := range ops {
+		id := fmt.Sprint(o["id"])
+		if fmt.Sprint(o["op"]) != "LambdaOp" || !feedsModel[id] {
+			continue
+		}
+		if code, _ := o["code"].(string); inlineForbiddenRe.MatchString(code) {
+			out = append(out, id)
 		}
 	}
 	return out

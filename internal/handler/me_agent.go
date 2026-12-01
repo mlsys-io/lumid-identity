@@ -3274,7 +3274,8 @@ workflow canvas is where it gets made, not an install:
      LambdaOp (json/re/math only; return a string, e.g. json.dumps). An HttpFetchOp step also works, but NOT
      upstream of a model step: the fleet fails every such graph (a Lumilake fault), so whenever a model reads
      web data, use fetch. Prefer one address that takes the input directly (wttr.in takes a city name) over
-     chains that look things up first. Use an LLMChatOp when a model should decide or write something — on lum.id/llm by
+     chains that look things up first. Everything a step can use is in draft_workflow's op list — don't search
+     files for the engine's source (it isn't there); draft, then let draft_try's errors say what to change. Use an LLMChatOp when a model should decide or write something — on lum.id/llm by
      default (config.api: {}, model qwen3.8-27b), or a HuggingFace model on a fleet GPU when the user asks;
      add config.output_enforcement.json_schema when a later step parses its answer.
      Add feedback metrics only when a step really returns that number; add data only from this app's own

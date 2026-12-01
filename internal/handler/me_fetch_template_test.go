@@ -51,3 +51,24 @@ func TestDraftFetchTemplateDeclaresItsInput(t *testing.T) {
 		t.Fatalf("problems: %v", p)
 	}
 }
+
+// A LambdaOp a model step reads runs inline: try/except and imports are caught
+// before the fleet refuses them.
+func TestInlineLambdaRulesAreCheckedUpFront(t *testing.T) {
+	res, _ := toolDraftWorkflow(map[string]any{
+		"title": "Umbrella",
+		"fetch": map[string]any{"weather": "https://wttr.in/{city}?format=j1"},
+		"steps": []any{
+			map[string]any{"id": "summary", "op": "LambdaOp", "inputs": []any{"weather"}, "params": map[string]any{"fn_name": "f",
+				"code": "def f(inputs):\n    try:\n        d = json.loads(inputs[0])\n    except Exception:\n        d = {}\n    return json.dumps(d)\n"}},
+			map[string]any{"id": "answer", "op": "LLMChatOp", "inputs": []any{"summary"}, "params": map[string]any{"messages": []any{map[string]any{"role": "user", "content": "summary"}}}},
+			map[string]any{"id": "side", "op": "LambdaOp", "inputs": []any{"weather"}, "params": map[string]any{"fn_name": "g",
+				"code": "def g(inputs):\n    try:\n        return 'x'\n    except Exception:\n        return 'y'\n"}},
+		},
+	})
+	probs, _ := res["problems"].([]string)
+	joined := strings.Join(probs, " | ")
+	if !strings.Contains(joined, "step summary feeds a model step") || strings.Contains(joined, "step side feeds") {
+		t.Fatalf("problems: %v", probs)
+	}
+}

@@ -158,6 +158,9 @@ func toolDraftTry(c *gin.Context, ctx context.Context, userID string, args map[s
 	workflow, _ = dropPreloadedImports(workflow)
 	// The shape the fleet always fails (HTTP 500): a model step downstream of a
 	// web request step. Said before sending, with the way that works.
+	if bad := inlineLambdaProblems(draftTryOps(workflow)); len(bad) > 0 {
+		return map[string]any{"error": "Not sent: " + strings.Join(bad, ", ") + " feeds a model step, so it runs inline on the worker, where try/except and import lines are refused. Remove them (json/re/math are loaded; guard with if/else and .get()) and try again."}, false
+	}
 	if bad := llmDownstreamOfHTTPFetch(draftTryOps(workflow)); len(bad) > 0 {
 		return map[string]any{"error": "Not sent: " + strings.Join(bad, ", ") + " is a model step downstream of a web request step (HttpFetchOp), which the fleet can't run (a Lumilake fault — it fails every time). " +
 			"Replace the web request with a web input: draft_workflow `fetch` {name: \"https://…{city}…\"} — a {name} in the address is filled from that input when the run starts — parse it in a LambdaOp, and give that to the model."}, false

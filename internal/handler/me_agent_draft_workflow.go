@@ -302,9 +302,17 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 				problems = append(problems, fmt.Sprintf("step %s: %s needs %s — the id of an earlier step or a workflow input", id, op, f))
 				continue
 			}
-			if !seen[r] || r == id {
-				problems = append(problems, fmt.Sprintf("step %s: %s %q isn't an earlier step or a fetch input", id, f, r))
+			if r == id {
+				problems = append(problems, fmt.Sprintf("step %s: %s can't name the step itself", id, f))
 				continue
+			}
+			// Not a step or a fetch: a workflow input set per run (like city),
+			// declared at the top of the steps file — not a problem.
+			if !seen[r] {
+				if _, isFetch := fetches[r]; !isFetch && !runInputSeen[r] {
+					runInputSeen[r] = true
+					runInputs = append(runInputs, r)
+				}
 			}
 			if !containsString(inputs, r) {
 				inputs = append(inputs, r)
@@ -390,11 +398,16 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		}
 	}
 
+	// The workflow's inputs are information, not problems (2026-12-01, operator:
+	// the note belongs on the canvas — and a "problem" told the model to fix it
+	// and call again). They are returned as `inputs`; the canvas shows each as an
+	// input node ("set per run · default Singapore"). Only a missing default is
+	// worth fixing.
+	inputsOut := map[string]string{}
 	for _, name := range runInputs {
-		if d := inputDefaults[name]; d != "" {
-			problems = append(problems, fmt.Sprintf("%q is an input of the workflow, set per run (default %q)", name, d))
-		} else {
-			problems = append(problems, fmt.Sprintf("%q is an input of the workflow, set per run — give it a default in inputs, e.g. {%q: \"…\"}", name, name))
+		inputsOut[name] = inputDefaults[name]
+		if inputDefaults[name] == "" {
+			problems = append(problems, fmt.Sprintf("input %q has no default — give one in inputs, e.g. {%q: \"…\"}, so Try it and Run start filled in", name, name))
 		}
 	}
 	stepsYAML, err := draftStepsYAML(title, about, ops, outs, fetches, runInputs, inputDefaults)
@@ -407,6 +420,7 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		"title":      title,
 		"about":      about,
 		"steps_yaml": stepsYAML,
+		"inputs":     inputsOut, // the workflow's own inputs → default (shown on the canvas)
 		"steps":      cards,
 		"saved":      false,
 		"next":       "The draft is now in the app's New workflow canvas (tabs Steps · Data · Compute · Feedback · Name). Tell the user, in one or two lines, what each step does and to review the tabs and press Create workflow — nothing is saved or run until they do. For changes, call draft_workflow again with the WHOLE updated draft.",

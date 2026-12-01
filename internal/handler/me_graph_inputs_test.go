@@ -32,9 +32,13 @@ func TestDraftDeclaresTheInputsItsStepsRead(t *testing.T) {
 	if !reflect.DeepEqual(doc.Inputs["city"], []string{"Singapore"}) {
 		t.Fatalf("city not declared with its default: %v\n%s", doc.Inputs, yml)
 	}
+	// An input is information, not a problem (the canvas shows it).
+	if in, _ := res["inputs"].(map[string]string); in["city"] != "Singapore" {
+		t.Fatalf("inputs = %v", res["inputs"])
+	}
 	probs, _ := res["problems"].([]string)
-	if !strings.Contains(strings.Join(probs, " | "), `"city" is an input of the workflow, set per run (default "Singapore")`) {
-		t.Fatalf("problems = %v", probs)
+	if strings.Contains(strings.Join(probs, " | "), "city") {
+		t.Fatalf("city must not be a problem: %v", probs)
 	}
 }
 

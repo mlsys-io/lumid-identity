@@ -1190,15 +1190,19 @@ var llmProviders = []llmProvider{
 		// So this chip was offered to every ordinary user (minRole "user") and
 		// could never answer. deepseek-v4-flash is the in-house model this lane
 		// was reaching for, and it is the one claude-proxy allows.
-		id:                "claude-code-qwen35",
-		displayName:       "DeepSeek-V4.1-Flash (Code)",
-		endpoint:          "",
-		upstreamModel:     "lumid-llm/deepseek-v4.1-flash",
-		authHeader:        "",
-		authPrefix:        "",
-		keyFn:             claudeCodeKeyFn,
-		supportsVision:    false,
-		minRole:           "admin", // qwen lane
+		id:             "claude-code-qwen35",
+		displayName:    "DeepSeek-V4.1-Flash (Code)",
+		endpoint:       "",
+		upstreamModel:  "lumid-llm/deepseek-v4.1-flash",
+		authHeader:     "",
+		authPrefix:     "",
+		keyFn:          claudeCodeKeyFn,
+		supportsVision: false,
+		// Everyone (2026-12-01, operator: "user can get deepseek"): the Studio chat
+		// is Claude Code only, and DeepSeek is what users chat on. claude-proxy
+		// allows the id for any role; OpenRouter overflow follows the user's own
+		// pool (X-Lumid-Openrouter), so it stays on our GPUs unless a pool allows it.
+		minRole:           "user",
 		dailyBudgetTokens: -1,
 	},
 	// REMOVED 2026-09-01: claude-code-glm53 (glm-5.3-flash). Part of the same
@@ -1351,12 +1355,23 @@ func MeAgentModels(c *gin.Context) {
 	pa := poolAccessFor(c)
 	out := make([]item, 0, len(llmProviders))
 	defP, _ := defaultProviderForCaller(role, pa)
+	codeOnly := chatEngineCodeOnly()
+	if codeOnly {
+		defP, _ = defaultCodeProviderForCaller(role, pa)
+	}
 	def := defP.id
 	for _, p := range llmProviders {
 		if !providerPoolAllowed(role, pa, p) {
 			continue // policy: hide providers the caller's role or Claude pool closes
 		}
-		out = append(out, item{ID: p.id, DisplayName: p.displayName, Default: p.id == def, AppTools: !isClaudeCodeProvider(p)})
+		if codeOnly && !isClaudeCodeProvider(p) {
+			continue // Studio chat is Claude Code only; Code models carry Studio's tools over MCP
+		}
+		name := p.displayName
+		if codeOnly {
+			name = strings.TrimSuffix(name, " (Code)") // every entry is Code now
+		}
+		out = append(out, item{ID: p.id, DisplayName: name, Default: p.id == def, AppTools: codeOnly || !isClaudeCodeProvider(p)})
 	}
 	c.JSON(http.StatusOK, gin.H{"models": out})
 }
@@ -2321,6 +2336,7 @@ func MeAgentChat(c *gin.Context) {
 		log.Printf("me_agent: provider downgrade: %s", providerNote)
 	}
 	provider, autoRouted := autoRouteForCaller(userID, body.Messages, provider, role, pa, body.Context, body.Mode)
+	provider = codeOnlyProvider(provider, role, pa)
 	_ = autoRouted // surfaced via usage event in the stream handler; non-streaming response also signals via the model field below.
 	apiKey, err := provider.keyFn()
 	if err != nil {

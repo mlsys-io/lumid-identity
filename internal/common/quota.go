@@ -819,22 +819,21 @@ func ClaudePoolUsage(db *gorm.DB, userSub string, now time.Time) (ClaudePoolStat
 		scanBound = sevenBound
 	}
 
-	var row struct {
-		FiveTokens      int
-		SevenTokens     int
-		OpusFiveTokens  int
-		OpusSevenTokens int
-	}
-	w := ClaudeWeightedTokensSQL("")
-	if err := db.Raw(fmt.Sprintf(`
+	key := fmt.Sprintf("%s|%d|%d", userSub, fiveBound.UnixNano(), sevenBound.UnixNano())
+	row, err := cachedPoolSum(key, func() (poolSumRow, error) {
+		var row poolSumRow
+		err := db.Raw(fmt.Sprintf(`
 		SELECT
 		  COALESCE(SUM(CASE WHEN ts >= ? THEN %[1]s ELSE 0 END), 0) AS five_tokens,
 		  COALESCE(SUM(CASE WHEN ts >= ? THEN %[1]s ELSE 0 END), 0) AS seven_tokens,
 		  COALESCE(SUM(CASE WHEN ts >= ? AND model LIKE 'claude-opus%%' THEN %[1]s ELSE 0 END), 0) AS opus_five_tokens,
 		  COALESCE(SUM(CASE WHEN ts >= ? AND model LIKE 'claude-opus%%' THEN %[1]s ELSE 0 END), 0) AS opus_seven_tokens
 		FROM   usage_events
-		WHERE  user_sub = ? AND kind = 'claude_proxy' AND model LIKE 'claude-%%' AND ts >= ?`, w),
-		fiveBound, sevenBound, fiveBound, sevenBound, userSub, scanBound).Scan(&row).Error; err != nil {
+		WHERE  user_sub = ? AND kind = 'claude_proxy' AND model LIKE 'claude-%%' AND ts >= ?`, ClaudeWeightedTokensSQL("")),
+			fiveBound, sevenBound, fiveBound, sevenBound, userSub, scanBound).Scan(&row).Error
+		return row, err
+	})
+	if err != nil {
 		return status, err
 	}
 	status.FiveHourUsed = row.FiveTokens
@@ -1075,4 +1074,78 @@ func optStr(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// ── One usage sum per user at a time (2026-12-01) ──
+//
+// Every pooled-Claude request computes the caller's 5 h / 7 d usage by summing
+// usage_events. One heavy user (2.1k requests in 2 h, 211k rows in 7 d) had 44
+// copies of that sum running at once, 16-25 s each: MySQL saturated and every
+// other write queued behind it ("Couldn't create it: queue new app intent").
+// Concurrent callers for the same user and windows now share one query, and the
+// result is reused for poolSumTTL — a few seconds of staleness is harmless for
+// a quota gate.
+
+type poolSumRow struct {
+	FiveTokens      int
+	SevenTokens     int
+	OpusFiveTokens  int
+	OpusSevenTokens int
+}
+
+type poolSumEntry struct {
+	done chan struct{}
+	at   time.Time
+	row  poolSumRow
+	err  error
+}
+
+const poolSumTTL = 5 * time.Second
+
+var (
+	poolSumMu sync.Mutex
+	poolSums  = map[string]*poolSumEntry{}
+)
+
+func cachedPoolSum(key string, compute func() (poolSumRow, error)) (poolSumRow, error) {
+	poolSumMu.Lock()
+	if e, ok := poolSums[key]; ok {
+		select {
+		case <-e.done:
+			if e.err == nil && time.Since(e.at) < poolSumTTL {
+				poolSumMu.Unlock()
+				return e.row, nil
+			}
+		default: // in flight: wait for it
+			poolSumMu.Unlock()
+			<-e.done
+			return e.row, e.err
+		}
+	}
+	e := &poolSumEntry{done: make(chan struct{})}
+	poolSums[key] = e
+	if len(poolSums) > 4096 {
+		for k, old := range poolSums {
+			select {
+			case <-old.done:
+				if time.Since(old.at) >= poolSumTTL {
+					delete(poolSums, k)
+				}
+			default:
+			}
+		}
+	}
+	poolSumMu.Unlock()
+
+	e.row, e.err = compute()
+	e.at = time.Now()
+	close(e.done)
+	if e.err != nil {
+		poolSumMu.Lock()
+		if poolSums[key] == e {
+			delete(poolSums, key)
+		}
+		poolSumMu.Unlock()
+	}
+	return e.row, e.err
 }

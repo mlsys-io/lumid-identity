@@ -2979,7 +2979,8 @@ func renderViewingContext(ctx map[string]any) string {
 		if len(d) > 6000 {
 			d = d[:6000] + "\n… (cut)"
 		}
-		b.WriteString("The New workflow canvas is open with this UNSAVED draft. To change it, call draft_workflow with the WHOLE updated draft (keep what the user didn't ask to change):\n")
+		b.WriteString("The New workflow canvas is open with this UNSAVED draft. To change it, call draft_workflow with the WHOLE updated draft (keep what the user didn't ask to change). " +
+			"To test or run THIS draft (\"try it with Singapore\"), call draft_try with steps_yaml = the draft below and its inputs — never workflow_run, which runs a SAVED workflow of that name:\n")
 		b.WriteString(d)
 		b.WriteString("\n")
 	}
@@ -3261,6 +3262,10 @@ workflow canvas is where it gets made, not an install:
   3. Then reply in 2–4 short lines: what each step does (one line each, plain words) and "It's in the
      canvas — check the tabs and press Create workflow." Don't paste the YAML; the canvas shows it.
   4. For changes ("use Celsius", "add a step that…"), call draft_workflow again with the WHOLE updated draft.
+  5. To test the draft ("run it for Singapore"), call draft_try with the same steps (or steps_yaml) and its
+     inputs, e.g. {city: "Singapore"}. It runs the DRAFT once and saves nothing. workflow_run runs a SAVED
+     workflow — never use it for a draft. Say what a run did only from its own result (its outputs, its
+     steps); never claim an input was used, or name a step, that the result doesn't show.
 If the tool returns problems, fix them and call it again in the same turn.
 
 ## Linking into the Studio
@@ -3922,6 +3927,7 @@ func buildToolDefs() []map[string]any {
 		// list 2026-11-30 — draft_workflow drafts into the Studio workflow canvas
 		// instead. Its handler stays for old threads that still call it.
 		draftWorkflowToolDef(),
+		draftTryToolDef(),
 		{
 			"name":        "add_skill_to_workflow",
 			"description": "Add a skill from the marketplace to an existing scheduled workflow's skill_imports[]. Updates the tenant's .user-overrides.yaml. Use after compose_workflow when the user wants to extend an already-installed workflow.",
@@ -5179,6 +5185,11 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 			return map[string]any{"error": "app and loop required"}, false
 		}
 		oneshotArgs := oneshotArgsFrom(args)
+		// Refuse arguments the workflow doesn't take rather than run it with them
+		// silently ignored (2026-12-01: {city} went to a workflow with no city input).
+		if why := workflowInputProblem(userID, app, loop, oneshotArgs); why != "" {
+			return map[string]any{"error": why, "ran": false}, false
+		}
 		jobID, err := agentEnqueueOneshot(userID, app, loop, oneshotArgs)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, false
@@ -5530,6 +5541,13 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 
 	case "draft_workflow":
 		return toolDraftWorkflow(args)
+
+	case "draft_try":
+		ctx := context.Background()
+		if c != nil && c.Request != nil {
+			ctx = c.Request.Context()
+		}
+		return toolDraftTry(ctx, userID, args)
 
 	case "compose_workflow":
 		intent, _ := args["intent"].(string)

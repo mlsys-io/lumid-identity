@@ -348,6 +348,10 @@ func MeAgentChatStream(c *gin.Context) {
 	// calls with none used to send a bare `done`, which the UI renders as the
 	// tool chips and nothing else — an answer that silently never came.
 	sawText := false
+	// nudged: the model ended a turn with no words once already and was asked to
+	// answer (2026-12-01: deepseek returned 0 tokens, and once stopped right after
+	// two draft_workflow calls — both reached the person as a blank reply).
+	nudged := false
 	emitTurn := func(ev map[string]any) bool {
 		if ev["type"] == "text" {
 			sawText = true
@@ -397,6 +401,23 @@ func MeAgentChatStream(c *gin.Context) {
 			break
 		}
 		if stopReason != "tool_use" || len(toolUses) == 0 {
+			if !sawText && !nudged && ctx.Err() == nil {
+				// No words yet: ask once, in the same conversation, for the answer.
+				nudged = true
+				log.Printf("[me-agent] empty answer, nudging provider=%s user=%s stop=%q tools=%d out_tok=%d",
+					provider.id, userID, stopReason, len(turnToolCalls), outTok)
+				// The empty turn itself isn't echoed: a reasoning-only assistant
+				// message is rejected by some upstreams.
+				nudge := "Answer my last message now, in plain words."
+				if len(turnToolCalls) > 0 {
+					nudge = "You ran the tools above. Now answer me in plain words: what you did, what came back, and what I should do next."
+				}
+				anthMsgs = appendUserText(anthMsgs, nudge)
+				continue
+			}
+			if !sawText && len(turnToolCalls) == 0 {
+				emit(map[string]any{"type": "error", "message": "The model returned an empty answer. Ask again, or pick a different model."})
+			}
 			if !sawText && len(turnToolCalls) > 0 {
 				log.Printf("[me-agent] empty answer after tools provider=%s user=%s stop=%q tools=%d in_tok=%d",
 					provider.id, userID, stopReason, len(turnToolCalls), totalInputTokens)
@@ -762,4 +783,29 @@ func intOf(v any) int {
 		return x
 	}
 	return 0
+}
+
+// appendUserText adds a user-side line after the conversation so far: to the
+// last user message when it is one (its tool_result blocks keep their place),
+// else as a new user message — so roles keep alternating.
+func appendUserText(msgs []map[string]any, text string) []map[string]any {
+	if n := len(msgs); n > 0 && msgs[n-1]["role"] == "user" {
+		last := map[string]any{}
+		for k, v := range msgs[n-1] {
+			last[k] = v
+		}
+		switch c := last["content"].(type) {
+		case string:
+			last["content"] = c + "\n\n" + text
+		case []map[string]any:
+			last["content"] = append(append([]map[string]any{}, c...), map[string]any{"type": "text", "text": text})
+		case []any:
+			last["content"] = append(append([]any{}, c...), map[string]any{"type": "text", "text": text})
+		default:
+			return append(msgs, map[string]any{"role": "user", "content": text})
+		}
+		out := append([]map[string]any{}, msgs[:n-1]...)
+		return append(out, last)
+	}
+	return append(msgs, map[string]any{"role": "user", "content": text})
 }

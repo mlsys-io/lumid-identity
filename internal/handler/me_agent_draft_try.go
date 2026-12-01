@@ -1,0 +1,291 @@
+package handler
+
+// Two fixes from one chat (2026-12-01, operator: "I wanted the new workflow
+// (with city) to be executed. It picked the old workflow instead"):
+//
+//  1. draft_try — the chat can run the DRAFT the person is looking at, once,
+//     on the fleet, with the inputs they named, saving nothing: what the
+//     canvas's Try it does. Before, its only run tool ran the SAVED workflow of
+//     that name, which here was a different, older workflow.
+//  2. workflowInputProblem — a run of a saved workflow refuses arguments the
+//     workflow doesn't take. `{city: Singapore}` was handed to a workflow with
+//     no city input, silently ignored, and the chat then said it had been used.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"lumid_identity/internal/common"
+	"lumid_identity/models"
+)
+
+const (
+	draftTryWait   = 90 * time.Second
+	draftTryPoll   = 3 * time.Second
+	draftTryOutMax = 6000 // bytes of outputs handed back to the model
+)
+
+func draftTryToolDef() map[string]any {
+	def := draftWorkflowToolDef()
+	props := map[string]any{}
+	for k, v := range def["input_schema"].(map[string]any)["properties"].(map[string]any) {
+		switch k {
+		case "steps", "fetch", "outputs", "title":
+			props[k] = v
+		}
+	}
+	props["steps_yaml"] = map[string]any{"type": "string", "description": "the draft's step graph as YAML (draft_workflow returns it as steps_yaml) — instead of steps"}
+	props["inputs"] = map[string]any{"type": "object", "description": "the run's inputs by name, e.g. {\"city\": \"Singapore\"} (a list runs one row per value)"}
+	props["site"] = map[string]any{"type": "string", "description": "fleet site; leave out for the default"}
+	props["job_id"] = map[string]any{"type": "string", "description": "only this, to read a try that was still running"}
+	return map[string]any{
+		"name": "draft_try",
+		"description": "Try a workflow DRAFT once on the fleet with the inputs given, saving nothing — what the canvas's Try it does. " +
+			"Use it whenever the person wants to test or run a workflow that isn't created yet (the draft in the canvas): pass the same steps/fetch/outputs you gave draft_workflow (or its steps_yaml) plus inputs. " +
+			"Never use workflow_run for a draft: that runs the SAVED workflow, which may be a different one. " +
+			"Waits up to ~90 s; if it is still running it returns job_id — call draft_try again with just {job_id}.",
+		"input_schema": map[string]any{"type": "object", "properties": props},
+	}
+}
+
+// draftTryInputs merges the draft's declared defaults with the given values
+// (given wins, per name) and makes each a list of rows, as Lumilake wants.
+func draftTryInputs(given map[string]any, workflow string) map[string]any {
+	out := map[string]any{}
+	for k, v := range declaredWorkflowInputs(workflow) {
+		out[k] = v
+	}
+	for k, v := range given {
+		out[k] = v
+	}
+	for k, v := range out {
+		switch x := v.(type) {
+		case []any:
+		case nil:
+			out[k] = []any{""}
+		default:
+			out[k] = []any{fmt.Sprint(x)}
+		}
+	}
+	if len(out) == 0 {
+		out["run"] = []any{"1"}
+	}
+	return out
+}
+
+func toolDraftTry(ctx context.Context, userID string, args map[string]any) (map[string]any, bool) {
+	if jid := strings.TrimSpace(argStr(args, "job_id")); jid != "" {
+		id, valid := parseFleetJobID(jid)
+		if !valid || id.Kind != fleetKindLL {
+			return map[string]any{"error": "job_id is not a try from draft_try"}, false
+		}
+		var row models.MeFleetJob
+		if common.DB.Where("site = ? AND kind = ? AND native_id = ? AND user_sub = ?", id.Site, id.Kind, id.Native, userID).First(&row).Error != nil {
+			return map[string]any{"error": "no such try"}, false
+		}
+		return draftTryRead(ctx, userID, id, 0)
+	}
+	workflow := strings.TrimSpace(argStr(args, "steps_yaml"))
+	if workflow == "" {
+		built, ok := toolDraftWorkflow(args)
+		if !ok {
+			return built, false
+		}
+		workflow, _ = built["steps_yaml"].(string)
+	}
+	if workflow == "" || detectFleetFormat(workflow) != fleetFormatLumilake {
+		return map[string]any{"error": "draft_try runs a step graph (Lumilake, top-level ops:) — pass the draft's steps or its steps_yaml"}, false
+	}
+	if len(workflow) > fleetMaxWorkflowBytes {
+		return map[string]any{"error": "the draft is too large to try"}, false
+	}
+	site := strings.TrimSpace(argStr(args, "site"))
+	if site == "" {
+		site = fleetDefaultSite()
+	}
+	if !computeSiteRe.MatchString(site) {
+		return map[string]any{"error": "invalid site"}, false
+	}
+	given, _ := args["inputs"].(map[string]any)
+	bearer, err := fleetWriteBearer(userID, fleetKindLL)
+	if err != nil {
+		return map[string]any{"error": err.Error()}, false
+	}
+	inputs, err := fleetResolveFetches(ctx, draftTryInputs(given, workflow), false)
+	if err != nil {
+		return map[string]any{"error": err.Error()}, false
+	}
+	item := map[string]any{"workflow": workflow, "inputs": inputs,
+		"output_location": map[string]any{"type": "s3", "prefix": fleetRunOutputPrefix(userID, time.Now(), fleetNonce())}}
+	body, _ := json.Marshal(map[string]any{"data": []any{item}})
+	base := fleetSiteBase(fleetKindLL, site)
+	resp, code := fleetDo(ctx, fleetCall{method: http.MethodPost, url: base + "/api/v1/jobs", bearer: bearer,
+		body: body, contentType: "application/json", headers: map[string]string{"Workflow-Format": "yaml"}})
+	if code < 200 || code >= 300 {
+		return map[string]any{"error": fmt.Sprintf("the fleet refused the draft (HTTP %d): %s", code, fleetClip(string(resp), 600))}, false
+	}
+	rec := fleetJSON(resp)
+	native := ""
+	for _, k := range []string{"workflow_id", "job_id", "id"} {
+		if v, isStr := rec[k].(string); isStr && v != "" {
+			native = v
+			break
+		}
+	}
+	id := fleetJobID{Site: site, Kind: fleetKindLL, Native: native}
+	if _, valid := parseFleetJobID(id.String()); !valid {
+		return map[string]any{"error": "the fleet accepted the draft but returned no job id"}, false
+	}
+	title := strings.TrimSpace(argStr(args, "title"))
+	if title == "" {
+		title = "draft"
+	}
+	common.DB.Create(&models.MeFleetJob{Site: site, Kind: fleetKindLL, NativeID: native, UserSub: userID,
+		Format: fleetFormatLumilake, Name: fleetClip("Try: "+title, 128), Status: "queued"})
+	return draftTryRead(ctx, userID, id, draftTryWait)
+}
+
+// draftTryRead waits up to `wait` for the try to finish, then says how it went.
+func draftTryRead(ctx context.Context, userID string, id fleetJobID, wait time.Duration) (map[string]any, bool) {
+	bearer, err := fleetReadBearer(userID, fleetKindLL)
+	if err != nil {
+		return map[string]any{"error": err.Error()}, false
+	}
+	base := fleetSiteBase(fleetKindLL, id.Site)
+	deadline := time.Now().Add(wait)
+	for {
+		b, code := fleetDo(ctx, fleetCall{method: http.MethodGet, url: base + "/api/v1/jobs/" + id.Native, bearer: bearer})
+		rec := fleetJSON(b)
+		native, _ := rec["status"].(string)
+		status, terminal := fleetStatus(native)
+		if code >= 200 && code < 300 && terminal {
+			out := map[string]any{"job_id": id.String(), "status": status, "saved": false,
+				"note": "This was the DRAFT, tried once; nothing was saved. Say what came back, from these outputs only."}
+			if e := rec["error"]; e != nil {
+				out["error"] = e
+			}
+			if status == "succeeded" {
+				rb, rc := fleetDo(ctx, fleetCall{method: http.MethodGet, url: base + "/api/v1/jobs/" + id.Native + "/result", bearer: bearer})
+				if rc >= 200 && rc < 300 {
+					res := fleetJSON(rb)
+					outputs := res["result"]
+					if outputs == nil {
+						outputs = res
+					}
+					if s, _ := json.Marshal(outputs); len(s) > draftTryOutMax {
+						outputs = string(s[:draftTryOutMax]) + "…(clipped)"
+					}
+					out["outputs"] = outputs
+				}
+			}
+			return out, status == "succeeded"
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return map[string]any{"job_id": id.String(), "status": status, "saved": false,
+				"next": "still running — call draft_try with just this job_id to read it"}, true
+		}
+		time.Sleep(draftTryPoll)
+	}
+}
+
+// workflowInputProblem says why `given` doesn't fit app/loop's declared inputs
+// ("" when it fits or the workflow's shape can't be read — legacy loops take
+// free-form args). Run-shaping keys are not inputs and are never checked.
+func workflowInputProblem(userID, app, loop string, given map[string]any) string {
+	if len(given) == 0 {
+		return ""
+	}
+	names, known := workflowDeclaredInputs(userID, app, loop)
+	if !known {
+		return ""
+	}
+	return inputProblemWords(loop, names, given)
+}
+
+// inputProblemWords: the refusal for arguments `loop` doesn't take ("" if none).
+func inputProblemWords(loop string, names map[string]bool, given map[string]any) string {
+	var extra []string
+	for k := range given {
+		switch k {
+		case "variant", "experiment", "from_run_ts", "branch_label", "criteria", "cases":
+			continue
+		}
+		if !names[k] {
+			extra = append(extra, k)
+		}
+	}
+	if len(extra) == 0 {
+		return ""
+	}
+	sort.Strings(extra)
+	takes := make([]string, 0, len(names))
+	for k := range names {
+		takes = append(takes, k)
+	}
+	sort.Strings(takes)
+	what := "no inputs"
+	if len(takes) > 0 {
+		what = "only " + strings.Join(takes, ", ")
+	}
+	return fmt.Sprintf("Nothing was run: the saved workflow %q takes %s, not %s — so a run would have ignored %s. "+
+		"If the person means a workflow that isn't created yet (the draft in the canvas), try that with draft_try; "+
+		"otherwise run %q without those arguments.", loop, what, strings.Join(extra, ", "), strings.Join(extra, ", "), loop)
+}
+
+// workflowDeclaredInputs reads a v2 workflow's inputs: its spec `inputs:` and,
+// for a step graph, the graph file's top-level `inputs:` (queued saves first).
+func workflowDeclaredInputs(userID, app, loop string) (map[string]bool, bool) {
+	if !slugRe.MatchString(app) {
+		return nil, false
+	}
+	appDir := resolveAppDir(userID, app)
+	if appDir == "" {
+		return nil, false
+	}
+	var doc map[string]any
+	if yaml.Unmarshal(readAppSpecBytes(userID, app, appDir), &doc) != nil {
+		return nil, false
+	}
+	for _, raw := range asList(doc["workflows"]) {
+		w := asMap(raw)
+		if w == nil || specStr(w["id"]) != loop || !isV2Workflow(w) {
+			continue
+		}
+		names := map[string]bool{}
+		for k := range asMap(w["inputs"]) {
+			names[k] = true
+		}
+		steps := asMap(w["steps"])
+		if dag := specStr(steps["dag"]); dag != "" {
+			rel := dag
+			if !strings.HasSuffix(rel, ".yaml") && !strings.HasSuffix(rel, ".yml") {
+				rel = "workflows/" + rel + ".yaml"
+			}
+			b, deleted, found := appFileOverlay(userID, app, rel)
+			if !found {
+				b, _ = os.ReadFile(filepath.Join(appDir, filepath.Clean("/"+rel)))
+			} else if deleted {
+				b = nil
+			}
+			if len(b) == 0 {
+				return nil, false // can't read the graph: don't guess
+			}
+			for k := range declaredWorkflowInputs(string(b)) {
+				names[k] = true
+			}
+		} else if specStr(steps["python"]) == "" {
+			return nil, false // chains, modules, measure steps: not checked here
+		}
+		return names, true
+	}
+	return nil, false
+}

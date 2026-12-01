@@ -125,7 +125,9 @@ func draftFetches(v any, problems *[]string) map[string]string {
 			*problems = append(*problems, fmt.Sprintf("fetch %q: a name must start with a letter and use letters, digits or _", name))
 			continue
 		}
-		if _, err := fleetFetchURL(addr); err != nil {
+		// {name} placeholders are filled from the run's inputs when it starts
+		// (fleetFillAddress); validate the address with them filled in.
+		if _, err := fleetFetchURL(fleetPlaceholderRe.ReplaceAllString(addr, "x")); err != nil {
 			*problems = append(*problems, fmt.Sprintf("fetch %s: %s %s", name, addr, err.Error()))
 			continue
 		}
@@ -160,6 +162,16 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		for k, v := range m {
 			if v != nil {
 				inputDefaults[k] = fmt.Sprint(v)
+			}
+		}
+	}
+	// A web input's address can name a run input (https://wttr.in/{city}?…).
+	for _, addr := range fetches {
+		for _, ph := range fleetPlaceholderRe.FindAllString(addr, -1) {
+			n := strings.Trim(ph, "{}")
+			if _, isFetch := fetches[n]; !isFetch && !runInputSeen[n] {
+				runInputSeen[n] = true
+				runInputs = append(runInputs, n)
 			}
 		}
 	}
@@ -398,6 +410,12 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		}
 	}
 
+	// Lumilake fails (HTTP 500, every time) on any graph where a model step has a
+	// web request step upstream — even through a Python step (measured
+	// 2026-12-01; Lumilake#202). Say so, with the way that works.
+	for _, id := range llmDownstreamOfHTTPFetch(ops) {
+		problems = append(problems, fmt.Sprintf("step %s is a model step downstream of a web request step (HttpFetchOp) — the fleet can't run that (Lumilake fault). Fetch the page with `fetch` instead: {name: \"https://…{city}…\"}; a {name} in the address is filled from that input when the run starts. Then parse it in a LambdaOp and give that to the model.", id))
+	}
 	// The workflow's inputs are information, not problems (2026-12-01, operator:
 	// the note belongs on the canvas — and a "problem" told the model to fix it
 	// and call again). They are returned as `inputs`; the canvas shows each as an
@@ -652,4 +670,47 @@ func containsString(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+// llmDownstreamOfHTTPFetch: model steps with an HttpFetchOp anywhere upstream.
+func llmDownstreamOfHTTPFetch(ops []map[string]any) []string {
+	kind := map[string]string{}
+	ins := map[string][]string{}
+	for _, o := range ops {
+		id := fmt.Sprint(o["id"])
+		kind[id] = fmt.Sprint(o["op"])
+		switch v := o["inputs"].(type) {
+		case []string:
+			ins[id] = v
+		case []any:
+			for _, x := range v {
+				ins[id] = append(ins[id], fmt.Sprint(x))
+			}
+		}
+	}
+	var hasFetchUp func(id string, seen map[string]bool) bool
+	hasFetchUp = func(id string, seen map[string]bool) bool {
+		for _, in := range ins[id] {
+			in = strings.Split(in, ".")[0]
+			if seen[in] {
+				continue
+			}
+			seen[in] = true
+			if kind[in] == "HttpFetchOp" || hasFetchUp(in, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	var out []string
+	for _, o := range ops {
+		id := fmt.Sprint(o["id"])
+		switch kind[id] {
+		case "LLMChatOp", "LLMCompletionOp", "LLMVisionOp", "ClassificationOp", "EmbeddingOp":
+			if hasFetchUp(id, map[string]bool{}) {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
 }

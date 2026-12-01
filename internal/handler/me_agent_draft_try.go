@@ -152,6 +152,12 @@ func toolDraftTry(c *gin.Context, ctx context.Context, userID string, args map[s
 	// reads a web, Python or template step. Run it on the fleet model, as
 	// draft_workflow does, and say so.
 	workflow, moved := draftTryFixAPIReads(workflow)
+	// The shape the fleet always fails (HTTP 500): a model step downstream of a
+	// web request step. Said before sending, with the way that works.
+	if bad := llmDownstreamOfHTTPFetch(draftTryOps(workflow)); len(bad) > 0 {
+		return map[string]any{"error": "Not sent: " + strings.Join(bad, ", ") + " is a model step downstream of a web request step (HttpFetchOp), which the fleet can't run (a Lumilake fault — it fails every time). " +
+			"Replace the web request with a web input: draft_workflow `fetch` {name: \"https://…{city}…\"} — a {name} in the address is filled from that input when the run starts — parse it in a LambdaOp, and give that to the model."}, false
+	}
 	given0, _ := args["inputs"].(map[string]any)
 	key := draftTryKey(workflow, given0)
 	failures := turnFailures(c)
@@ -416,4 +422,15 @@ func draftTryFixAPIReads(workflow string) (string, []string) {
 func draftTryKey(workflow string, inputs map[string]any) string {
 	b, _ := json.Marshal(inputs)
 	return fmt.Sprintf("%x", sha256.Sum256(append([]byte(workflow), b...)))
+}
+
+// draftTryOps reads a steps file's ops as maps (nil if it doesn't parse).
+func draftTryOps(workflow string) []map[string]any {
+	var doc struct {
+		Ops []map[string]any `yaml:"ops"`
+	}
+	if yaml.Unmarshal([]byte(workflow), &doc) != nil {
+		return nil
+	}
+	return doc.Ops
 }

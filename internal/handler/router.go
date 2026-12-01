@@ -447,6 +447,9 @@ func Register(r *gin.Engine) {
 			// me_agent_claude_code.go) — beats aborting the fetch, which
 			// SIGKILLed the CLI and discarded partial work.
 			me.POST("/agent/chat/interrupt", MeAgentChatInterrupt)
+			// A detached turn (stream_id): replay + follow after a reload, and Stop.
+			me.GET("/agent/chat/stream/:id", MeAgentChatStreamResume)
+			me.POST("/agent/chat/stream/:id/stop", MeAgentChatStreamStop)
 			// super_admin-only tenant inspection — read-only view of another
 			// tenant's checkpointed Claude Code state via the sandbox gateway.
 			// Replaces the retired super_admin shared-workspaces-root affordance.

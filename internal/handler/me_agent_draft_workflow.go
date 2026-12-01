@@ -151,6 +151,18 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 	seen := map[string]bool{}
 	autoAPI := map[string]bool{} // model steps put on lum.id/llm by default, not by the draft
 	fetches := draftFetches(args["fetch"], &problems)
+	// Names steps read that are neither steps nor web fetches: the workflow's
+	// inputs, set per run. Their defaults come from `inputs` ({city: "Singapore"}).
+	var runInputs []string
+	runInputSeen := map[string]bool{}
+	inputDefaults := map[string]string{}
+	if m, ok := args["inputs"].(map[string]any); ok {
+		for k, v := range m {
+			if v != nil {
+				inputDefaults[k] = fmt.Sprint(v)
+			}
+		}
+	}
 	for name := range fetches {
 		seen[name] = true
 	}
@@ -182,8 +194,13 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 					continue
 				}
 				if !seen[name] && name != id {
-					// Not an earlier step: Lumilake treats it as a workflow input (given per run).
-					problems = append(problems, fmt.Sprintf("step %s reads %q, which isn't an earlier step — it will be a workflow input given per run (fine if meant)", id, name))
+					// Not an earlier step: a workflow input, set per run. Declared at the
+					// top of the steps file (draftStepsYAML) so a run can set it
+					// (2026-12-01: "city" was read but declared nowhere, so no run could pass it).
+					if _, isFetch := fetches[name]; !isFetch && !runInputSeen[name] {
+						runInputSeen[name] = true
+						runInputs = append(runInputs, name)
+					}
 				}
 				inputs = append(inputs, name)
 			}
@@ -373,7 +390,14 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		}
 	}
 
-	stepsYAML, err := draftStepsYAML(title, about, ops, outs, fetches)
+	for _, name := range runInputs {
+		if d := inputDefaults[name]; d != "" {
+			problems = append(problems, fmt.Sprintf("%q is an input of the workflow, set per run (default %q)", name, d))
+		} else {
+			problems = append(problems, fmt.Sprintf("%q is an input of the workflow, set per run — give it a default in inputs, e.g. {%q: \"…\"}", name, name))
+		}
+	}
+	stepsYAML, err := draftStepsYAML(title, about, ops, outs, fetches, runInputs, inputDefaults)
 	if err != nil {
 		return map[string]any{"error": "couldn't write the steps file: " + err.Error()}, false
 	}
@@ -415,7 +439,7 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 }
 
 // draftStepsYAML renders `ops:` with id, op, inputs first, then the op's params in name order.
-func draftStepsYAML(title, about string, ops []map[string]any, outputs []string, fetches map[string]string) (string, error) {
+func draftStepsYAML(title, about string, ops []map[string]any, outputs []string, fetches map[string]string, runInputs []string, defaults map[string]string) (string, error) {
 	seq := &yaml.Node{Kind: yaml.SequenceNode}
 	for _, o := range ops {
 		m := &yaml.Node{Kind: yaml.MappingNode}
@@ -453,14 +477,22 @@ func draftStepsYAML(title, about string, ops []map[string]any, outputs []string,
 		seq.Content = append(seq.Content, m)
 	}
 	root := &yaml.Node{Kind: yaml.MappingNode}
-	if len(fetches) > 0 {
+	if len(fetches) > 0 || len(runInputs) > 0 {
+		in := &yaml.Node{Kind: yaml.MappingNode}
+		// Run inputs first (what a run sets, e.g. city), each with its default.
+		for _, n := range runInputs {
+			var vn yaml.Node
+			if err := vn.Encode([]string{defaults[n]}); err != nil {
+				return "", err
+			}
+			in.Content = append(in.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: n}, &vn)
+		}
 		// Web inputs: lum.id fetches each when the run starts (me_fleet_fetch.go).
 		names := make([]string, 0, len(fetches))
 		for n := range fetches {
 			names = append(names, n)
 		}
 		sort.Strings(names)
-		in := &yaml.Node{Kind: yaml.MappingNode}
 		for _, n := range names {
 			var vn yaml.Node
 			if err := vn.Encode([]string{fleetFetchPrefix + fetches[n]}); err != nil {
@@ -589,6 +621,7 @@ func draftWorkflowToolDef() map[string]any {
 				},
 				"fetch":    map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "web data the run needs, as {input name: https address}, e.g. {forecast: \"https://api.open-meteo.com/v1/forecast?latitude=1.29&longitude=103.85&hourly=precipitation_probability\"}. lum.id fetches each when the run starts; a step lists the name in its inputs and receives the response text. Fleet steps have no internet, so this is the only way to read a web API."},
 				"outputs":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids of the steps whose results the run returns (default: the last step)"},
+				"inputs":   map[string]any{"type": "object", "description": "the workflow's own inputs — names steps read that aren't steps — with a default each, e.g. {\"city\": \"Singapore\"}. A run can set them (workflow_run args, draft_try inputs)."},
 				"data":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "ids of THIS app's data it reads (only ones that exist); leave out if the steps fetch their own"},
 				"compute":  map[string]any{"type": "object", "description": "{site, gpu} — leave out for the app's default"},
 				"feedback": map[string]any{"type": "array", "description": "what judges each run: [{step, metrics: [{name, better: higher|lower}]}] — metric names are numbers a step returns"},

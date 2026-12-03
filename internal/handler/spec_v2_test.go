@@ -232,3 +232,35 @@ func TestSourceFromIntentPayloadFollowsRename(t *testing.T) {
 		t.Fatalf("plain install: %q %q %v", o2, r2, ok2)
 	}
 }
+
+// A simple-scheme spec with `pages: []` and ONE workflow carrying a `title` used
+// to lose that workflow entirely (2026-12-03, found on a restored app whose two
+// library workflows both had titles): `pages` makes specNeedsV2 true, but
+// isV2Workflow refuses a workflow that has `title` and no `id`/`name`/`steps`,
+// so the normaliser left it in `workflows` while converting nothing — and
+// readYamlLoops only reads `loops`. The app then showed "2 workflows" with no
+// name and no rows. Both forms have to become a loop.
+func TestSimpleSchemeWorkflowsBecomeLoops(t *testing.T) {
+	for _, name := range []string{"workflows", "loops"} {
+		doc := map[string]any{
+			"name":    "my-serving-lab",
+			"pages":   []any{},
+			"loops":   []any{},
+			name:      []any{map[string]any{"id": "check", "title": "Umbrella check", "run": "manual"}},
+			"compute": map[string]any{},
+		}
+		if name == "workflows" {
+			delete(doc, "loops")
+		} else {
+			delete(doc, "workflows")
+		}
+		out := normalizeSpecDoc(doc, t.TempDir())
+		loops := asList(out["loops"])
+		if len(loops) != 1 {
+			t.Fatalf("%s: loops = %#v, want the titled workflow as one loop", name, loops)
+		}
+		if got := asMap(loops[0])["name"]; got != "check" {
+			t.Fatalf("%s: loop name = %v, want check", name, got)
+		}
+	}
+}

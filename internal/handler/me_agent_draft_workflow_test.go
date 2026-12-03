@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -250,5 +251,56 @@ func TestDraftWorkflowModelAfterPythonRunsOnTheFleet(t *testing.T) {
 				t.Fatalf("hello reads an input → lum.id/llm: %v", cfg)
 			}
 		}
+	}
+}
+
+// A variant drafted in the chat (2026-12-03): Make a variant → "Describe it"
+// asked for one and no tool could draft it, so the model searched the sandbox
+// filesystem for ~60 steps and the turn died. draft_workflow now carries
+// `parent`, and the chat path checks it against the app's real workflows.
+func TestDraftWorkflowCarriesParent(t *testing.T) {
+	args := map[string]any{
+		"title":  "Sunglasses check",
+		"app":    "run-view-scratch",
+		"parent": "umbrella",
+		"steps":  []any{map[string]any{"id": "decide", "op": "LambdaOp", "params": map[string]any{"fn_name": "f", "code": "def f():\n    return {'ok': 1}"}}},
+	}
+	out, ok := toolDraftWorkflow(args)
+	if !ok || out["parent"] != "umbrella" {
+		t.Fatalf("ok=%v parent=%v (out=%v)", ok, out["parent"], out["error"])
+	}
+	delete(args, "parent")
+	if out, _ := toolDraftWorkflow(args); out["parent"] != nil {
+		t.Fatalf("a new workflow got a parent: %v", out["parent"])
+	}
+}
+
+func TestDraftAppWorkflowIDs(t *testing.T) {
+	simple := []byte("name: lab\npages: []\nworkflows:\n  - id: umbrella\n    title: Umbrella check\n    run: manual\n  - id: sunglasses\n    parent: umbrella\n    run: manual\n")
+	if got := draftAppWorkflowIDs(simple); strings.Join(got, ",") != "umbrella,sunglasses" {
+		t.Fatalf("simple scheme ids = %v", got)
+	}
+	legacy := []byte("loops:\n- name: backtest\n  schedule: '@trigger'\n")
+	if got := draftAppWorkflowIDs(legacy); strings.Join(got, ",") != "backtest" {
+		t.Fatalf("legacy ids = %v", got)
+	}
+	if draftAppWorkflowIDs(nil) != nil {
+		t.Fatal("an unreadable spec must not block a draft (nil)")
+	}
+}
+
+func TestAgentDraftWorkflowParentNeedsApp(t *testing.T) {
+	out, ok := agentDraftWorkflow("u1", map[string]any{"title": "x", "parent": "umbrella", "steps": []any{map[string]any{"id": "a", "op": "LambdaOp"}}})
+	if ok || !strings.Contains(fmt.Sprint(out["error"]), "parent needs app") {
+		t.Fatalf("ok=%v out=%v", ok, out)
+	}
+}
+
+func TestStoppedMidTurnWords(t *testing.T) {
+	if got := stoppedMidTurnWords(3); got != "The agent stopped with an internal error." {
+		t.Fatalf("short turn: %q", got)
+	}
+	if got := stoppedMidTurnWords(61); !strings.Contains(got, "after 61 steps") || !strings.Contains(got, "new chat") {
+		t.Fatalf("long turn: %q", got)
 	}
 }

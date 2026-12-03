@@ -136,6 +136,45 @@ func draftFetches(v any, problems *[]string) map[string]string {
 	return out
 }
 
+// agentDraftWorkflow is draft_workflow as the chat calls it: the pure check
+// below, plus the one thing it can't know — whether `parent` is a workflow the
+// caller's app actually has. A made-up parent would create a workflow hanging
+// under nothing, so it is refused in words the model can act on.
+func agentDraftWorkflow(userID string, args map[string]any) (map[string]any, bool) {
+	parent := strings.TrimSpace(fmt.Sprint(orEmpty(args["parent"])))
+	app := strings.TrimSpace(fmt.Sprint(orEmpty(args["app"])))
+	if parent != "" {
+		if app == "" {
+			return map[string]any{"error": "parent needs app: say which app the workflow " + parent + " is in"}, false
+		}
+		ids := draftAppWorkflowIDs(readAppSpecForParse(userID, app, ""))
+		if ids != nil && !containsString(ids, parent) {
+			return map[string]any{"error": fmt.Sprintf("parent %q is not a workflow of %s — its workflows are: %s", parent, app, strings.Join(ids, ", "))}, false
+		}
+	}
+	return toolDraftWorkflow(args)
+}
+
+// draftAppWorkflowIDs lists a spec's workflow ids (simple scheme `workflows:`
+// with `id`, or legacy `loops:` with `name`); nil when the spec can't be read,
+// so an unreadable spec never blocks a draft.
+func draftAppWorkflowIDs(spec []byte) []string {
+	if len(spec) == 0 {
+		return nil
+	}
+	loops, err := readYamlLoopsBytes(spec)
+	if err != nil {
+		return nil
+	}
+	ids := make([]string, 0, len(loops))
+	for _, l := range loops {
+		if l.Name != "" {
+			ids = append(ids, l.Name)
+		}
+	}
+	return ids
+}
+
 // toolDraftWorkflow validates a draft and renders its steps file. Pure.
 func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 	title := strings.TrimSpace(fmt.Sprint(orEmpty(args["title"])))
@@ -461,6 +500,14 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 	if app != "" {
 		out["app"] = app
 	}
+	// A variant: a workflow made from another (2026-12-03 — Make a variant →
+	// "Describe it" asked the chat for one and no tool could draft it, so the
+	// model spent its turn searching the filesystem and died). The canvas
+	// creates the workflow with `parent:` set. agentDraftWorkflow checks the id
+	// is one of the app's workflows before this is reached.
+	if parent := strings.TrimSpace(fmt.Sprint(orEmpty(args["parent"]))); parent != "" {
+		out["parent"] = parent
+	}
 	if data := draftStrings(args["data"]); len(data) > 0 {
 		out["data"] = data
 	}
@@ -643,15 +690,16 @@ func draftWorkflowToolDef() map[string]any {
 	}
 	return map[string]any{
 		"name": "draft_workflow",
-		"description": "Draft a NEW workflow into the app's workflow canvas in Studio. Writes and runs NOTHING: the person reviews the canvas's tabs (Steps · Data · Compute · Feedback · Name) and presses Create. " +
+		"description": "Draft a NEW workflow — or a VARIANT of one (set parent) — into the app's workflow canvas in Studio. Writes and runs NOTHING: the person reviews the canvas's tabs (Steps · Data · Compute · Feedback · Name) and presses Create. This is how a workflow is proposed for approval; there is no other way to stage one. " +
 			"Give real, runnable steps in the step-graph format, one per op:\n" + draftOpsHelp() +
 			"Call it again with the WHOLE updated draft to change it.",
 		"input_schema": map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"title": map[string]any{"type": "string", "description": "short name, e.g. 'Umbrella check'"},
-				"about": map[string]any{"type": "string", "description": "one sentence: what it does and how a result is judged"},
-				"app":   map[string]any{"type": "string", "description": "the app it belongs to — the app this chat is about; leave out if unsure"},
+				"title":  map[string]any{"type": "string", "description": "short name, e.g. 'Umbrella check'"},
+				"about":  map[string]any{"type": "string", "description": "one sentence: what it does and how a result is judged"},
+				"app":    map[string]any{"type": "string", "description": "the app it belongs to — the app this chat is about; leave out if unsure"},
+				"parent": map[string]any{"type": "string", "description": "for a VARIANT: the id of the workflow it is made from (it then hangs under that workflow on the graph). Read the original first (agent_get its steps file) and give the WHOLE changed draft."},
 				"steps": map[string]any{
 					"type": "array",
 					"items": map[string]any{

@@ -929,7 +929,10 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 func tenantInstalledAppNames(userSub string) []string {
 	var rows []models.MeAppIntent
 	if err := common.DB.
-		Where("user_sub = ? AND action IN ? AND status = ?", userSub, []string{"install", "new_app"}, "done").
+		// restore_app: a restored app is installed again (2026-12-03) — without
+		// it here the app is never CANDIDATE for the spec backfill below, so its
+		// loops stayed missing however correct the spec was.
+		Where("user_sub = ? AND action IN ? AND status = ?", userSub, []string{"install", "new_app", "restore_app"}, "done").
 		Order("created_at desc").Limit(200).Find(&rows).Error; err != nil {
 		return nil
 	}
@@ -981,30 +984,62 @@ func dropUninstalled(userSub string, names []string, installedAt map[string]time
 	if len(names) == 0 || common.DB == nil {
 		return names
 	}
-	var un []models.MeAppIntent
+	var rows []models.MeAppIntent
 	if err := common.DB.
-		Where("user_sub = ? AND action = ? AND status = ?", userSub, "uninstall", "done").
-		Order("created_at desc").Limit(200).Find(&un).Error; err != nil || len(un) == 0 {
+		Where("user_sub = ? AND action IN ? AND status = ?", userSub, []string{"uninstall", "restore_app"}, "done").
+		Order("created_at desc").Limit(400).Find(&rows).Error; err != nil || len(rows) == 0 {
 		return names
 	}
+	return dropUninstalledRows(rows, names, installedAt)
+}
+
+// dropUninstalledRows is the decision, without the database — so it can be
+// tested, and so a lifecycle action that changes "is this app gone" has one
+// place to land. `rows` MUST be newest-first.
+//
+// A RESTORE counts as well as an uninstall (2026-12-03): an app brought back
+// from .xp/.trash kept its rows dropped, so the restored bundle listed in My
+// Apps with no workflow at all and its graph said "2 workflows" while showing
+// nothing. The app is gone only if the newest uninstall is after BOTH the
+// newest install and the newest restore, and after the last run — a reinstall,
+// a restore, or a run after the uninstall each bring it back.
+func dropUninstalledRows(rows []models.MeAppIntent, names []string, installedAt map[string]time.Time) []string {
 	uninstalledAt := map[string]time.Time{}
-	for i := range un {
+	restoredAt := map[string]time.Time{}
+	for i := range rows {
 		var payload map[string]any
-		if un[i].Payload != "" {
-			_ = json.Unmarshal([]byte(un[i].Payload), &payload)
+		if rows[i].Payload != "" {
+			_ = json.Unmarshal([]byte(rows[i].Payload), &payload)
 		}
 		app, _ := payload["app"].(string)
 		app = strings.TrimSpace(app)
-		if app != "" {
-			if _, ok := uninstalledAt[app]; !ok {
-				uninstalledAt[app] = un[i].CreatedAt
-			}
+		if app == "" {
+			continue
 		}
+		dest := uninstalledAt
+		if rows[i].Action == "restore_app" {
+			dest = restoredAt
+		}
+		if _, ok := dest[app]; !ok { // newest wins (rows are newest first)
+			dest[app] = rows[i].CreatedAt
+		}
+	}
+	userSub := ""
+	if len(rows) > 0 {
+		userSub = rows[0].UserSub
 	}
 	kept := names[:0:0]
 	for _, n := range names {
 		at, gone := uninstalledAt[n]
-		if gone && at.After(installedAt[n]) && at.After(lastRunAt(userSub, n)) {
+		if !gone {
+			kept = append(kept, n)
+			continue
+		}
+		if r, ok := restoredAt[n]; ok && r.After(at) {
+			kept = append(kept, n)
+			continue
+		}
+		if at.After(installedAt[n]) && at.After(lastRunAt(userSub, n)) {
 			continue
 		}
 		kept = append(kept, n)
@@ -1014,6 +1049,9 @@ func dropUninstalled(userSub string, names []string, installedAt map[string]time
 
 // lastRunAt is the newest recorded run of one app for one user (zero if none).
 func lastRunAt(userSub, app string) time.Time {
+	if common.DB == nil { // unit tests, and a boot without a database
+		return time.Time{}
+	}
 	var ts int64
 	if err := common.DB.Model(&models.MeAppRun{}).
 		Where("user_sub = ? AND app = ?", userSub, app).

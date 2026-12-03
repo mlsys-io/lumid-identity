@@ -153,6 +153,53 @@ func MeAppsUninstall(c *gin.Context) {
 	})
 }
 
+// POST /api/v1/me/apps/:app/restore — bring an uninstalled app back from
+// .xp/.trash (2026-12-03).
+//
+// Uninstall has always ARCHIVED rather than destroyed and told the user so
+// ("archived to .xp/.trash (recoverable)"), but there was no way to ask for it
+// back: the operator deleted an app in Studio, moved to another computer, and
+// it was gone for good short of editing the scheduler's volume by hand. The
+// restore itself runs on the scheduler (it owns the apps PVC), as an intent;
+// this handler only validates the name and says how it went.
+//
+// `trash` (optional in the body) names one archived entry (`<app>-<ts>`); with
+// none the newest is restored. Two copies are refused by the picker, not
+// silently overwritten.
+func MeAppsRestore(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	app := c.Param("app")
+	if app == "" || len(app) > 160 || strings.ContainsAny(app, "/\\") || strings.Contains(app, "..") || strings.HasPrefix(app, ".") {
+		fail(c, http.StatusBadRequest, 1400, "invalid app name")
+		return
+	}
+	var body struct {
+		Trash string `json:"trash"`
+	}
+	_ = c.ShouldBindJSON(&body) // an empty body is fine: newest entry wins
+	payload := map[string]any{"app": app}
+	if t := strings.TrimSpace(body.Trash); t != "" {
+		// An archive entry name is <app>-<unix ts>; same charset rule as an app.
+		if len(t) > 200 || strings.ContainsAny(t, "/\\") || strings.Contains(t, "..") || strings.HasPrefix(t, ".") {
+			fail(c, http.StatusBadRequest, 1400, "invalid archive name")
+			return
+		}
+		payload["trash"] = t
+	}
+	id := writeIntent(c, "restore_app", userID, payload)
+	if id == "" {
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{
+		"ret_code": 0, "message": "intent queued",
+		"data": gin.H{"intent_id": id, "status": "pending"},
+	})
+}
+
 // POST /api/v1/me/apps/:app/update — pull upstream updates into an installed
 // app (three-way merge via ops.app_update). Queued as an intent the scheduler
 // runs (it has the venv + tenant mounts), same pattern as install/uninstall.
@@ -332,7 +379,7 @@ func pendingInstallCards(userSub string, onDisk map[string]bool) []pendingCard {
 	if err := common.DB.
 		// new_app: an app created in Studio (POST /me/apps/new) is installed
 		// the moment the scheduler scaffolds it, like an install.
-		Where("user_sub = ? AND action IN ?", userSub, []string{"install", "uninstall", "new_app"}).
+		Where("user_sub = ? AND action IN ?", userSub, []string{"install", "uninstall", "new_app", "restore_app"}).
 		Order("created_at desc").
 		Limit(400).
 		Find(&rows).Error; err != nil {
@@ -362,6 +409,28 @@ func cardsFromIntents(rows []models.MeAppIntent, onDisk map[string]bool) []pendi
 			// failed, the app is gone or going — emit no card AND mark the
 			// name seen so the older install row can't resurrect it below.
 			if r.Status != "failed" {
+				seen[appName] = true
+			}
+			continue
+		}
+		if r.Action == "restore_app" {
+			// The other half of uninstall (2026-12-03): an app comes back from
+			// .xp/.trash, so its archived install row must be able to surface
+			// again — the uninstall above marked the name seen. A restore that
+			// FAILED restores nothing: say so quietly (the toast told them why)
+			// rather than emitting a card, which would then be re-read as a
+			// broken install ("a failed restore is not a failed install").
+			switch r.Status {
+			case "done":
+				seen[appName] = true
+				cards = append(cards, pendingCard{name: appName, status: "ready"})
+			case "pending", "claimed":
+				if time.Since(r.CreatedAt) > time.Hour {
+					continue
+				}
+				seen[appName] = true
+				cards = append(cards, pendingCard{name: appName, status: "installing"})
+			default: // failed
 				seen[appName] = true
 			}
 			continue

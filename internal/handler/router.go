@@ -251,7 +251,8 @@ func Register(r *gin.Engine) {
 			me.GET("/apps", MeAppsList)
 			me.POST("/apps", MeAppsInstall)
 			me.DELETE("/apps/:app", MeAppsUninstall)
-			me.GET("/apps/:app/ui", MeAppUI) // app-declared Studio surface (markdown)
+			me.POST("/apps/:app/restore", MeAppsRestore) // bring it back from .xp/.trash
+			me.GET("/apps/:app/ui", MeAppUI)             // app-declared Studio surface (markdown)
 			me.GET("/apps/:app/ui/:surface", MeAppUISurface)
 			me.GET("/apps/:app/data", MeAppData) // read-only app content for declarative surfaces
 			// Fleet capacity, counts only, for every signed-in user

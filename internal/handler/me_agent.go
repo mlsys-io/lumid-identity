@@ -5564,7 +5564,7 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 		return toolSearchMarketplace(c, query, forApp, limit), true
 
 	case "draft_workflow":
-		return toolDraftWorkflow(args)
+		return agentDraftWorkflow(userID, args)
 
 	case "draft_try":
 		ctx := context.Background()

@@ -982,7 +982,7 @@ func (t *claudeTranslator) handleResult(event map[string]any) bool {
 		}
 	case "error_during_execution":
 		if msg == "" {
-			msg = "The agent stopped with an internal error."
+			msg = stoppedMidTurnWords(len(t.toolNameByID))
 		}
 	}
 	if msg == "" {
@@ -995,6 +995,18 @@ func (t *claudeTranslator) handleResult(event map[string]any) bool {
 		msg = "Pooled Claude quota reached — usage windows and reset times are at lum.id/code. " + msg
 	}
 	return t.emit(map[string]any{"type": "error", "message": msg})
+}
+
+// stoppedMidTurnWords says what an error_during_execution with no text from
+// the CLI means to the person. After a long run of steps it is almost always a
+// turn that outgrew its room (2026-12-03: a variant request with no right tool
+// searched the sandbox for ~60 steps and ended as "stopped with an internal
+// error", which told the person nothing they could act on).
+func stoppedMidTurnWords(steps int) string {
+	if steps >= 20 {
+		return fmt.Sprintf("The agent stopped after %d steps without finishing an answer. A long search can run it out of room — ask again more narrowly, or start a new chat.", steps)
+	}
+	return "The agent stopped with an internal error."
 }
 
 // proxyMessages converts chatMessage slice to plain {role, content} maps.

@@ -19,7 +19,7 @@ import (
 
 func intentRow(action, app, status string, ageMin int) models.MeAppIntent {
 	var payload []byte
-	if action == "uninstall" {
+	if action == "uninstall" || action == "restore_app" {
 		payload, _ = json.Marshal(map[string]any{"app": app})
 	} else {
 		payload, _ = json.Marshal(map[string]any{"slug": "owner-sub/" + app})
@@ -223,6 +223,60 @@ func TestFailedReinstallDoesNotPoisonAnInstalledApp(t *testing.T) {
 		c := cardFor(cards, "kept-app")
 		if c == nil || c.status != "ready" {
 			t.Fatalf("card = %+v, want \"ready\" — the uninstall failed, so the app is still there", c)
+		}
+	})
+}
+
+// Restore (2026-12-03): uninstall archives and says "recoverable", but the
+// newest intent for an app decides whether My Apps shows it. Without these
+// cases a restore could install the files and still leave the app invisible —
+// exactly the state the operator was in when they asked for it back.
+func TestRestoreCards(t *testing.T) {
+	install := intentRow("install", "lab", "done", 60)
+
+	t.Run("a done restore brings the card back", func(t *testing.T) {
+		cards := cardsFromIntents([]models.MeAppIntent{
+			intentRow("restore_app", "lab", "done", 1),
+			intentRow("uninstall", "lab", "done", 30),
+			install,
+		}, map[string]bool{})
+		c := cardFor(cards, "lab")
+		if c == nil || c.status != "ready" {
+			t.Fatalf("card = %+v, want \"ready\" — the app was restored", c)
+		}
+	})
+
+	t.Run("a pending restore shows it installing, never as absent", func(t *testing.T) {
+		cards := cardsFromIntents([]models.MeAppIntent{
+			intentRow("restore_app", "lab", "pending", 1),
+			intentRow("uninstall", "lab", "done", 30),
+			install,
+		}, map[string]bool{})
+		c := cardFor(cards, "lab")
+		if c == nil || c.status != "installing" {
+			t.Fatalf("card = %+v, want \"installing\" while the restore runs", c)
+		}
+	})
+
+	t.Run("a failed restore leaves it gone, not half-there", func(t *testing.T) {
+		cards := cardsFromIntents([]models.MeAppIntent{
+			intentRow("restore_app", "lab", "failed", 1),
+			intentRow("uninstall", "lab", "done", 30),
+			install,
+		}, map[string]bool{})
+		if c := cardFor(cards, "lab"); c != nil {
+			t.Fatalf("card = %+v, want none — a restore that failed restored nothing", c)
+		}
+	})
+
+	t.Run("on disk always wins", func(t *testing.T) {
+		cards := cardsFromIntents([]models.MeAppIntent{
+			intentRow("restore_app", "lab", "pending", 1),
+			intentRow("uninstall", "lab", "done", 30),
+			install,
+		}, map[string]bool{"lab": true})
+		if len(cards) != 0 {
+			t.Fatalf("cards = %+v, want none — the bundle is on disk, the walk already lists it", cards)
 		}
 	})
 }

@@ -280,3 +280,44 @@ func TestRestoreCards(t *testing.T) {
 		}
 	})
 }
+
+// /me/workflows has its own "is this app gone" list, and it was answering from
+// uninstall rows alone: a restored app kept its rows dropped, so the restored
+// bundle listed in My Apps with no workflow and the graph said "2 workflows"
+// while showing nothing (2026-12-03). A done restore later than the uninstall
+// must bring them back.
+func TestRestoredAppStaysOnTheWorkflowsList(t *testing.T) {
+	now := time.Now()
+	installed := now.Add(-3 * time.Hour)
+	uninstalled := now.Add(-2 * time.Hour)
+	restored := now.Add(-time.Hour)
+	names := []string{"lab"}
+	at := map[string]time.Time{"lab": installed}
+
+	t.Run("an uninstall with nothing after it drops the app", func(t *testing.T) {
+		if got := dropUninstalledRows([]models.MeAppIntent{restoreAwareUninstall("lab", uninstalled)}, names, at); len(got) != 0 {
+			t.Fatalf("kept %v, want none", got)
+		}
+	})
+	t.Run("a restore after the uninstall keeps it", func(t *testing.T) {
+		rows := []models.MeAppIntent{restoreAwareUninstall("lab", uninstalled), restoreAwareRestore("lab", restored)}
+		if got := dropUninstalledRows(rows, names, at); len(got) != 1 || got[0] != "lab" {
+			t.Fatalf("kept %v, want [lab]", got)
+		}
+	})
+	t.Run("a restore before the uninstall changes nothing", func(t *testing.T) {
+		rows := []models.MeAppIntent{restoreAwareUninstall("lab", uninstalled), restoreAwareRestore("lab", installed)}
+		if got := dropUninstalledRows(rows, names, at); len(got) != 0 {
+			t.Fatalf("kept %v, want none", got)
+		}
+	})
+}
+
+// The two rows the test above builds, without a database (common.DB is nil in
+// unit tests, so dropUninstalled reads nothing).
+func restoreAwareUninstall(app string, at time.Time) models.MeAppIntent {
+	return models.MeAppIntent{Action: "uninstall", UserSub: "user-A", Status: "done", Payload: `{"app":"` + app + `"}`, CreatedAt: at}
+}
+func restoreAwareRestore(app string, at time.Time) models.MeAppIntent {
+	return models.MeAppIntent{Action: "restore_app", UserSub: "user-A", Status: "done", Payload: `{"app":"` + app + `"}`, CreatedAt: at}
+}

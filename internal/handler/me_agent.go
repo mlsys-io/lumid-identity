@@ -209,6 +209,21 @@ var destructiveTools = map[string]bool{
 	"define_experiment":  true,
 	"add_experiment_arm": true,
 	"experiment_control": true,
+	// App lifecycle and publishing (2026-12-03, "harden the chatbox as a
+	// control plane"). These were ungated while far smaller writes (a prompt
+	// edit, discarding one run) waited for a yes: a chat turn could uninstall
+	// a whole app, fork or install one, put one on the public Marketplace —
+	// or UNPUBLISH it, which on xp.io deletes the repository outright. Each
+	// changes what the person owns or what others see, so each asks first.
+	"install_app":       true,
+	"uninstall_app":     true,
+	"fork_app":          true,
+	"publish_app":       true,
+	"app_publish":       true,
+	"agent_publish":     true,
+	"app_unpublish":     true,
+	"agent_unpublish":   true,
+	"subscribe_to_bank": true,
 }
 
 // lumidosToolNames is the set of tool names dispatched to the LumidOS schedule
@@ -2995,7 +3010,15 @@ func renderViewingContext(ctx map[string]any) string {
 		if len(d) > 6000 {
 			d = d[:6000] + "\n… (cut)"
 		}
-		b.WriteString("The New workflow canvas is open with this UNSAVED draft. To change it, call draft_workflow with the WHOLE updated draft (keep what the user didn't ask to change). " +
+		// What is OPEN comes first (2026-12-03, operator: "the chatbox should
+		// first focus on the opened page"): on Edit workflow → Umbrella check,
+		// asked to change a node, a chat kept redrafting a sunglass variant from
+		// earlier in the thread — nothing said this canvas held the SAVED
+		// Umbrella check, or that it outranked the thread. The draft's first line
+		// ("open: …") now says which canvas it is.
+		b.WriteString("OPEN ON THE PERSON'S SCREEN NOW — this comes first, before anything earlier in this chat: a workflow canvas holding the draft below. Its first line says what it is: a new workflow, a variant, or a SAVED workflow being edited. " +
+			"A request like \"change this step\" or \"use a city instead\" means THIS draft: call draft_workflow with the WHOLE updated draft, keeping what wasn't asked to change. When it is a saved workflow being edited, keep its title and purpose and set no parent — it is not a new workflow or a variant. " +
+			"If the person clearly means a different workflow than the one open, say what is open and ask before drafting. " +
 			"To test or run THIS draft (\"try it with Singapore\"), call draft_try with steps_yaml = the draft below and its inputs — never workflow_run, which runs a SAVED workflow of that name:\n")
 		b.WriteString(d)
 		b.WriteString("\n")

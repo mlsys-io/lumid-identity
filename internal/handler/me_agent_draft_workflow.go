@@ -690,7 +690,7 @@ func draftWorkflowToolDef() map[string]any {
 	}
 	return map[string]any{
 		"name": "draft_workflow",
-		"description": "Draft a NEW workflow — or a VARIANT of one (set parent) — into the app's workflow canvas in Studio. Writes and runs NOTHING: the person reviews the canvas's tabs (Steps · Data · Compute · Feedback · Name) and presses Create. This is how a workflow is proposed for approval; there is no other way to stage one. " +
+		"description": "Draft a NEW workflow — or a new VERSION of one (a workflow made from it, with its steps changed: set parent) — into the app's workflow canvas in Studio. Writes and runs NOTHING: the person reviews the canvas's tabs (Steps · Data · Compute · Feedback · Name) and presses Create. This is how a workflow is proposed for approval; there is no other way to stage one. " +
 			"Give real, runnable steps in the step-graph format, one per op:\n" + draftOpsHelp() +
 			"Call it again with the WHOLE updated draft to change it.",
 		"input_schema": map[string]any{
@@ -699,7 +699,7 @@ func draftWorkflowToolDef() map[string]any {
 				"title":  map[string]any{"type": "string", "description": "short name, e.g. 'Umbrella check'"},
 				"about":  map[string]any{"type": "string", "description": "one sentence: what it does and how a result is judged"},
 				"app":    map[string]any{"type": "string", "description": "the app it belongs to — the app this chat is about; leave out if unsure"},
-				"parent": map[string]any{"type": "string", "description": "for a VARIANT: the id of the workflow it is made from (it then hangs under that workflow on the graph). Read the original first (agent_get its steps file) and give the WHOLE changed draft."},
+				"parent": map[string]any{"type": "string", "description": "for a new VERSION: the id of the workflow it is made from (it then hangs under that workflow on the graph). Read the original first (agent_get its steps file) and give the WHOLE changed draft."},
 				"steps": map[string]any{
 					"type": "array",
 					"items": map[string]any{

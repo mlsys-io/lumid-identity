@@ -106,11 +106,16 @@ func TestDraftWorkflowIsListedAndComposeIsNot(t *testing.T) {
 }
 
 func TestViewingContextCarriesTheOpenDraft(t *testing.T) {
-	got := renderViewingContext(map[string]any{"app": "my-serving-lab", "workflow_draft": "title: Umbrella check\nops: []"})
-	if !strings.Contains(got, "UNSAVED draft") || !strings.Contains(got, "Umbrella check") || !strings.Contains(got, "draft_workflow") {
-		t.Fatalf("draft not in context:\n%s", got)
+	// The open canvas comes first and says what it is (2026-12-03: on Edit
+	// workflow → Umbrella check a chat kept redrafting a variant from earlier
+	// in the thread). The UI's first line names it ("open: Edit workflow — …").
+	got := renderViewingContext(map[string]any{"app": "my-serving-lab", "workflow_draft": "open: Edit workflow — the SAVED workflow \"umbrella\" (Umbrella check).\ntitle: Umbrella check\nops: []"})
+	for _, want := range []string{"OPEN ON THE PERSON'S SCREEN NOW", "comes first", "SAVED workflow being edited", "set no parent", "draft_workflow", "the SAVED workflow \"umbrella\"", "draft_try"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("context lacks %q:\n%s", want, got)
+		}
 	}
-	if strings.Contains(renderViewingContext(map[string]any{"app": "x"}), "UNSAVED") {
+	if strings.Contains(renderViewingContext(map[string]any{"app": "x"}), "OPEN ON THE PERSON'S SCREEN") {
 		t.Fatal("no draft, no draft block")
 	}
 }

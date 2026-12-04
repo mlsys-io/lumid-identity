@@ -81,7 +81,7 @@ func toolWorkflowDetail(c *gin.Context, userID, slug string) map[string]any {
 					engine += ":" + L.Engine.Module
 				}
 			}
-			return map[string]any{
+			out := map[string]any{
 				"slug":         slug,
 				"kind":         "scheduled",
 				"app":          parts[0],
@@ -91,12 +91,38 @@ func toolWorkflowDetail(c *gin.Context, userID, slug string) map[string]any {
 				"description":  L.Description,
 				"primary_role": L.PrimaryRole,
 				"engine":       engine,
-				"step_count":   len(L.Steps),
 				"skills":       L.Skills,
 			}
+			// Where its steps are (2026-12-03): a step graph's or a Python
+			// step's live in a file, and step_count counts only the old runner's
+			// list — it read 0 for every step-graph workflow, so a chat asked to
+			// change Umbrella check concluded it had no steps and rebuilt it.
+			if f := loopStepsFile(L.Engine); f != "" {
+				out["steps_file"] = f
+				out["next"] = "Its steps are in " + f + " — read them with agent_get {agent: \"" + parts[0] + "\", path: \"" + f + "\"} before changing anything."
+			} else {
+				out["step_count"] = len(L.Steps)
+			}
+			return out
 		}
 	}
 	return map[string]any{"error": "workflow not found: " + slug}
+}
+
+// loopStepsFile is the bundle file a loop's steps live in, or "" when they are
+// the runner's inline list. Twin of the UI's stepsFile (lib/workflow-shape).
+func loopStepsFile(e rawEngine) string {
+	switch e.Type {
+	case "lumilake", "flowmesh":
+		if e.Workflow != "" {
+			return "workflows/" + e.Workflow + ".yaml"
+		}
+	case "command":
+		if e.Module != "" {
+			return "commands/" + e.Module + ".py"
+		}
+	}
+	return ""
 }
 
 func toolListRuns(c *gin.Context, userID, stateFilter, workflowFilter string, limit int) map[string]any {

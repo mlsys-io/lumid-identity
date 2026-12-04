@@ -563,8 +563,11 @@ func (f *flexStrings) UnmarshalJSON(b []byte) error {
 // its empty state. Fifth instance of the scalar-attachment bug; expLoops in
 // me_experiments.go got the same fix first.
 type rawEngine struct {
-	Type       string `json:"type"       yaml:"type"`
-	Module     string `json:"module"     yaml:"module"`
+	Type   string `json:"type"       yaml:"type"`
+	Module string `json:"module"     yaml:"module"`
+	// The step graph a lumilake/flowmesh loop runs (spec_v2 sets it from
+	// `steps: {dag: <name>}`); its file is workflows/<name>.yaml.
+	Workflow   string `json:"workflow"   yaml:"workflow"`
 	Experiment expRef `json:"experiment" yaml:"experiment"`
 }
 

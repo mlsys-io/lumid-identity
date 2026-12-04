@@ -304,3 +304,23 @@ func TestStoppedMidTurnWords(t *testing.T) {
 		t.Fatalf("long turn: %q", got)
 	}
 }
+
+// workflow_get named no steps file and said step_count 0 for every step graph,
+// so a chat concluded Umbrella check had no steps and drafted it from scratch.
+func TestLoopStepsFile(t *testing.T) {
+	spec := []byte("name: lab\npages: []\nworkflows:\n  - id: umbrella\n    run: manual\n    steps: {dag: umbrella}\n  - id: sim\n    run: manual\n    steps: {python: simulate}\n")
+	loops, err := readYamlLoopsBytes(spec)
+	if err != nil || len(loops) != 2 {
+		t.Fatalf("loops %v %d", err, len(loops))
+	}
+	got := map[string]string{}
+	for _, l := range loops {
+		got[l.Name] = loopStepsFile(l.Engine)
+	}
+	if got["umbrella"] != "workflows/umbrella.yaml" || got["sim"] != "commands/simulate.py" {
+		t.Fatalf("steps files = %v", got)
+	}
+	if loopStepsFile(rawEngine{}) != "" {
+		t.Fatal("an inline runner has no steps file")
+	}
+}

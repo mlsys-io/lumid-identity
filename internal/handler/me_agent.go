@@ -3016,8 +3016,8 @@ func renderViewingContext(ctx map[string]any) string {
 		// earlier in the thread — nothing said this canvas held the SAVED
 		// Umbrella check, or that it outranked the thread. The draft's first line
 		// ("open: …") now says which canvas it is.
-		b.WriteString("OPEN ON THE PERSON'S SCREEN NOW — this comes first, before anything earlier in this chat: a workflow canvas holding the draft below. Its first line says what it is: a new workflow, a variant, or a SAVED workflow being edited. " +
-			"A request like \"change this step\" or \"use a city instead\" means THIS draft: call draft_workflow with the WHOLE updated draft, keeping what wasn't asked to change. When it is a saved workflow being edited, keep its title and purpose and set no parent — it is not a new workflow or a variant. " +
+		b.WriteString("OPEN ON THE PERSON'S SCREEN NOW — this comes first, before anything earlier in this chat: a workflow canvas holding the draft below. Its first line says what it is: a new workflow, a new version of one, or a SAVED workflow being edited. (Studio's words are workflow, version, experiment, run: a workflow made from another is a \"version\" of it — never say \"variant\".) " +
+			"A request like \"change this step\" or \"use a city instead\" means THIS draft: call draft_workflow with the WHOLE updated draft, keeping what wasn't asked to change. When it is a saved workflow being edited, keep its title and purpose and set no parent — it is not a new workflow or a new version. " +
 			"If the person clearly means a different workflow than the one open, say what is open and ask before drafting. " +
 			"To test or run THIS draft (\"try it with Singapore\"), call draft_try with steps_yaml = the draft below and its inputs — never workflow_run, which runs a SAVED workflow of that name:\n")
 		b.WriteString(d)

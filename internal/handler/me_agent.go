@@ -1280,6 +1280,23 @@ var llmProviders = []llmProvider{
 		minRole:           "user",
 		dailyBudgetTokens: -1, // on-prem only, never billed
 	},
+	{
+		// Qwen4-35B-A3B in the Claude Code harness (2026-12-04, operator: "add qwen4:35b ... lum.id/code").
+		// Served by NUS SoC (soclaas `qwen4:35b`, 1M context, reasoning) through the claude-proxy-soc relay;
+		// lum.id/llm `qwen4-35b`, claude-proxy SELF_HOSTED_MODELS names it (deploy_infra #671). Same wiring
+		// as claude-code-flash-next: claude-sandbox strips "lumid-llm/". Tool calls verified through
+		// lum.id/claude (tool_use block, stop_reason tool_use). No OpenRouter fallback, never billed.
+		id:                "claude-code-qwen4",
+		displayName:       "Qwen4-35B (Code)",
+		endpoint:          "",
+		upstreamModel:     "lumid-llm/qwen4-35b",
+		authHeader:        "",
+		authPrefix:        "",
+		keyFn:             claudeCodeKeyFn,
+		supportsVision:    false,
+		minRole:           "user",
+		dailyBudgetTokens: -1, // SoC only, never billed
+	},
 	// claude-opus and claude-haiku (direct Anthropic API) are registered only
 	// when ANTHROPIC_API_KEY is set. Without it they 503 immediately.
 	// The claude-code-* sandbox providers cover Anthropic models instead.

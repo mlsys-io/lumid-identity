@@ -352,6 +352,28 @@ var workflowDefFileRe = regexp.MustCompile(`^(workflows/[A-Za-z0-9._-]+\.ya?ml|n
 // commands/*.py) so Studio can show a workflow's steps and start a variant from
 // them. Same sources, same order, as the spec: the caller's applied
 // app_file_write overlay, then the install on disk, then the app's repo.
+// readAppFileFor reads one bundle file the way the Files endpoint serves it:
+// the caller's applied save (overlay), else the installed copy on disk, else the
+// published repo. `deleted` reports a save that removed it. Shared with the
+// checks that need a workflow's own file (proposal validation).
+func readAppFileFor(userID, app, rel string) (b []byte, source string, deleted bool) {
+	if ob, del, found := appFileOverlay(userID, app, rel); found {
+		if del {
+			return nil, "", true
+		}
+		return ob, "overlay", false
+	}
+	if dir := resolveAppDir(userID, app); dir != "" {
+		if db, err := os.ReadFile(filepath.Join(dir, rel)); err == nil {
+			return db, "disk", false
+		}
+	}
+	if rb, ok := fetchRepoBlob(userID, app, rel); ok {
+		return rb, "repo", false
+	}
+	return nil, "", false
+}
+
 func MeAppFile(c *gin.Context) {
 	userID, ok := currentUserID(c)
 	if !ok {
@@ -364,26 +386,10 @@ func MeAppFile(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "path must be workflows/<n>.yaml, notes/<n>.md or commands/<n>.py")
 		return
 	}
-	var b []byte
-	source := ""
-	if ob, deleted, found := appFileOverlay(userID, app, rel); found {
-		if deleted {
-			fail(c, http.StatusNotFound, 1404, "deleted")
-			return
-		}
-		b, source = ob, "overlay"
-	}
-	if b == nil {
-		if dir := resolveAppDir(userID, app); dir != "" {
-			if db, err := os.ReadFile(filepath.Join(dir, rel)); err == nil {
-				b, source = db, "disk"
-			}
-		}
-	}
-	if b == nil {
-		if rb, ok := fetchRepoBlob(userID, app, rel); ok {
-			b, source = rb, "repo"
-		}
+	b, source, deleted := readAppFileFor(userID, app, rel)
+	if deleted {
+		fail(c, http.StatusNotFound, 1404, "deleted")
+		return
 	}
 	if b == nil {
 		fail(c, http.StatusNotFound, 1404, "no such file")

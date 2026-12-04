@@ -458,6 +458,21 @@ func streamClaudeCodeViaProxy(
 
 	tr := newClaudeTranslator(userID, emit)
 	tr.stopped = func() bool { return claudeTurnInterrupted(turnID, turn) }
+	if turnID != "" {
+		tr.onRunaway = func(steps int) {
+			log.Printf("claude turn %s user=%s: runaway brake after %d search calls", turnID, userID, steps)
+			// Mark it ours first, so the terminal event reads "stopped", not an
+			// internal error; then ask the sandbox to stop cooperatively.
+			markLocalStop(turnID, userID)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := InterruptClaudeTurn(ctx, turnID, userID); err != nil {
+					log.Printf("claude turn %s: runaway interrupt: %v", turnID, err)
+				}
+			}()
+		}
+	}
 
 	// Read lines on a goroutine so the main loop can also fire heartbeats.
 	// All emit() calls stay on THIS goroutine — the SSE writer is not
@@ -559,6 +574,16 @@ type claudeTranslator struct {
 	// notice may reach the client.
 	sentTerminal bool
 
+	// The runaway brake (2026-12-03, "harden the chatbox as a control plane"):
+	// consecutive shell / file-search calls since the last Studio or LumidOS
+	// tool (or a workspace edit). A chat asked for something no tool did once
+	// spent ~60 such calls grepping the sandbox — and other sessions'
+	// transcripts — before dying. At runawayLimit the turn is told why and
+	// interrupted. onRunaway is set by the streamer (it knows the turn id).
+	searchRun int
+	braked    bool
+	onRunaway func(steps int)
+
 	toolNameByID map[string]string // tool_use id → name, for the later tool_result
 	// tool_use id → arguments. The tool_result message carries none, so without
 	// this a resumed/reordered stream reaches the client with no command or
@@ -598,6 +623,43 @@ func (t *claudeTranslator) noteUnknown(where, kind string) {
 	}
 	t.unknownSeen[where+"/"+kind] = true
 	log.Printf("claude translator: unhandled %s event %q (user=%s) — CLI vocabulary moved; see BUILD.md event-shape contract", where, kind, t.userID)
+}
+
+// runawayLimit is how many shell / file-search calls in a row a Studio chat
+// turn may make without one Studio or LumidOS tool. Measured on real turns: a
+// productive one interleaves them within a handful of calls; the runaway on
+// 2026-12-03 made ~60 in a row.
+const runawayLimit = 25
+
+// searchTools are Claude Code's built-ins that explore the sandbox. Edits
+// (Edit/Write/MultiEdit/NotebookEdit) are progress, not search, and reset the run.
+var searchTools = map[string]bool{"Bash": true, "Grep": true, "Glob": true, "Read": true, "LS": true}
+
+// noteToolForBrake counts one tool call; it reports true when the turn has just
+// been braked (the caller stops processing the event).
+func (t *claudeTranslator) noteToolForBrake(name string) bool {
+	if t.braked {
+		return false
+	}
+	if !searchTools[name] {
+		t.searchRun = 0
+		return false
+	}
+	t.searchRun++
+	if t.searchRun < runawayLimit {
+		return false
+	}
+	t.braked = true
+	t.emit(map[string]any{"type": "error", "message": runawayWords(t.searchRun)})
+	if t.onRunaway != nil {
+		t.onRunaway(t.searchRun)
+	}
+	return false
+}
+
+// runawayWords is what the person reads when the brake stops a turn.
+func runawayWords(steps int) string {
+	return fmt.Sprintf("Stopped: the agent searched the sandbox %d times in a row without using a Studio tool, so it had likely lost its way. Ask again more specifically — name the app and workflow — or start a new chat.", steps)
 }
 
 func newClaudeTranslator(userID string, emit func(map[string]any) bool) *claudeTranslator {
@@ -666,6 +728,9 @@ func (t *claudeTranslator) handle(event map[string]any) bool {
 			t.toolNameByID[id] = name
 			if input != nil {
 				t.toolArgsByID[id] = input
+			}
+			if t.noteToolForBrake(name) {
+				return false
 			}
 			if !t.send(map[string]any{
 				"type": "tool_start",

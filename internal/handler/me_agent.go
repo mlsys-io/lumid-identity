@@ -209,6 +209,21 @@ var destructiveTools = map[string]bool{
 	"define_experiment":  true,
 	"add_experiment_arm": true,
 	"experiment_control": true,
+	// App lifecycle and publishing (2026-12-03, "harden the chatbox as a
+	// control plane"). These were ungated while far smaller writes (a prompt
+	// edit, discarding one run) waited for a yes: a chat turn could uninstall
+	// a whole app, fork or install one, put one on the public Marketplace —
+	// or UNPUBLISH it, which on xp.io deletes the repository outright. Each
+	// changes what the person owns or what others see, so each asks first.
+	"install_app":       true,
+	"uninstall_app":     true,
+	"fork_app":          true,
+	"publish_app":       true,
+	"app_publish":       true,
+	"agent_publish":     true,
+	"app_unpublish":     true,
+	"agent_unpublish":   true,
+	"subscribe_to_bank": true,
 }
 
 // lumidosToolNames is the set of tool names dispatched to the LumidOS schedule

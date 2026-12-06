@@ -41,6 +41,18 @@ func TestDeletedAppsFromIntents(t *testing.T) {
 	if got[1].App != "old-lab" || got[1].Title != "Old Lab" || !got[1].DeletedAt.Equal(h(2)) {
 		t.Fatalf("second (a failed restore leaves it in the bin): %+v", got[1])
 	}
+	// Delete permanently: a done or pending purge leaves the bin; a failed one stays.
+	purged := deletedAppsFromIntents([]models.MeAppIntent{
+		binRow("purge_app", "done", `{"app":"gone"}`, h(12)),
+		binRow("purge_app", "pending", `{"app":"going"}`, h(11)),
+		binRow("purge_app", "failed", `{"app":"stuck"}`, h(10)),
+		binRow("uninstall", "done", `{"app":"gone"}`, h(3)),
+		binRow("uninstall", "done", `{"app":"going"}`, h(2)),
+		binRow("uninstall", "done", `{"app":"stuck"}`, h(1)),
+	})
+	if len(purged) != 1 || purged[0].App != "stuck" {
+		t.Fatalf("after purges, only the failed one stays: %+v", purged)
+	}
 	if out := deletedAppsFromIntents(nil); len(out) != 0 {
 		t.Fatalf("empty: %+v", out)
 	}

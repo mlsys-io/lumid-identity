@@ -253,6 +253,7 @@ func Register(r *gin.Engine) {
 			me.DELETE("/apps/:app", MeAppsUninstall)
 			me.POST("/apps/:app/restore", MeAppsRestore) // bring it back from .xp/.trash
 			me.GET("/apps/deleted", MeAppsDeleted)       // the bin, read from intent rows: what Restore can bring back
+			me.POST("/apps/:app/purge", MeAppsPurge)     // Delete permanently: the scheduler removes its .xp/.trash entries
 			me.GET("/apps/:app/ui", MeAppUI)             // app-declared Studio surface (markdown)
 			me.GET("/apps/:app/ui/:surface", MeAppUISurface)
 			me.GET("/apps/:app/data", MeAppData) // read-only app content for declarative surfaces

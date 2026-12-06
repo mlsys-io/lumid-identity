@@ -61,6 +61,12 @@ func deletedAppsFromIntents(rows []models.MeAppIntent) []deletedApp {
 			case r.Action == "restore_app" && r.Status == "failed":
 				// A failed restore restored nothing: the app is still in the bin.
 				continue
+			case r.Action == "purge_app" && r.Status == "failed":
+				// A failed permanent delete deleted nothing: still in the bin.
+				continue
+			case r.Action == "purge_app":
+				// Deleted for good (or being deleted): gone from the bin too.
+				decided[name] = true
 			default:
 				// Installed, created or restored after any delete: not in the bin.
 				decided[name] = true
@@ -85,7 +91,7 @@ func MeAppsDeleted(c *gin.Context) {
 	}
 	var rows []models.MeAppIntent
 	if err := common.DB.
-		Where("user_sub = ? AND action IN ?", userID, []string{"install", "uninstall", "new_app", "restore_app"}).
+		Where("user_sub = ? AND action IN ?", userID, []string{"install", "uninstall", "new_app", "restore_app", "purge_app"}).
 		Order("created_at desc").
 		Limit(800).
 		Find(&rows).Error; err != nil {
@@ -93,4 +99,41 @@ func MeAppsDeleted(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "data": gin.H{"apps": deletedAppsFromIntents(rows)}})
+}
+
+// POST /me/apps/:app/purge — "Delete permanently" from the bin (2026-12-06).
+// The scheduler removes the caller's own .xp/.trash entries for the app
+// (LumidOS purge_app: never an installed app, never the operator-shared tree).
+// `trash` (optional) names one entry. Cannot be undone; Studio asks first.
+func MeAppsPurge(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	app := c.Param("app")
+	if app == "" || len(app) > 160 || strings.ContainsAny(app, "/\\") || strings.Contains(app, "..") || strings.HasPrefix(app, ".") {
+		fail(c, http.StatusBadRequest, 1400, "invalid app name")
+		return
+	}
+	var body struct {
+		Trash string `json:"trash"`
+	}
+	_ = c.ShouldBindJSON(&body)
+	payload := map[string]any{"app": app}
+	if t := strings.TrimSpace(body.Trash); t != "" {
+		if len(t) > 200 || strings.ContainsAny(t, "/\\") || strings.Contains(t, "..") || strings.HasPrefix(t, ".") {
+			fail(c, http.StatusBadRequest, 1400, "invalid archive name")
+			return
+		}
+		payload["trash"] = t
+	}
+	id := writeIntent(c, "purge_app", userID, payload)
+	if id == "" {
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{
+		"ret_code": 0, "message": "intent queued",
+		"data": gin.H{"intent_id": id, "status": "pending"},
+	})
 }

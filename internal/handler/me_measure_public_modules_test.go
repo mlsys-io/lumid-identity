@@ -260,7 +260,7 @@ func TestPublicModuleIndexKeepsLastGoodOnFailure(t *testing.T) {
 func TestPublicModuleListingShapeAndShadowing(t *testing.T) {
 	publicIndexSetup(t)
 	publicModules.refresh(context.Background())
-	items, status := publicModuleListing("me", map[string]bool{})
+	items, status := publicModuleListing("me", map[string]bool{}, "")
 	if len(items) != 2 || status["count"] != 2 {
 		t.Fatalf("listing = %v %v", items, status)
 	}
@@ -278,14 +278,28 @@ func TestPublicModuleListingShapeAndShadowing(t *testing.T) {
 		t.Fatalf("clamp notes = %v", it["notes"])
 	}
 	// The caller's own install of trace-lab shadows pub-owner's trace-lab.
-	items, status = publicModuleListing("me", map[string]bool{"trace-lab": true})
+	items, status = publicModuleListing("me", map[string]bool{"trace-lab": true}, "")
 	if len(items) != 1 || items[0]["name"] != "tok-owner/tok-tools.count" || status["shadowed"] != 1 {
 		t.Fatalf("shadowed = %v %v", items, status)
 	}
-	// The publisher's own public modules are not repeated owner-qualified.
-	items, _ = publicModuleListing("tok-owner", map[string]bool{})
+	// Asked about its own app, the publisher sees that app's modules by bare
+	// name only (?app=), not again owner-qualified.
+	items, _ = publicModuleListing("tok-owner", map[string]bool{}, "tok-tools")
 	if len(items) != 1 || items[0]["name"] != "pub-owner/trace-lab.open_one" {
 		t.Fatalf("own app listed as public = %v", items)
+	}
+	// From ANOTHER of its apps, the publisher sees its own public module,
+	// owner-qualified and marked mine — even with tok-tools installed (an
+	// install shadows only another owner's app of that name).
+	items, _ = publicModuleListing("tok-owner", map[string]bool{"tok-tools": true}, "my-serving-lab")
+	var own gin.H
+	for _, it := range items {
+		if it["name"] == "tok-owner/tok-tools.count" {
+			own = it
+		}
+	}
+	if len(items) != 2 || own == nil || own["mine"] != true {
+		t.Fatalf("own other app's public module = %v", items)
 	}
 }
 

@@ -465,7 +465,7 @@ func MeMeasureInstruments(c *gin.Context) {
 		if own != nil {
 			shadow[app] = true
 		}
-		pub, status := publicModuleListing(sub, shadow)
+		pub, status := publicModuleListing(sub, shadow, app)
 		mods = append(append([]gin.H{}, own...), pub...)
 		resp["public_modules"] = status
 	}

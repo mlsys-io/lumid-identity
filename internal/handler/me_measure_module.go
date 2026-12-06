@@ -402,6 +402,49 @@ func specModulesError(doc map[string]any) error {
 				}
 				seen[sid] = true
 			}
+			// A feedback step that MEASURES (feedback[].module): it runs after the
+			// workflow's own steps (LumidOS spec_v2.feedback_measures mirrors this).
+			// Its step name must not collide with a measure stage's or another one's.
+			measures := false
+			for i, f := range asList(wm["feedback"]) {
+				fm := asMap(f)
+				if fm == nil {
+					continue
+				}
+				if _, has := fm["module"]; !has {
+					continue
+				}
+				measures = true
+				mod := strings.TrimSpace(specStr(fm["module"]))
+				sid := strings.TrimSpace(specStr(fm["step"]))
+				if sid == "" {
+					sid = moduleStageID(mod)
+				}
+				switch {
+				case mod == "":
+					return fmt.Errorf("workflow %q: feedback %d measures with no service (module is empty)", wid, i+1)
+				case !strings.Contains(mod, "/") && !ids[mod]:
+					return fmt.Errorf("workflow %q: feedback %d measures with %q, which is not a module of this app", wid, i+1, mod)
+				case !moduleStageIDRe.MatchString(sid):
+					return fmt.Errorf("workflow %q: feedback %d's step %q must be a short slug", wid, i+1, sid)
+				}
+				if in, has := fm["inputs"]; has && in != nil && asMap(in) == nil {
+					return fmt.Errorf("workflow %q: feedback %d's inputs is a mapping", wid, i+1)
+				}
+				if seen[sid] {
+					return fmt.Errorf("workflow %q: two measurements are both called %q; give one a different step name", wid, sid)
+				}
+				seen[sid] = true
+			}
+			if measures {
+				own := wid + "__steps"
+				for _, x := range asList(doc[key]) {
+					xm := asMap(x)
+					if specStr(xm["id"]) == own || specStr(xm["name"]) == own {
+						return fmt.Errorf("workflow %q: the name %q is kept for its steps", wid, own)
+					}
+				}
+			}
 		}
 	}
 	return nil

@@ -247,6 +247,12 @@ func engineForWorkflow(w, appCompute map[string]any, exps []string) map[string]a
 			l[i] = st
 		}
 		eng = map[string]any{"type": "chain", "stages": l}
+		// The workflow's inputs are defaults for every step; a run's own win
+		// (LumidOS spec_v2._engine_for, 2026-12-07: Workload → Hardware →
+		// Compose → Simulate set task, workload and profile once).
+		if len(inputs) > 0 {
+			eng["inputs"] = inputs
+		}
 	} else {
 		return nil
 	}

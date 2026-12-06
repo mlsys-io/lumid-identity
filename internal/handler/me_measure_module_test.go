@@ -476,3 +476,34 @@ func TestModuleDeclaresItsMetrics(t *testing.T) {
 		}
 	}
 }
+
+// A module may name the settings worth comparing, so New experiment offers
+// "Max concurrency: 4 · 8 · 16" (operator 2026-12-06: "still too complex").
+func TestModuleDeclaresItsKnobs(t *testing.T) {
+	head := "id: simulate\nimage: " + testModuleImage + "\nrun: python -m mlab.service design\n" +
+		"inputs: {task: the exercise, overrides: decision -> value}\n"
+	m, err := parseModuleEntry(moduleEntry(t, head+
+		"knobs:\n- {name: serving.max_concurrency, title: Max concurrency, in: overrides, values: [4, 8, 16]}\n- {name: task, values: ['9.1', '9.2']}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Knobs) != 2 || m.Knobs[0].In != "overrides" || m.Knobs[0].Title != "Max concurrency" || len(m.Knobs[0].Values) != 3 ||
+		m.Knobs[1].In != "" || m.Knobs[1].Title != "task" {
+		t.Fatalf("knobs = %+v", m.Knobs)
+	}
+	if got, _ := moduleListItem("o/a.simulate", m)["knobs"].([]moduleKnob); len(got) != 2 {
+		t.Fatalf("listing carries the knobs: %+v", moduleListItem("o/a.simulate", m)["knobs"])
+	}
+	for name, y := range map[string]string{
+		"not a list":      "knobs: max",
+		"not an input":    "knobs: [{name: seed}]",
+		"in not an input": "knobs: [{name: a.b, in: design}]",
+		"bad name":        "knobs: [{name: 'a b', in: overrides}]",
+		"object value":    "knobs: [{name: a, in: overrides, values: [{x: 1}]}]",
+		"twice":           "knobs: [{name: task}, {name: task}]",
+	} {
+		if _, err := parseModuleEntry(moduleEntry(t, head+y)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

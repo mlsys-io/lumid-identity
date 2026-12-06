@@ -77,3 +77,22 @@ workflows:
 		}
 	}
 }
+
+// A chain workflow's own inputs ride on its engine as every step's defaults
+// (LumidOS test_a_chain_workflows_inputs_ride_on_its_engine).
+func TestChainWorkflowInputsRideOnItsEngine(t *testing.T) {
+	doc := parseSpecForTest(t, `
+workflows:
+  - id: sim
+    inputs: {task: "9.2", workload: development, profile: protocol-v1.21}
+    steps:
+      workflows:
+        - {module: owner/mlsys-research.workload, id: workload, inputs: {workload: "{{ args.workload }}"}}
+        - {module: owner/mlsys-research.simulate}
+`)
+	eng := engineForWorkflow(asMap(asList(doc["workflows"])[0]), nil, nil)
+	in := asMap(eng["inputs"])
+	if eng["type"] != "chain" || in["task"] != "9.2" || in["profile"] != "protocol-v1.21" || len(asList(eng["stages"])) != 2 {
+		t.Fatalf("engine = %v", eng)
+	}
+}

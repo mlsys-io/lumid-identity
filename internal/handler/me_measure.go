@@ -177,7 +177,10 @@ func measureScope(inst measureInstrument, sub string) string {
 // (comma separated) when a new image is pinned, without a release.
 const mlsysDefaultImages = "v0.1.3=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:3c9e1fbb0b4c7efbaed8cae4411342e2bb6d12ebd0b3308766ea224679f599e2," +
 	// v0.1.4: evaluate accepts resamples (fresh prompt mixes from the development trace).
-	"v0.1.4=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:c0fe3c0f9b379553be127a40cb1b44bf7fdb1519fd7558f6905d7173481f0e14"
+	"v0.1.4=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:c0fe3c0f9b379553be127a40cb1b44bf7fdb1519fd7558f6905d7173481f0e14," +
+	// v0.1.5: simulator energy model (#15), agent catalog v3 with the Ryzen AI MAX+ 395 (#16), vLLM gateway fix (#8).
+	// Same exercises as v0.1.4 (protocol v1.21); a separate version, so results never mix across them.
+	"v0.1.5=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:0f9b82477a6fe9f881e81a8c63e6a9a298b4a65d50a5fa32d5ef51f9ca7f78c5"
 
 var mlsysJobs = map[string]bool{"evaluate": true}
 

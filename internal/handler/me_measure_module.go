@@ -91,6 +91,12 @@ type appModule struct {
 	// workflow that measures with it can fill its Feedback without guessing
 	// (2026-12-06, Studio "Measure with a service"). Optional; words only.
 	Metrics []moduleMetric
+	// Knobs: the settings worth comparing, in words, so an experiment's form
+	// offers "Max concurrency: 4 · 8 · 16" instead of raw input names and JSON
+	// (2026-12-06, operator on New experiment: "still too complex, not user
+	// friendly"). Optional; words and suggested values only — nothing here is
+	// enforced at run time (the module still validates its own inputs).
+	Knobs []moduleKnob
 	// Notes: what the platform changed (a clamped limit), in words.
 	Notes []string
 }
@@ -103,6 +109,79 @@ type moduleMetric struct {
 }
 
 var moduleMetricRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// moduleKnob is one setting a run of the module can vary. Without `in`, the
+// knob IS an input (a version sets <name>: value). With `in`, it is a key
+// inside an object input (a version sets <in>: {<name>: value}), e.g. the
+// simulator's `overrides: {"serving.max_concurrency": 16}`.
+type moduleKnob struct {
+	Name   string `json:"name"`
+	Title  string `json:"title"`
+	In     string `json:"in,omitempty"`
+	Values []any  `json:"values,omitempty"`
+	About  string `json:"about,omitempty"`
+}
+
+var moduleKnobPathRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
+
+const maxModuleKnobs, maxKnobValues = 24, 24
+
+// parseModuleKnobs validates `knobs:`; inputs are the module's declared inputs.
+func parseModuleKnobs(id string, v any, inputs map[string]string) ([]moduleKnob, error) {
+	list := asList(v)
+	if list == nil {
+		return nil, fmt.Errorf("module %s: knobs is a list of {name, title, in?, values?}", id)
+	}
+	if len(list) > maxModuleKnobs {
+		return nil, fmt.Errorf("module %s: at most %d knobs", id, maxModuleKnobs)
+	}
+	var out []moduleKnob
+	seen := map[string]bool{}
+	for i, item := range list {
+		x, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("module %s: knobs[%d] is {name, title, in?, values?}", id, i)
+		}
+		k := moduleKnob{Name: strings.TrimSpace(specStr(x["name"])), Title: strings.TrimSpace(specStr(x["title"])),
+			In: strings.TrimSpace(specStr(x["in"])), About: specStr(x["about"])}
+		if !moduleKnobPathRe.MatchString(k.Name) {
+			return nil, fmt.Errorf("module %s: knobs[%d]: name %q must be an input name or a dotted path", id, i, k.Name)
+		}
+		host := k.In
+		if host == "" {
+			host = k.Name
+		}
+		if len(inputs) > 0 {
+			if _, declared := inputs[host]; !declared {
+				return nil, fmt.Errorf("module %s: knob %s: %q is not one of its inputs", id, k.Name, host)
+			}
+		}
+		if k.Title == "" {
+			k.Title = k.Name
+		}
+		if raw, has := x["values"]; has && raw != nil {
+			vals := asList(raw)
+			if vals == nil || len(vals) > maxKnobValues {
+				return nil, fmt.Errorf("module %s: knob %s: values is a list of at most %d plain values", id, k.Name, maxKnobValues)
+			}
+			for _, val := range vals {
+				switch val.(type) {
+				case string, bool, int, int64, float64, uint64:
+				default:
+					return nil, fmt.Errorf("module %s: knob %s: values are plain strings, numbers or true/false", id, k.Name)
+				}
+			}
+			k.Values = vals
+		}
+		key := k.In + "|" + k.Name
+		if seen[key] {
+			return nil, fmt.Errorf("module %s: knob %s is declared twice", id, k.Name)
+		}
+		seen[key] = true
+		out = append(out, k)
+	}
+	return out, nil
+}
 
 func (m appModule) digest() string { return m.Image[strings.Index(m.Image, "@")+1:] }
 
@@ -285,6 +364,13 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 			seen[mm.Name] = true
 			m.Metrics = append(m.Metrics, mm)
 		}
+	}
+	if v, has := e["knobs"]; has && v != nil {
+		knobs, err := parseModuleKnobs(id, v, m.Inputs)
+		if err != nil {
+			return m, err
+		}
+		m.Knobs = knobs
 	}
 	raw := map[string]any{}
 	if v, has := e["limits"]; has && v != nil {
@@ -772,6 +858,9 @@ func moduleListItem(name string, m appModule) gin.H {
 	}
 	if len(m.Metrics) > 0 {
 		item["metrics"] = m.Metrics
+	}
+	if len(m.Knobs) > 0 {
+		item["knobs"] = m.Knobs
 	}
 	return item
 }

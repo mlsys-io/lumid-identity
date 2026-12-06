@@ -443,3 +443,36 @@ func TestModuleFailureSaysWhyInWords(t *testing.T) {
 		t.Fatalf("failed = %d %v", code, got)
 	}
 }
+
+// A module may declare the numbers it reports, so a workflow that measures with
+// it fills its Feedback without guessing (Studio "Measure with a service").
+func TestModuleDeclaresItsMetrics(t *testing.T) {
+	m, err := parseModuleEntry(moduleEntry(t, "id: simulate\nimage: "+testModuleImage+"\nrun: python -m mlab.service design\n"+
+		"metrics:\n- {name: goodput_tok_s, better: higher, about: tokens/s within the limits}\n- {name: ttft_ms_p99, better: lower}\n- meets_constraints"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []moduleMetric{{"goodput_tok_s", "higher", "tokens/s within the limits"}, {"ttft_ms_p99", "lower", ""}, {"meets_constraints", "higher", ""}}
+	if len(m.Metrics) != 3 || m.Metrics[0] != want[0] || m.Metrics[1] != want[1] || m.Metrics[2] != want[2] {
+		t.Fatalf("metrics = %+v", m.Metrics)
+	}
+	item := moduleListItem("owner/app.simulate", m)
+	if got, _ := item["metrics"].([]moduleMetric); len(got) != 3 {
+		t.Fatalf("listing carries the metrics: %+v", item["metrics"])
+	}
+	plain, _ := parseModuleEntry(moduleEntry(t, "id: a\nimage: "+testModuleImage+"\nrun: x"))
+	if _, has := moduleListItem("a", plain)["metrics"]; has {
+		t.Fatal("no declared metrics, no metrics key")
+	}
+	for name, y := range map[string]string{
+		"not a list":   "metrics: goodput",
+		"bad better":   "metrics: [{name: x, better: up}]",
+		"bad name":     "metrics: [{name: TTFT-p99}]",
+		"twice":        "metrics: [a, a]",
+		"not a string": "metrics: [3]",
+	} {
+		if _, err := parseModuleEntry(moduleEntry(t, "id: a\nimage: "+testModuleImage+"\nrun: x\n"+y)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

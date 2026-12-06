@@ -394,3 +394,24 @@ func TestAuthCheckAdminRefusesUsersAndAcceptsAdmins(t *testing.T) {
 		t.Errorf("no credential = %d, want 401", code)
 	}
 }
+
+func TestMeasuredOnWords(t *testing.T) {
+	own := map[string]any{"value": map[string]any{"measured_on": "MLSys simulator 1.24.0 · protocol-v1.21 · task 9.2"}}
+	if got := measuredOnWords("a3f48236-ffe9/mlsys-research.simulate", "sha256:3c9b", own); got != "MLSys simulator 1.24.0 · protocol-v1.21 · task 9.2" {
+		t.Fatalf("the module's own words win: %q", got)
+	}
+	if got := measuredOnWords("a3f48236-ffe9/mlsys-research.simulate", "", map[string]any{"value": map[string]any{"x": 1}}); got != "mlsys-research.simulate" {
+		t.Fatalf("no account id on the screen: %q", got)
+	}
+	if got := measuredOnWords("mlsys-simulator", "v0.1.5", map[string]any{}); got != "mlsys-simulator v0.1.5" {
+		t.Fatalf("instrument + version: %q", got)
+	}
+	bad := map[string]any{"value": map[string]any{"measured_on": "two\nlines"}}
+	if got := measuredOnWords("app.mod", "", bad); got != "app.mod" {
+		t.Fatalf("multi-line words are refused: %q", got)
+	}
+	long := map[string]any{"value": map[string]any{"measured_on": strings.Repeat("x", 400)}}
+	if got := measuredOnWords("app.mod", "", long); len(got) > 310 {
+		t.Fatalf("capped: %d", len(got))
+	}
+}

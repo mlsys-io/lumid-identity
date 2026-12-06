@@ -916,10 +916,7 @@ func measureRespond(c *gin.Context, code int, row *models.MeasureResult, sub str
 		dec := json.NewDecoder(strings.NewReader(row.Result))
 		dec.UseNumber()
 		_ = dec.Decode(&res)
-		measuredOn := row.Instrument
-		if label != "" {
-			measuredOn += " " + label
-		}
+		measuredOn := measuredOnWords(row.Instrument, label, res)
 		result := gin.H{"value": res["value"], "values": res["values"], "metrics": res["metrics"], "instrument": row.Instrument,
 			"version": row.Version, "measured_on": measuredOn, "reused": reused, "share": "everyone"}
 		if row.ShareScope != "global" {
@@ -1054,4 +1051,31 @@ func measureIdleWorkers(c *gin.Context, sub, site string) (int, bool) {
 		}
 	}
 	return n, true
+}
+
+// measuredOnWords: what a result says measured it, in words (2026-12-06).
+// A module that answers its own `measured_on` ("MLSys simulator 1.24.0 ·
+// protocol-v1.21 · task 9.2, development workload, seed 42") says it best, so
+// its words win. Otherwise the instrument and its version — without the
+// owner's account id an owner-qualified module name carries ("<sub>/app.id"
+// reached the run page as "Measured on: a3f48236-…/mlsys-research.simulate").
+func measuredOnWords(instrument, label string, res map[string]any) string {
+	if v, ok := res["value"].(map[string]any); ok {
+		if w, ok := v["measured_on"].(string); ok {
+			if w = strings.TrimSpace(w); w != "" && !strings.ContainsAny(w, "\n\r") {
+				if len(w) > 300 {
+					w = strings.TrimSpace(w[:300]) + "…"
+				}
+				return w
+			}
+		}
+	}
+	name := instrument
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	if label != "" {
+		name += " " + label
+	}
+	return name
 }

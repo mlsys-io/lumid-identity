@@ -199,8 +199,14 @@ func TestPlanWorkflowDelete(t *testing.T) {
 			wf:   "a", wantStatus: 409, wantMsg: "Chain 'c'",
 		},
 		{
-			name: "last workflow refusal (simple scheme)", spec: "workflows:\n  - id: only\n    steps: {python: x}\n",
-			wf: "only", wantStatus: 409, wantMsg: "can't remove the last workflow",
+			// The last workflow can go: an app with no workflows is normal (2026-12-06).
+			name: "last workflow can be deleted (simple scheme)", spec: "name: lab\nworkflows:\n  - id: only\n    steps: {python: x}\n",
+			wf: "only", wantStatus: 200,
+			check: func(t *testing.T, p *workflowDeletePlan, doc map[string]any) {
+				if p.Remaining != 0 || len(asList(doc["workflows"])) != 0 || doc["name"] != "lab" {
+					t.Errorf("plan = %+v doc = %v", p, doc)
+				}
+			},
 		},
 		{
 			name: "last workflow counts both lists",

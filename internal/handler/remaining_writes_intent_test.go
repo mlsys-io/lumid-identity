@@ -339,8 +339,9 @@ func TestSpecLoopsWithout(t *testing.T) {
 	if _, status, _, _ := planWorkflowDelete(spec, "app", "zz", false); status != 404 {
 		t.Errorf("unknown loop: %d", status)
 	}
-	if _, status, code, _ := planWorkflowDelete([]byte("loops:\n  - name: only\n"), "app", "only", false); status != 409 || code != 1409 {
-		t.Errorf("last loop: %d/%d", status, code)
+	// The last one can go too: an app with no workflows is normal (2026-12-06).
+	if p, status, _, _ := planWorkflowDelete([]byte("loops:\n  - name: only\n"), "app", "only", false); status != 200 || p.Remaining != 0 {
+		t.Errorf("last loop: %d %+v", status, p)
 	}
 }
 

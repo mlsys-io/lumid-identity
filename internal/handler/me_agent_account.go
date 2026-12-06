@@ -52,8 +52,8 @@ func accountToolDefs() []map[string]any {
 		{
 			"name": "delete_loop",
 			"description": "Delete a workflow/loop from one of YOUR apps. Its run history is " +
-				"archived (not destroyed). Can't remove the last workflow in an app, or one a " +
-				"chain runs as a stage. Refused while an experiment runs on it unless force=true, " +
+				"archived (not destroyed). The app's last workflow can go too (an app with no " +
+				"workflows is fine). Refused for one a chain runs as a stage. Refused while an experiment runs on it unless force=true, " +
 				"which drops those experiments too. Its child workflows and nodes move up to its parent.",
 			"input_schema": map[string]any{
 				"type": "object",

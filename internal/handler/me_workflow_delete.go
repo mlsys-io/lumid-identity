@@ -169,9 +169,14 @@ func quoteList(ids []string) string {
 // planWorkflowDelete removes workflow `wf` from the spec bytes. Returns
 // (plan, httpStatus, retCode, message); status 200 means plan is set.
 //
-// Refusals, in order: 404 unknown workflow; 409 the app's last workflow;
-// 409 a chain runs it; 409 an experiment runs on it (unless force, which
-// drops those experiments).
+// Refusals, in order: 404 unknown workflow; 409 a chain runs it; 409 an
+// experiment runs on it (unless force, which drops those experiments).
+//
+// The app's LAST workflow can be deleted (2026-12-06, operator: "Couldn't
+// delete 'new_workflow_2': can't remove the last workflow — delete the app
+// instead", the second time after 11-30). An app with no workflows is a
+// normal state — every new app starts with `workflows: []` — so refusing
+// only forced deleting the whole app to drop a draft.
 func planWorkflowDelete(spec []byte, app, wf string, force bool) (*workflowDeletePlan, int, int, string) {
 	notFound := func() (*workflowDeletePlan, int, int, string) {
 		return nil, http.StatusNotFound, 1404, "workflow '" + wf + "' not found in " + app
@@ -211,10 +216,6 @@ func planWorkflowDelete(spec []byte, app, wf string, force bool) (*workflowDelet
 		return notFound()
 	}
 	plan.Remaining = total - len(removed)
-	if plan.Remaining == 0 {
-		return nil, http.StatusConflict, 1409,
-			"can't remove the last workflow — delete the app instead"
-	}
 
 	// The remaining workflows, for the chain check and re-parenting.
 	var others []*yaml.Node

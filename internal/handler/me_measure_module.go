@@ -87,9 +87,22 @@ type appModule struct {
 	Limits moduleLimits
 	Share  string // everyone | you
 	Public bool
+	// Metrics: what the module reports (its top-level numbers), declared so a
+	// workflow that measures with it can fill its Feedback without guessing
+	// (2026-12-06, Studio "Measure with a service"). Optional; words only.
+	Metrics []moduleMetric
 	// Notes: what the platform changed (a clamped limit), in words.
 	Notes []string
 }
+
+// moduleMetric is one declared number: its name and which way is better.
+type moduleMetric struct {
+	Name   string `json:"name"`
+	Better string `json:"better"`
+	About  string `json:"about,omitempty"`
+}
+
+var moduleMetricRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 func (m appModule) digest() string { return m.Image[strings.Index(m.Image, "@")+1:] }
 
@@ -238,6 +251,39 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 		}
 		for k, v := range in {
 			m.Inputs[k] = specStr(v)
+		}
+	}
+	if v, has := e["metrics"]; has && v != nil {
+		list := asList(v)
+		if list == nil {
+			return m, fmt.Errorf("module %s: metrics is a list of {name, better: higher|lower}", id)
+		}
+		seen := map[string]bool{}
+		for i, item := range list {
+			var mm moduleMetric
+			switch x := item.(type) {
+			case string:
+				mm = moduleMetric{Name: strings.TrimSpace(x), Better: "higher"}
+			case map[string]any:
+				mm = moduleMetric{Name: strings.TrimSpace(specStr(x["name"])), Better: strings.TrimSpace(specStr(x["better"])),
+					About: specStr(x["about"])}
+			default:
+				return m, fmt.Errorf("module %s: metrics[%d] is a name or {name, better}", id, i)
+			}
+			if mm.Better == "" {
+				mm.Better = "higher"
+			}
+			if !moduleMetricRe.MatchString(mm.Name) {
+				return m, fmt.Errorf("module %s: metric %q must be a lowercase name (letters, digits, _)", id, mm.Name)
+			}
+			if mm.Better != "higher" && mm.Better != "lower" {
+				return m, fmt.Errorf("module %s: metric %s: better is higher or lower, not %q", id, mm.Name, mm.Better)
+			}
+			if seen[mm.Name] {
+				return m, fmt.Errorf("module %s: metric %s is declared twice", id, mm.Name)
+			}
+			seen[mm.Name] = true
+			m.Metrics = append(m.Metrics, mm)
 		}
 	}
 	raw := map[string]any{}
@@ -636,6 +682,9 @@ func moduleListItem(name string, m appModule) gin.H {
 			"gpu": false, "network": "none", "max_output": "1 MiB", "max_inputs": "256 KiB"}}
 	if len(m.Notes) > 0 {
 		item["notes"] = m.Notes
+	}
+	if len(m.Metrics) > 0 {
+		item["metrics"] = m.Metrics
 	}
 	return item
 }

@@ -369,23 +369,33 @@ func (ix *publicModuleIndex) lookup(owner, app, id string) (appModule, bool) {
 }
 
 // publicModuleListing: the public modules for GET /me/measure/instruments
-// ?public=1. The caller's own modules are not repeated, and an app the caller
-// has installed shadows a public app of the same name: its bare
-// "<app>.<module>" names are the caller's install, and that is what they see.
-func publicModuleListing(sub string, shadow map[string]bool) ([]gin.H, gin.H) {
+// ?public=1. The app being asked about (`asked`) is not repeated — its modules
+// are listed by their bare names — and an app the caller has installed shadows
+// ANOTHER owner's public app of the same name: its bare "<app>.<module>" names
+// are the caller's install, and that is what they see.
+//
+// The caller's OWN other apps are listed, owner-qualified and marked `mine`
+// (2026-12-06): the operator owns MLSys Research and wanted its public
+// `simulate` service in My Serving Lab's "Measure with a service", and it was
+// filtered out as "the caller's own" everywhere, not just in its own app.
+func publicModuleListing(sub string, shadow map[string]bool, asked string) ([]gin.H, gin.H) {
 	mods, status := publicModules.snapshot()
 	out := []gin.H{}
 	shadowed := 0
 	for _, pm := range mods {
-		if pm.Owner == sub {
-			continue // the caller's own app: listed (by its bare name) with ?app=
+		mine := pm.Owner == sub
+		if mine && pm.App == asked {
+			continue // the app asked about: listed by its bare names with ?app=
 		}
-		if shadow[pm.App] {
+		if !mine && shadow[pm.App] {
 			shadowed++
 			continue
 		}
 		item := moduleListItem(pm.Name, pm.Module)
 		item["public"], item["owner"], item["app"] = true, pm.Owner, pm.App
+		if mine {
+			item["mine"] = true
+		}
 		if pm.AppTitle != "" {
 			item["app_title"] = pm.AppTitle
 		}

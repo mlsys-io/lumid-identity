@@ -2,7 +2,6 @@ package handler
 
 import (
 	"net/http"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,6 +66,28 @@ type studyWorkflow struct {
 		Metric     string `yaml:"metric"`
 		Experiment expRef `yaml:"experiment"`
 	} `yaml:"engine"`
+	// Feedback is read loosely (any shape): only feedback[].module matters here.
+	Feedback any `yaml:"feedback"`
+}
+
+// runsAreThePopulation: the workflow's runs are the population an experiment
+// counts, so no dataset scope applies — it runs one declared compute graph, a
+// service module, or is measured by a service (feedback[].module: the same
+// instrument with declared inputs, every run). 2026-12-06, the operator's
+// Simulate (measured by mlsys-research.simulate): "Set up the experiment" was
+// refused "a scope is required".
+func (w studyWorkflow) runsAreThePopulation() bool {
+	if computeGraphEngines[w.Engine.Type] || w.Engine.Type == "module" {
+		return true
+	}
+	if steps, ok := w.Feedback.([]any); ok {
+		for _, st := range steps {
+			if m, ok := st.(map[string]any); ok && strings.TrimSpace(specStr(m["module"])) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // agentWorkflows reads the agent's loops from its spec, or ok=false when the
@@ -80,7 +101,9 @@ func agentWorkflows(userID, agent string) ([]studyWorkflow, bool) {
 	if !found {
 		return nil, false
 	}
-	b, err := os.ReadFile(path)
+	// readSpecAware: a v2 spec (`workflows:`) is read as its loops — os.ReadFile
+	// found none there, so every v2 app's experiment lost the compute waiver.
+	b, err := readSpecAware(path)
 	if err != nil {
 		return nil, false
 	}
@@ -188,7 +211,7 @@ func MeStudyDefine(c *gin.Context) {
 	workflows, readable := agentWorkflows(userID, agent)
 	for _, w := range workflows {
 		if w.Name == b.Workflow {
-			exp.computeGraph = computeGraphEngines[w.Engine.Type]
+			exp.computeGraph = w.runsAreThePopulation()
 		}
 	}
 	problems := validateExperimentShape(&exp)

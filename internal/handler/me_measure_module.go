@@ -362,8 +362,52 @@ func specModulesError(doc map[string]any) error {
 			}
 		}
 	}
+	// Measure steps of a chain name a service the same way steps.module does
+	// (LumidOS spec_v2.modules_errors mirrors this).
+	for _, key := range []string{"workflows", "loops"} {
+		for _, w := range asList(doc[key]) {
+			wm := asMap(w)
+			wid := specStr(wm["id"])
+			if wid == "" {
+				wid = specStr(wm["name"])
+			}
+			seen := map[string]bool{}
+			for i, s := range asList(asMap(wm["steps"])["workflows"]) {
+				st := asMap(s)
+				if st == nil {
+					continue
+				}
+				if _, has := st["module"]; !has {
+					continue
+				}
+				mod := strings.TrimSpace(specStr(st["module"]))
+				sid := strings.TrimSpace(specStr(st["id"]))
+				if raw, has := st["id"]; has && raw != nil && !moduleStageIDRe.MatchString(specStr(raw)) {
+					return fmt.Errorf("workflow %q: step %d's id %q must be a short slug", wid, i+1, specStr(raw))
+				}
+				if sid == "" {
+					sid = moduleStageID(mod)
+				}
+				switch {
+				case mod == "":
+					return fmt.Errorf("workflow %q: step %d measures with no service (module is empty)", wid, i+1)
+				case !strings.Contains(mod, "/") && !ids[mod]:
+					return fmt.Errorf("workflow %q: step %d measures with %q, which is not a module of this app", wid, i+1, mod)
+				}
+				if in, has := st["inputs"]; has && in != nil && asMap(in) == nil {
+					return fmt.Errorf("workflow %q: step %d's inputs is a mapping", wid, i+1)
+				}
+				if seen[sid] {
+					return fmt.Errorf("workflow %q: two measure steps are both called %q; give one an id", wid, sid)
+				}
+				seen[sid] = true
+			}
+		}
+	}
 	return nil
 }
+
+var moduleStageIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 // specModules parses a spec's modules; the second value lists the entries
 // that failed, by id (or position), with the reason.

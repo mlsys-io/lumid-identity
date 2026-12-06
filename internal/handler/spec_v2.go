@@ -772,8 +772,12 @@ func feedbackGateError(id string, w map[string]any) error {
 
 // chainStages reads a composite workflow's `steps.workflows`, in order. Each
 // entry is a bare workflow id or {use: <id>, inputs: {...}}; both become
-// {"loop": <id>} plus "inputs" when given. ok is false when the workflow has
-// no `steps.workflows` key at all.
+// {"loop": <id>} plus "inputs" when given. A MEASURE stage — {module:
+// <service>, id?, inputs?}, a service run as one step of the workflow
+// (2026-12-06, LumidOS spec_v2.chain_stages; operator: "measurement is a kind
+// of node in workflow") — becomes {"loop": <id or the service's short name>,
+// "module": <service>} plus "inputs". ok is false when the workflow has no
+// `steps.workflows` key at all.
 func chainStages(w map[string]any) ([]map[string]any, bool) {
 	raw, ok := asMap(w["steps"])["workflows"]
 	if !ok {
@@ -782,7 +786,17 @@ func chainStages(w map[string]any) ([]map[string]any, bool) {
 	var out []map[string]any
 	for _, s := range asList(raw) {
 		st := map[string]any{}
-		if m := asMap(s); m != nil {
+		if m := asMap(s); m != nil && strings.TrimSpace(specStr(m["module"])) != "" {
+			mod := strings.TrimSpace(specStr(m["module"]))
+			sid := strings.TrimSpace(specStr(m["id"]))
+			if sid == "" {
+				sid = moduleStageID(mod)
+			}
+			st["loop"], st["module"] = sid, mod
+			if in := asMap(m["inputs"]); len(in) > 0 {
+				st["inputs"] = in
+			}
+		} else if m != nil {
 			st["loop"] = strings.TrimSpace(specStr(m["use"]))
 			if in := asMap(m["inputs"]); len(in) > 0 {
 				st["inputs"] = in
@@ -793,6 +807,19 @@ func chainStages(w map[string]any) ([]map[string]any, bool) {
 		out = append(out, st)
 	}
 	return out, true
+}
+
+// moduleStageID: a measure stage's default id, the service's own short name
+// ("owner/mlsys-research.simulate" → "simulate"; "trace_stats" as is).
+func moduleStageID(module string) string {
+	m := strings.TrimSpace(module)
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
+	if i := strings.LastIndex(m, "."); i >= 0 {
+		m = m[i+1:]
+	}
+	return m
 }
 
 // chainSummary is the one-line description of a composite workflow, shown
@@ -815,6 +842,8 @@ func specV2ChainError(doc map[string]any) error {
 	ids := map[string]bool{}
 	var order []string
 	chains := map[string][]string{}
+	// measures[chain][i]: stage i is a measure step (a service, not a workflow).
+	measures := map[string]map[int]bool{}
 	var problems []error
 	if err := specModulesError(doc); err != nil {
 		problems = append(problems, err)
@@ -841,7 +870,8 @@ func specV2ChainError(doc map[string]any) error {
 				// Already translated (loops[].engine), e.g. read via readSpecAware.
 				if eng := asMap(wm["engine"]); specStr(eng["type"]) == "chain" {
 					for _, st := range asList(eng["stages"]) {
-						stages = append(stages, map[string]any{"loop": strings.TrimSpace(specStr(asMap(st)["loop"]))})
+						stages = append(stages, map[string]any{"loop": strings.TrimSpace(specStr(asMap(st)["loop"])),
+							"module": strings.TrimSpace(specStr(asMap(st)["module"]))})
 					}
 					ok = true
 				}
@@ -865,6 +895,12 @@ func specV2ChainError(doc map[string]any) error {
 			l := make([]string, len(stages))
 			for i, st := range stages {
 				l[i] = specStr(st["loop"])
+				if specStr(st["module"]) != "" {
+					if measures[id] == nil {
+						measures[id] = map[int]bool{}
+					}
+					measures[id][i] = true
+				}
 			}
 			chains[id] = l
 		}
@@ -874,6 +910,9 @@ func specV2ChainError(doc map[string]any) error {
 	}
 	for _, id := range order {
 		for i, st := range chains[id] {
+			if measures[id][i] {
+				continue // a measure step names a service (checked in specModulesError)
+			}
 			switch {
 			case st == "":
 				return fmt.Errorf("workflow %q: stage %d names no workflow (write an id, or {use: <id>})", id, i+1)

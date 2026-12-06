@@ -3,6 +3,8 @@ package handler
 import (
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func metric(n string) *experimentMetric { return &experimentMetric{Name: n} }
@@ -111,5 +113,45 @@ func TestComputeGraphStudiesNeedNoScope(t *testing.T) {
 	}
 	if p := validateExperimentShape(&base); len(p) != 1 || !strings.Contains(p[0], "scope") {
 		t.Errorf("non-graph study without a scope: %v, want the scope problem", p)
+	}
+}
+
+// A workflow measured by a service counts its runs too (2026-12-06, the
+// operator's Simulate: "Set up the experiment" was refused "a scope is
+// required"). Read as the experiment write reads it: a v2 spec, translated.
+func TestMeasuredWorkflowsNeedNoScope(t *testing.T) {
+	spec := []byte(`name: lab
+workflows:
+- id: simulate
+  steps: {}
+  feedback:
+  - module: o/mlsys-research.simulate
+    inputs: {task: 9.2}
+    metrics: [{name: goodput_tok_s, better: higher}]
+- id: mod
+  steps: {module: trace_stats}
+- id: graph
+  steps: {dag: g}
+- id: plain
+  steps: {python: plain}
+  feedback:
+  - step: plain
+    metrics: [{name: score, better: higher}]
+`)
+	var doc struct {
+		Loops []studyWorkflow `yaml:"loops"`
+	}
+	if err := yaml.Unmarshal(normalizeSpecBytes(spec, t.TempDir()), &doc); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, w := range doc.Loops {
+		got[w.Name] = w.runsAreThePopulation()
+	}
+	want := map[string]bool{"simulate": true, "mod": true, "graph": true, "plain": false}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s: runsAreThePopulation = %v, want %v (all: %v)", k, got[k], v, got)
+		}
 	}
 }

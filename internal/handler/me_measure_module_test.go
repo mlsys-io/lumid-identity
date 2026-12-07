@@ -507,3 +507,34 @@ func TestModuleDeclaresItsKnobs(t *testing.T) {
 		}
 	}
 }
+
+// A measuring module may name the steps a workflow usually runs before it, so
+// Studio offers them in one click (operator 2026-12-07: "step 3 too complex").
+func TestModuleNamesItsStepsBefore(t *testing.T) {
+	head := "id: simulate\nimage: " + testModuleImage + "\nrun: python -m mlab.service design\n"
+	m, err := parseModuleEntry(moduleEntry(t, head+"steps_before: [workload, hardware, compose]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(m.StepsBefore, ",") != "workload,hardware,compose" {
+		t.Fatalf("steps_before = %v", m.StepsBefore)
+	}
+	if got, _ := moduleListItem("o/a.simulate", m)["steps_before"].([]string); len(got) != 3 {
+		t.Fatalf("listing carries steps_before: %+v", moduleListItem("o/a.simulate", m)["steps_before"])
+	}
+	if _, has := moduleListItem("o/a.x", appModule{})["steps_before"]; has {
+		t.Fatal("no steps_before key when none are declared")
+	}
+	for name, y := range map[string]string{
+		"not a list": "steps_before: workload",
+		"bad id":     "steps_before: [Work Load]",
+		"itself":     "steps_before: [simulate]",
+		"twice":      "steps_before: [a, a]",
+		"too many":   "steps_before: [a, b, c, d, e, f, g, h, i]",
+		"object":     "steps_before: [{id: a}]",
+	} {
+		if _, err := parseModuleEntry(moduleEntry(t, head+y)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

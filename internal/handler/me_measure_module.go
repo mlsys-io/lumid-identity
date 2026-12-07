@@ -97,6 +97,12 @@ type appModule struct {
 	// friendly"). Optional; words and suggested values only — nothing here is
 	// enforced at run time (the module still validates its own inputs).
 	Knobs []moduleKnob
+	// StepsBefore: the app's other modules a workflow usually runs, in order,
+	// before this one measures it — so Studio can offer "Add these steps"
+	// in one click instead of three picks and a wiring table (operator
+	// 2026-12-07: "step 3 too complex"). Optional; module ids of the same app,
+	// words only — nothing runs them unless a workflow adds them as steps.
+	StepsBefore []string
 	// Notes: what the platform changed (a clamped limit), in words.
 	Notes []string
 }
@@ -125,6 +131,37 @@ type moduleKnob struct {
 var moduleKnobPathRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
 
 const maxModuleKnobs, maxKnobValues = 24, 24
+
+const maxModuleStepsBefore = 8
+
+// parseModuleStepsBefore validates `steps_before:`: a short list of module ids
+// (of the same app), each once, never the module itself.
+func parseModuleStepsBefore(id string, v any) ([]string, error) {
+	list := asList(v)
+	if list == nil {
+		return nil, fmt.Errorf("module %s: steps_before is a list of module ids", id)
+	}
+	if len(list) > maxModuleStepsBefore {
+		return nil, fmt.Errorf("module %s: at most %d steps_before", id, maxModuleStepsBefore)
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	for i, item := range list {
+		s, isStr := item.(string)
+		s = strings.TrimSpace(s)
+		switch {
+		case !isStr || !moduleIDRe.MatchString(s):
+			return nil, fmt.Errorf("module %s: steps_before[%d] must be a module id", id, i)
+		case s == id:
+			return nil, fmt.Errorf("module %s: steps_before names the module itself", id)
+		case seen[s]:
+			return nil, fmt.Errorf("module %s: steps_before names %s twice", id, s)
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out, nil
+}
 
 // parseModuleKnobs validates `knobs:`; inputs are the module's declared inputs.
 func parseModuleKnobs(id string, v any, inputs map[string]string) ([]moduleKnob, error) {
@@ -371,6 +408,13 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 			return m, err
 		}
 		m.Knobs = knobs
+	}
+	if v, has := e["steps_before"]; has && v != nil {
+		steps, err := parseModuleStepsBefore(id, v)
+		if err != nil {
+			return m, err
+		}
+		m.StepsBefore = steps
 	}
 	raw := map[string]any{}
 	if v, has := e["limits"]; has && v != nil {
@@ -861,6 +905,9 @@ func moduleListItem(name string, m appModule) gin.H {
 	}
 	if len(m.Knobs) > 0 {
 		item["knobs"] = m.Knobs
+	}
+	if len(m.StepsBefore) > 0 {
+		item["steps_before"] = m.StepsBefore
 	}
 	return item
 }

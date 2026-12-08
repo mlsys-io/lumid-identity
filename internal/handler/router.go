@@ -133,6 +133,9 @@ func Register(r *gin.Engine) {
 		v1.GET("/identity/personal-access-tokens", PATListHandler)
 		v1.DELETE("/identity/personal-access-tokens/:id", PATRevokeHandler)
 		v1.POST("/identity/personal-access-tokens/:id/rotate", PATRotateHandler)
+
+		// sandbox-control's SSH path: "is this email a lum.id admin?" Own narrow secret, see sandbox_role.go.
+		v1.POST("/identity/sandbox-role", RequireSandboxRoleSecret(), SandboxRole)
 		// Drives the PAT mint dialog scope picker — tells the UI what
 		// services + levels the caller can actually grant.
 		v1.GET("/identity/grantable-scopes", GrantableScopesHandler)

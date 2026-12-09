@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -103,6 +104,8 @@ workflows:
 		{"same workflow twice", "      - other\n      - other", "two steps are called other"},
 		{"unknown parent", `      - {id: x, python: a, needs: [y]}`, `step "x" needs "y", which is not a step`},
 		{"circle", "      - {id: x, python: a, needs: [y]}\n      - {id: y, python: b, needs: [x]}", "in a circle: x → y"},
+		{"bare prev in text", `      - {id: x, python: a, inputs: {v: "see {{ prev }}"}}`, `reads {{ prev }} — say what`},
+		{"later step in text", "      - {id: x, python: a, inputs: {v: 'n={{ steps.y.n }}'}}\n      - {id: y, python: b}", `reads step "y", which doesn't run before it`},
 		{"prev on fan-in", "      - {id: x, python: a}\n      - {id: y, python: b, needs: []}\n      - {id: z, python: c, needs: [x, y], inputs: {v: '{{ prev.n }}'}}", "has 2 steps before it"},
 		{"not an ancestor", "      - {id: x, python: a}\n      - {id: y, python: b, needs: [], inputs: {v: '{{ steps.x.n }}'}}", `reads step "x", which doesn't run before it`},
 	}
@@ -146,5 +149,60 @@ workflows:
 	}
 	if stages[2]["dag"] != "c" || stages[2]["timeout_s"] != 60 {
 		t.Fatalf("dag node = %v", stages[2])
+	}
+}
+
+// Steps after the measurement (2026-12-09, "Summarize the run"): a node may
+// need the measurement's step id, and read it — inside text too.
+func TestStepsAfterTheMeasurement(t *testing.T) {
+	const head = `
+workflows:
+  - id: g
+    feedback: [{module: a3f48236/mlsys-research.simulate, metrics: [{name: goodput}]}]
+    steps:
+      workflows:
+        - {id: workload, module: a3f48236/mlsys-research.workload}
+`
+	ok := `        - {id: summary, op: {op: LLMChatOp}, needs: [simulate], on_failure: continue, inputs: {prompt: "W {{ steps.workload }} S {{ steps.simulate }} g={{ steps.simulate.goodput }}"}}`
+	if err := specV2ChainError(parseSpecForTest(t, head+ok+"\n")); err != nil {
+		t.Fatalf("a summary after the measurement is valid: %v", err)
+	}
+	stages, _ := chainStages(asMap(asList(parseSpecForTest(t, head+ok+"\n")["workflows"])[0]))
+	w := asMap(asList(parseSpecForTest(t, head+ok+"\n")["workflows"])[0])
+	ms := feedbackMeasureStages(w)
+	full := chainWithMeasures(stages, ms, measuredAfter(stages, ms))
+	var got []string
+	for _, st := range full {
+		got = append(got, fmt.Sprintf("%s<%v", stageID(st), st["needs"]))
+	}
+	if want := "workload<[] simulate<[workload] summary<[simulate]"; strings.Join(got, " ") != want {
+		t.Fatalf("graph = %s, want %s", strings.Join(got, " "), want)
+	}
+	cases := []struct{ name, nodes, want string }{
+		{"read before it runs", `        - {id: early, python: e, inputs: {v: "{{ steps.simulate.goodput }}"}}`, `reads step "simulate", which doesn't run before it`},
+		{"circle after it", "        - {id: a, python: a, needs: [simulate, b]}\n        - {id: b, python: b, needs: [a]}", "in a circle: a → b"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := specV2ChainError(parseSpecForTest(t, head+c.nodes+"\n"))
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("err = %v, want %q", err, c.want)
+			}
+		})
+	}
+}
+
+func TestACircleNamesOnlyTheStepsOnIt(t *testing.T) {
+	err := specV2ChainError(parseSpecForTest(t, `
+workflows:
+  - id: g
+    steps:
+      workflows:
+        - {id: a, python: a, needs: [c]}
+        - {id: c, python: c, needs: [a]}
+        - {id: hi, python: h, needs: [a]}
+`))
+	if err == nil || !strings.HasSuffix(err.Error(), "in a circle: a → c") {
+		t.Fatalf("err = %v", err)
 	}
 }

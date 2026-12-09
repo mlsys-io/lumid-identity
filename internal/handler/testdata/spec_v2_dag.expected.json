@@ -79,5 +79,41 @@
       "loop": "design",
       "retries": 1
     }
+  ],
+  "summarized": [
+    {
+      "inputs": {
+        "task": "{{ args.task }}"
+      },
+      "loop": "workload",
+      "module": "a3f48236/mlsys-research.workload"
+    },
+    {
+      "loop": "hardware",
+      "module": "a3f48236/mlsys-research.hardware"
+    },
+    {
+      "inputs": {
+        "prompt": "Goal: most goodput.\nWorkload: {{ steps.workload }}\nHardware: {{ steps.hardware }}\nSimulate: {{ steps.simulate }}"
+      },
+      "loop": "summary",
+      "needs": [
+        "simulate"
+      ],
+      "on_failure": "continue",
+      "op": {
+        "messages": [
+          {
+            "content": "Summarize what this run found in five short bullets.",
+            "role": "system"
+          },
+          {
+            "content": "prompt",
+            "role": "user"
+          }
+        ],
+        "op": "LLMChatOp"
+      }
+    }
   ]
 }

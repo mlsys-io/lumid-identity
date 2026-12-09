@@ -36,7 +36,11 @@ var (
 		"dag":    {"dag", "id", "inputs", "needs", "timeout_s", "retries", "on_failure"},
 	}
 	stepPyNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
-	stepRefAnyRe = regexp.MustCompile(`^\{\{\s*(prev|args|steps\.[A-Za-z0-9_-]+)\.([A-Za-z0-9_]+)\s*\}\}$`)
+	// A reference anywhere in a value (LumidOS spec_v2.REF_IN_TEXT): {{ prev.<name> }},
+	// {{ args.<name> }}, {{ steps.<id>.<name> }} or {{ steps.<id> }} (all of that
+	// step's results). Text may hold several (2026-12-09: an LLM step reads
+	// "Summarize: {{ steps.simulate }}"). An empty second group = no name.
+	stepRefInTextRe = regexp.MustCompile(`\{\{\s*(prev|args|steps\.[A-Za-z0-9_-]+)(?:\.([A-Za-z0-9_]+))?\s*\}\}`)
 )
 
 func inStrings(l []string, s string) bool {
@@ -135,18 +139,163 @@ func stageOrder(stages []map[string]any) ([]int, error) {
 			}
 		}
 		if next < 0 {
-			var left []string
-			for _, sid := range ids {
-				if !done[sid] {
-					left = append(left, sid)
-				}
-			}
-			return nil, fmt.Errorf("the steps wait on each other in a circle: %s", strings.Join(left, " → "))
+			return nil, fmt.Errorf("the steps wait on each other in a circle: %s", strings.Join(stagesOnCircle(ids, done, parents), " → "))
 		}
 		done[ids[next]] = true
 		order = append(order, next)
 	}
 	return order, nil
+}
+
+// stagesOnCircle: of the steps not yet done, the ones on a circle (a step
+// that only waits for one is left out — "a → c → hi" named hi, which merely
+// came after it), in the order written.
+func stagesOnCircle(ids []string, done map[string]bool, parents map[string][]string) []string {
+	var out []string
+	for _, sid := range ids {
+		if done[sid] {
+			continue
+		}
+		seen := map[string]bool{}
+		stack := append([]string{}, parents[sid]...)
+		for len(stack) > 0 {
+			p := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if p == sid {
+				out = append(out, sid)
+				break
+			}
+			if seen[p] || done[p] {
+				continue
+			}
+			seen[p] = true
+			stack = append(stack, parents[p]...)
+		}
+	}
+	return out
+}
+
+// stageSinks: the stages no other stage needs, in the order written.
+func stageSinks(stages []map[string]any) []string {
+	parents := stageParents(stages)
+	used := map[string]bool{}
+	for _, ps := range parents {
+		for _, p := range ps {
+			used[p] = true
+		}
+	}
+	out := []string{}
+	for _, st := range stages {
+		if !used[stageID(st)] {
+			out = append(out, stageID(st))
+		}
+	}
+	return out
+}
+
+// feedbackMeasureStages: a workflow's measurements (feedback[].module) as
+// stages {loop, module, inputs?} (LumidOS spec_v2.feedback_measures).
+func feedbackMeasureStages(w map[string]any) []map[string]any {
+	var out []map[string]any
+	for _, f := range asList(w["feedback"]) {
+		fm := asMap(f)
+		mod := strings.TrimSpace(specStr(fm["module"]))
+		if fm == nil || mod == "" {
+			continue
+		}
+		sid := strings.TrimSpace(specStr(fm["step"]))
+		if sid == "" {
+			sid = moduleStageID(mod)
+		}
+		st := map[string]any{"loop": sid, "module": mod}
+		if in := asMap(fm["inputs"]); len(in) > 0 {
+			st["inputs"] = in
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// measuredAfter: the ids of a workflow's own steps that run AFTER its
+// measurement — those that need a measurement's step id, and every step that
+// needs one of those (LumidOS spec_v2.measured_after).
+func measuredAfter(own, measures []map[string]any) map[string]bool {
+	ownIDs := map[string]bool{}
+	for _, st := range own {
+		ownIDs[stageID(st)] = true
+	}
+	roots := map[string]bool{}
+	for _, m := range measures {
+		if !ownIDs[stageID(m)] {
+			roots[stageID(m)] = true
+		}
+	}
+	after := map[string]bool{}
+	if len(roots) == 0 {
+		return after
+	}
+	parents := stageParents(own)
+	for changed := true; changed; {
+		changed = false
+		for _, st := range own {
+			sid := stageID(st)
+			if after[sid] {
+				continue
+			}
+			for _, p := range parents[sid] {
+				if roots[p] || after[p] {
+					after[sid] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return after
+}
+
+// chainWithMeasures: the graph a measured workflow runs (LumidOS
+// spec_v2.chain_with_measures, for steps that run after the measurement):
+// the other steps with their parents written out, then the measurements (the
+// first waits for those steps' ends), then the steps after them.
+func chainWithMeasures(own, measures []map[string]any, after map[string]bool) []map[string]any {
+	parents := stageParents(own)
+	pin := func(st map[string]any) map[string]any {
+		c := map[string]any{}
+		for k, v := range st {
+			c[k] = v
+		}
+		needs := []any{}
+		for _, p := range parents[stageID(st)] {
+			needs = append(needs, p)
+		}
+		c["needs"] = needs
+		return c
+	}
+	var before, later []map[string]any
+	for _, st := range own {
+		if after[stageID(st)] {
+			later = append(later, pin(st))
+		} else {
+			before = append(before, pin(st))
+		}
+	}
+	out := append([]map[string]any{}, before...)
+	for i, m := range measures {
+		c := map[string]any{}
+		for k, v := range m {
+			c[k] = v
+		}
+		if i == 0 {
+			needs := []any{}
+			for _, p := range stageSinks(before) {
+				needs = append(needs, p)
+			}
+			c["needs"] = needs
+		}
+		out = append(out, c)
+	}
+	return append(out, later...)
 }
 
 // stageAncestors: every stage's ancestors (parents, their parents, …) by id.
@@ -329,13 +478,34 @@ func chainGraphErrors(w map[string]any) []error {
 		bad("two steps are called %s; give each its own id", strings.Join(rest, ", "))
 		return errs
 	}
-	if _, err := stageOrder(stages); err != nil {
+	// Steps that run after the measurement (they need its step id): the graph
+	// checked is the one LumidOS translates, measurements included.
+	full, checked := stages, stages
+	if _, explicit := w["engine"].(map[string]any); !explicit {
+		measures := feedbackMeasureStages(w)
+		if after := measuredAfter(stages, measures); len(after) > 0 {
+			var clash []string
+			for _, m := range measures {
+				if count[stageID(m)] > 0 {
+					clash = append(clash, stageID(m))
+				}
+			}
+			if len(clash) > 0 {
+				sort.Strings(clash)
+				bad("a step is called %s, like its measurement; give the step its own id", strings.Join(clash, ", "))
+				return errs
+			}
+			full = chainWithMeasures(stages, measures, after)
+			checked = append(append([]map[string]any{}, stages...), measures...)
+		}
+	}
+	if _, err := stageOrder(full); err != nil {
 		bad("%s", err)
 		return errs
 	}
-	parents := stageParents(stages)
-	anc := stageAncestors(stages)
-	for _, st := range stages {
+	parents := stageParents(full)
+	anc := stageAncestors(full)
+	for _, st := range checked {
 		sid := stageID(st)
 		in := asMap(st["inputs"])
 		keys := specV2SortedKeys(in)
@@ -344,16 +514,18 @@ func chainGraphErrors(w map[string]any) []error {
 			if !isStr {
 				continue
 			}
-			mm := stepRefAnyRe.FindStringSubmatch(strings.TrimSpace(v))
-			if mm == nil {
-				continue
-			}
-			src, name := mm[1], mm[2]
-			if src == "prev" && len(parents[sid]) != 1 {
-				bad("step %q reads {{ prev.%s }} but has %d steps before it — name one: {{ steps.<id>.%s }}", sid, name, len(parents[sid]), name)
-			}
-			if strings.HasPrefix(src, "steps.") && !anc[sid][src[6:]] {
-				bad("step %q's input %q reads step %q, which doesn't run before it", sid, k, src[6:])
+			for _, mm := range stepRefInTextRe.FindAllStringSubmatch(v, -1) {
+				src, name := mm[1], mm[2]
+				if name == "" && (src == "prev" || src == "args") {
+					bad("step %q's input %q reads {{ %s }} — say what: {{ %s.<name> }}", sid, k, src, src)
+					continue
+				}
+				if src == "prev" && len(parents[sid]) != 1 {
+					bad("step %q reads {{ prev.%s }} but has %d steps before it — name one: {{ steps.<id>.%s }}", sid, name, len(parents[sid]), name)
+				}
+				if strings.HasPrefix(src, "steps.") && !anc[sid][src[6:]] {
+					bad("step %q's input %q reads step %q, which doesn't run before it", sid, k, src[6:])
+				}
 			}
 		}
 	}

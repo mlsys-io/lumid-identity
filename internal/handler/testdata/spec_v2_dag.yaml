@@ -23,3 +23,16 @@ workflows:
 - id: line
   steps:
     workflows: [{use: design, inputs: {task: "9.1"}, retries: 1}]
+- id: summarized
+  inputs: {task: 9.2}
+  steps:
+    workflows:
+    - {id: workload, module: a3f48236/mlsys-research.workload, inputs: {task: "{{ args.task }}"}}
+    - {id: hardware, module: a3f48236/mlsys-research.hardware}
+    - id: summary
+      op: {op: LLMChatOp, messages: [{role: system, content: "Summarize what this run found in five short bullets."}, {role: user, content: prompt}]}
+      needs: [simulate]
+      on_failure: continue
+      inputs: {prompt: "Goal: most goodput.\nWorkload: {{ steps.workload }}\nHardware: {{ steps.hardware }}\nSimulate: {{ steps.simulate }}"}
+  feedback:
+  - {module: a3f48236/mlsys-research.simulate, metrics: [{name: goodput_tok_s, better: higher}]}

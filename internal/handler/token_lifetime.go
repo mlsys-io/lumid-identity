@@ -154,8 +154,10 @@ func summarizeLifetime(rows []models.TokenLifetime) gin.H {
 	for i := range rows {
 		r := rows[i]
 		if r.Source == lifetimeMetaSource {
-			t := r.Since
-			counting = &t
+			if r.Model == lifetimeMetaModel { // other _meta rows are markers (archive backfill)
+				t := r.Since
+				counting = &t
+			}
 			continue
 		}
 		s := bySrc[r.Source]

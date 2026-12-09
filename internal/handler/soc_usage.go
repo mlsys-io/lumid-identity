@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"lumid_identity/internal/common"
@@ -168,6 +169,24 @@ type socRelayLive struct {
 	ObservedAt time.Time      `json:"observed_at"`
 	// Anthropic-pool streams in flight per model (claude-proxy modelusage.go).
 	ClaudeStreams map[string]int `json:"claude_streams"`
+	// Exit IPs the SoC traffic leaves from (office + the field-box relays), from the
+	// relay's /egress. Bench state is cluster-wide (shared in Redis since
+	// deploy_infra #724); in_flight/served are the answering replica's own counts.
+	Exits []socRelayExit `json:"exits,omitempty"`
+}
+
+type socRelayExit struct {
+	Name        string  `json:"name"`
+	Relay       bool    `json:"relay"` // a field-box relay (false = the office nginx)
+	InFlight    int     `json:"in_flight"`
+	Cap         int     `json:"cap"`
+	OutTPS      float64 `json:"out_tps"`
+	TPSCap      float64 `json:"tps_cap"`
+	BenchedFor  string  `json:"benched_for,omitempty"`
+	BenchReason string  `json:"bench_reason,omitempty"`
+	Served      int64   `json:"served"`
+	Blocks      int64   `json:"blocks"`
+	Failures    int64   `json:"failures"`
 }
 
 var socRelayClient = &http.Client{Timeout: 2 * time.Second}
@@ -191,7 +210,28 @@ func fetchSocRelayLive() *socRelayLive {
 	if json.NewDecoder(resp.Body).Decode(&out) != nil {
 		return nil
 	}
+	out.Exits = fetchSocRelayExits(strings.TrimSuffix(url, "/status") + "/egress")
 	return &out
+}
+
+// fetchSocRelayExits reads the relay's per-exit state; nil (field omitted) on any
+// failure, so a missing exit list never hides the rest of the live block.
+func fetchSocRelayExits(url string) []socRelayExit {
+	resp, err := socRelayClient.Get(url)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	var out struct {
+		Exits []socRelayExit `json:"exits"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&out) != nil {
+		return nil
+	}
+	return out.Exits
 }
 
 // summarizeUsage: per-model tiles over the last 5 complete minutes (the current

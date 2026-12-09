@@ -58,12 +58,14 @@ type archiveReader interface {
 
 // StartTokenLifetimeArchiveBackfill runs the backfill once, off the boot path.
 func StartTokenLifetimeArchiveBackfill(db *gorm.DB) {
-	if common.Blobs == nil {
-		log.Printf("[token-lifetime] archive backfill skipped: no blob store")
-		return
-	}
 	go func() {
 		time.Sleep(2 * time.Minute)
+		// Checked after the sleep, not at the call: v0.5.589 called this before
+		// InitBlobStore and skipped on a nil store that was seconds from ready.
+		if common.Blobs == nil {
+			log.Printf("[token-lifetime] archive backfill skipped: no blob store")
+			return
+		}
 		err := withNamedLock(db, "token_lifetime_archive", time.Second, func() error {
 			return backfillLifetimeFromArchive(db, common.Blobs)
 		})

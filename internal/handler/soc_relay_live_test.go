@@ -23,3 +23,44 @@ func TestFetchSocRelayLiveFractionalPerKeyMax(t *testing.T) {
 		t.Fatalf("decoded %+v", live)
 	}
 }
+
+func TestFetchSocRelayLiveExits(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"streams":{"deepseek-v4.1-flash":3},"busy_keys":[1,4],"waiting":0,"per_key_max":12}`))
+	})
+	mux.HandleFunc("/egress", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"exits":[` +
+			`{"name":"chicago","relay":true,"in_flight":2,"cap":24,"out_tps":180,"tps_cap":3000,"served":40},` +
+			`{"name":"nightly-dk","relay":true,"cap":24,"benched_for":"1h59m","bench_reason":"HTTP 429 ip_api_key_limit_exceeded","blocks":2},` +
+			`{"name":"office","relay":false,"cap":24}],"replicas":2,"shared":true,"waiting":0}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	t.Setenv("SOC_RELAY_STATUS_URL", srv.URL+"/status")
+	live := fetchSocRelayLive()
+	if live == nil || len(live.Exits) != 3 {
+		t.Fatalf("exits not decoded: %+v", live)
+	}
+	if e := live.Exits[1]; e.Name != "nightly-dk" || e.BenchedFor == "" || e.Blocks != 2 {
+		t.Fatalf("benched exit wrong: %+v", e)
+	}
+	if e := live.Exits[2]; e.Relay || e.Name != "office" {
+		t.Fatalf("office exit wrong: %+v", e)
+	}
+}
+
+// An older relay without /egress must still yield the rest of the live block.
+func TestFetchSocRelayLiveWithoutEgress(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"streams":{},"busy_keys":[],"waiting":0,"per_key_max":2.5}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	t.Setenv("SOC_RELAY_STATUS_URL", srv.URL+"/status")
+	live := fetchSocRelayLive()
+	if live == nil || live.Exits != nil || live.PerKeyMax != 2.5 {
+		t.Fatalf("missing /egress broke the live block: %+v", live)
+	}
+}

@@ -30,7 +30,7 @@ func TestSocUsageUpsertAndSummary(t *testing.T) {
 	}
 	releaseTestDBOnCleanup(t, db)
 	db.Migrator().DropTable(&models.SocKeyUsage{})
-	if err := db.AutoMigrate(&models.SocKeyUsage{}); err != nil {
+	if err := db.AutoMigrate(&models.SocKeyUsage{}, &models.TokenLifetime{}); err != nil {
 		t.Fatal(err)
 	}
 	common.DB = db

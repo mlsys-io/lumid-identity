@@ -60,10 +60,21 @@ func InternalModelUsage(c *gin.Context) {
 	add := func(col string) clause.Assignment {
 		return clause.Assignment{Column: clause.Column{Name: col}, Value: gorm.Expr(col + " + VALUES(" + col + ")")}
 	}
-	if err := common.DB.Clauses(clause.OnConflict{DoUpdates: clause.Set{
-		add("requests"), add("errors"), add("streams"), add("in_tokens"), add("out_tokens"),
-		add("gen_ms"), add("ttft_ms"), add("estimated"),
-	}}).Create(&rows).Error; err != nil {
+	deltas := make([]lifetimeDelta, 0, len(rows))
+	for _, r := range rows {
+		deltas = append(deltas, lifetimeDelta{source: r.Source, model: r.Model, minute: r.Minute,
+			requests: int64(r.Requests), in: r.InTokens, out: r.OutTokens})
+	}
+	// Minute rows and the all-time totals move together or not at all.
+	if err := common.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{DoUpdates: clause.Set{
+			add("requests"), add("errors"), add("streams"), add("in_tokens"), add("out_tokens"),
+			add("gen_ms"), add("ttft_ms"), add("estimated"),
+		}}).Create(&rows).Error; err != nil {
+			return err
+		}
+		return addLifetime(tx, deltas)
+	}); err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "store model usage: "+err.Error())
 		return
 	}
@@ -162,5 +173,24 @@ func sampleOnprem(now time.Time) {
 	if len(rows) == 0 {
 		return
 	}
-	common.DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&rows)
+	// All-time totals: a snapshot minute is counted ONCE, by whichever replica
+	// creates its row; the other replica's write replaces the row without adding.
+	_ = common.DB.Transaction(func(tx *gorm.DB) error {
+		var deltas []lifetimeDelta
+		for i := range rows {
+			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&rows[i])
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 1 {
+				deltas = append(deltas, lifetimeDelta{source: rows[i].Source, model: rows[i].Model, minute: rows[i].Minute,
+					requests: int64(rows[i].Requests), in: rows[i].InTokens, out: rows[i].OutTokens})
+				continue
+			}
+			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&rows[i]).Error; err != nil {
+				return err
+			}
+		}
+		return addLifetime(tx, deltas)
+	})
 }

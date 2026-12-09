@@ -60,6 +60,7 @@ var AllTables = []interface{}{
 	&SocAPIKey{},
 	&SocKeyUsage{},
 	&ModelUsageMinute{},
+	&TokenLifetime{},
 	&RunCredential{},
 }
 

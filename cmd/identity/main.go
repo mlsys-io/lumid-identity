@@ -56,6 +56,12 @@ func main() {
 	if err := handler.EnsureDefaultClaudePool(common.DB); err != nil {
 		log.Fatalf("seed default claude pool: %v", err)
 	}
+	// One-time backfill of the all-time token totals from the retained minute rows.
+	// Not fatal: a stats counter must never keep the token authority from booting.
+	// On failure the marker rolls back, so the next boot retries.
+	if err := handler.EnsureTokenLifetimeSeed(common.DB); err != nil {
+		log.Printf("seed token lifetime totals: %v", err)
+	}
 	if err := common.OpenRedis(cfg, 30*time.Second); err != nil {
 		// Not fatal: login/introspection don't need Redis and the client reconnects lazily.
 		log.Printf("WARN redis unreachable at startup (%v); continuing degraded — OTP/cool-downs fail until it returns, rate limits fail open", err)

@@ -172,3 +172,37 @@ func TestBlobStoreFromEnvCold(t *testing.T) {
 		t.Fatalf("cold store parsed wrong: %+v", b)
 	}
 }
+
+// ListArchive pages through ListObjectsV2 and returns keys relative to
+// archive/, so each one goes straight back into GetArchive.
+func TestListArchivePagesAndStripsPrefix(t *testing.T) {
+	var queries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.RawQuery)
+		if r.URL.Query().Get("list-type") != "2" || r.URL.Query().Get("prefix") != "archive/usage_events/" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.URL.Query().Get("continuation-token") == "" {
+			_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>archive/usage_events/a-1-2.ndjson.gz</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>t+1/=</NextContinuationToken></ListBucketResult>`))
+			return
+		}
+		if r.URL.Query().Get("continuation-token") != "t+1/=" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(`<ListBucketResult><Contents><Key>archive/usage_events/b-3-4.ndjson.gz</Key></Contents><IsTruncated>false</IsTruncated></ListBucketResult>`))
+	}))
+	defer srv.Close()
+
+	keys, err := testBlobStore(t, srv).ListArchive("usage_events/")
+	if err != nil {
+		t.Fatalf("ListArchive: %v (queries %v)", err, queries)
+	}
+	if len(keys) != 2 || keys[0] != "usage_events/a-1-2.ndjson.gz" || keys[1] != "usage_events/b-3-4.ndjson.gz" {
+		t.Fatalf("keys = %v", keys)
+	}
+	if !strings.Contains(queries[1], "continuation-token=t%2B1%2F%3D") {
+		t.Errorf("token not SigV4-encoded: %q", queries[1])
+	}
+}

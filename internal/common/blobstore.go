@@ -9,11 +9,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -170,6 +172,21 @@ func (b *BlobStore) signingKey(date string) []byte {
 }
 
 func (b *BlobStore) signedRequest(method, objKey string, body []byte) (*http.Request, error) {
+	return b.signedRequestQ(method, objKey, nil, body)
+}
+
+// canonicalQuery is SigV4's canonical query string: keys sorted, every byte but
+// the unreserved set percent-encoded. url.Values.Encode sorts and escapes the
+// same set except that it writes a space as '+'; a literal '+' is already
+// %2B by then, so every remaining '+' is a space.
+func canonicalQuery(q url.Values) string {
+	if len(q) == 0 {
+		return ""
+	}
+	return strings.ReplaceAll(q.Encode(), "+", "%20")
+}
+
+func (b *BlobStore) signedRequestQ(method, objKey string, query url.Values, body []byte) (*http.Request, error) {
 	now := time.Now().UTC()
 	dateTime := now.Format("20060102T150405Z")
 	date := now.Format("20060102")
@@ -179,7 +196,11 @@ func (b *BlobStore) signedRequest(method, objKey string, body []byte) (*http.Req
 	}
 	bodyHash := sha256hex(body)
 
+	cq := canonicalQuery(query)
 	rawURL := fmt.Sprintf("%s://%s/%s/%s", b.scheme, b.host, b.bucket, objKey)
+	if cq != "" {
+		rawURL += "?" + cq
+	}
 
 	var bodyReader io.Reader
 	if len(body) > 0 {
@@ -207,7 +228,7 @@ func (b *BlobStore) signedRequest(method, objKey string, body []byte) (*http.Req
 	}
 
 	canonPath := "/" + b.bucket + "/" + objKey
-	canonReq := method + "\n" + canonPath + "\n\n" + canonHeaders + "\n" + signedHeaders + "\n" + bodyHash
+	canonReq := method + "\n" + canonPath + "\n" + cq + "\n" + canonHeaders + "\n" + signedHeaders + "\n" + bodyHash
 
 	credScope := date + "/" + b.region + "/s3/aws4_request"
 	stringToSign := "AWS4-HMAC-SHA256\n" + dateTime + "\n" + credScope + "\n" + sha256hex([]byte(canonReq))
@@ -296,4 +317,52 @@ func (b *BlobStore) PutArchive(relKey string, data []byte) error {
 // GetArchive retrieves data from archive/{relKey}, for restoring a swept range.
 func (b *BlobStore) GetArchive(relKey string) ([]byte, error) {
 	return b.s3get(ArchivePrefix + relKey)
+}
+
+// ListArchive returns every key under archive/{relPrefix}, relative to
+// archive/ (so each can be passed straight back to GetArchive). It pages
+// through ListObjectsV2 with the continuation token.
+func (b *BlobStore) ListArchive(relPrefix string) ([]string, error) {
+	var keys []string
+	token := ""
+	for page := 0; page < 10000; page++ {
+		q := url.Values{"list-type": {"2"}, "prefix": {ArchivePrefix + relPrefix}}
+		if token != "" {
+			q.Set("continuation-token", token)
+		}
+		req, err := b.signedRequestQ("GET", "", q, nil)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := b.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("s3 LIST %s: %d %s", relPrefix, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
+		var out struct {
+			Contents []struct {
+				Key string `xml:"Key"`
+			} `xml:"Contents"`
+			IsTruncated           bool   `xml:"IsTruncated"`
+			NextContinuationToken string `xml:"NextContinuationToken"`
+		}
+		if err := xml.Unmarshal(body, &out); err != nil {
+			return nil, fmt.Errorf("s3 LIST %s: decode: %w", relPrefix, err)
+		}
+		for _, c := range out.Contents {
+			keys = append(keys, strings.TrimPrefix(c.Key, ArchivePrefix))
+		}
+		if !out.IsTruncated || out.NextContinuationToken == "" {
+			return keys, nil
+		}
+		token = out.NextContinuationToken
+	}
+	return nil, fmt.Errorf("s3 LIST %s: too many pages", relPrefix)
 }

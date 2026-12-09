@@ -253,10 +253,10 @@ func backfillLifetimeFromArchive(db *gorm.DB, blobs archiveReader) error {
 
 	// Rows still in the live table from before the cutoffs (not yet swept).
 	var live []struct {
-		Model            string
+		Model             string
 		Requests, In, Out int64
-		First            time.Time
-		Claude           bool
+		First             time.Time
+		Claude            bool
 	}
 	cut := claudeCut
 	if socCut.After(cut) {

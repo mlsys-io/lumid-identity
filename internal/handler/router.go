@@ -828,6 +828,7 @@ func Register(r *gin.Engine) {
 			adminQuota.GET("/soc-keys", AdminSocKeysList)
 			adminQuota.GET("/soc-keys/usage", AdminSocKeysUsage)
 			adminQuota.GET("/model-usage", AdminModelUsage)
+			adminQuota.GET("/token-totals", AdminTokenTotals) // all-time tokens, every source (lum.id/code header)
 			adminQuota.POST("/soc-keys", AdminSocKeyAdd)
 			adminQuota.DELETE("/soc-keys/:id", AdminSocKeyDelete)
 			adminQuota.POST("/soc-keys/:id/reset", AdminSocKeyReset)

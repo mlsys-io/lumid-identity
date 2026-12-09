@@ -64,10 +64,21 @@ func InternalSocKeyUsage(c *gin.Context) {
 	add := func(col string) clause.Assignment {
 		return clause.Assignment{Column: clause.Column{Name: col}, Value: gorm.Expr(col + " + VALUES(" + col + ")")}
 	}
-	err := common.DB.Clauses(clause.OnConflict{DoUpdates: clause.Set{
-		add("requests"), add("errors"), add("streams"), add("in_tokens"), add("out_tokens"),
-		add("gen_ms"), add("ttft_ms"), add("estimated"),
-	}}).Create(&rows).Error
+	deltas := make([]lifetimeDelta, 0, len(rows))
+	for _, r := range rows {
+		deltas = append(deltas, lifetimeDelta{source: "soc", model: r.Model, minute: r.Minute,
+			requests: int64(r.Requests), in: r.InTokens, out: r.OutTokens})
+	}
+	// Minute rows and the all-time totals move together or not at all.
+	err := common.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{DoUpdates: clause.Set{
+			add("requests"), add("errors"), add("streams"), add("in_tokens"), add("out_tokens"),
+			add("gen_ms"), add("ttft_ms"), add("estimated"),
+		}}).Create(&rows).Error; err != nil {
+			return err
+		}
+		return addLifetime(tx, deltas)
+	})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "store usage: "+err.Error())
 		return

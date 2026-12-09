@@ -1,0 +1,25 @@
+# A step graph (2026-12-09): the same file lives in lumid-identity
+# internal/handler/testdata/spec_v2_dag.yaml, and both translators must turn it
+# into spec_v2_dag.expected.json (each workflow's step nodes). Keep them identical.
+name: graph-lab
+version: 0.1.0
+workflows:
+- id: design
+  inputs: {task: "9.2", profile: protocol-v1.21}
+  steps:
+    workflows:
+    - {id: workload, module: a3f48236/mlsys-research.workload, inputs: {task: "{{ args.task }}"}}
+    - {id: hardware, module: a3f48236/mlsys-research.hardware, needs: [], timeout_s: 120, retries: 1, inputs: {profile: "{{ args.profile }}"}}
+    - id: compose
+      module: a3f48236/mlsys-research.compose
+      needs: [workload, hardware]
+      on_failure: stop
+      inputs: {input_tokens_p99: "{{ steps.workload.input_tokens_p99 }}", gpu_memory_gib: "{{ steps.hardware.gpu_memory_gib }}"}
+    - {id: explain, op: {op: LLMChatOp, messages: [{role: user, content: design}], config: {model: Qwen/Qwen2.5-7B-Instruct, max_tokens: 64}}, needs: [compose], on_failure: continue, inputs: {design: "{{ steps.compose.design_text }}"}}
+    - {id: tidy, python: tidy_design, needs: [compose], inputs: {design: "{{ steps.compose.design_text }}"}}
+    - {id: stats, dag: workflows/trace_stats.yaml, needs: [workload]}
+  feedback:
+  - {step: simulate, module: a3f48236/mlsys-research.simulate, metrics: [{name: goodput_tok_s, better: higher}], gate: "goodput_tok_s >= 1"}
+- id: line
+  steps:
+    workflows: [{use: design, inputs: {task: "9.1"}, retries: 1}]

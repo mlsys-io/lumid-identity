@@ -776,13 +776,19 @@ func feedbackGateError(id string, w map[string]any) error {
 	return nil
 }
 
-// chainStages reads a composite workflow's `steps.workflows`, in order. Each
-// entry is a bare workflow id or {use: <id>, inputs: {...}}; both become
-// {"loop": <id>} plus "inputs" when given. A MEASURE stage — {module:
-// <service>, id?, inputs?}, a service run as one step of the workflow
-// (2026-12-06, LumidOS spec_v2.chain_stages; operator: "measurement is a kind
-// of node in workflow") — becomes {"loop": <id or the service's short name>,
-// "module": <service>} plus "inputs". ok is false when the workflow has no
+// chainStages reads a workflow's `steps.workflows` — its step graph — in the
+// order written. Each item is a NODE whose form gives its type (2026-12-09,
+// LumidOS spec_v2.chain_stages; spec_v2_steps.go has the rules):
+//
+//	<id> | {use: <id>, inputs?}       another workflow of this app
+//	{module: <service>, id?, inputs?}  a service, measured through /me/measure
+//	{op: {op: LLMChatOp, ...}, id}     one Lumilake op, run as a one-op graph
+//	{python: <command>, id}            commands/<command>.py run(**inputs)
+//	{dag: <file>, id}                  a whole drawn Lumilake graph
+//
+// Each becomes {"loop": <its id>, <kind field>} plus "inputs" when given, and
+// needs / timeout_s / retries / on_failure only when written, so an old chain
+// reads byte for byte as before. ok is false when the workflow has no
 // `steps.workflows` key at all.
 func chainStages(w map[string]any) ([]map[string]any, bool) {
 	raw, ok := asMap(w["steps"])["workflows"]
@@ -791,24 +797,50 @@ func chainStages(w map[string]any) ([]map[string]any, bool) {
 	}
 	var out []map[string]any
 	for _, s := range asList(raw) {
+		m := asMap(s)
+		if m == nil {
+			out = append(out, map[string]any{"loop": strings.TrimSpace(specStr(s))})
+			continue
+		}
+		id := strings.TrimSpace(specStr(m["id"]))
 		st := map[string]any{}
-		if m := asMap(s); m != nil && strings.TrimSpace(specStr(m["module"])) != "" {
+		switch stepNodeKind(m) {
+		case "module":
 			mod := strings.TrimSpace(specStr(m["module"]))
-			sid := strings.TrimSpace(specStr(m["id"]))
-			if sid == "" {
-				sid = moduleStageID(mod)
+			if id == "" {
+				id = moduleStageID(mod)
 			}
-			st["loop"], st["module"] = sid, mod
-			if in := asMap(m["inputs"]); len(in) > 0 {
-				st["inputs"] = in
+			st["loop"], st["module"] = id, mod
+		case "op":
+			st["loop"] = id
+			if op := asMap(m["op"]); op != nil {
+				c := make(map[string]any, len(op))
+				for k, v := range op {
+					c[k] = v
+				}
+				st["op"] = c
+			} else {
+				st["op"] = m["op"]
 			}
-		} else if m != nil {
+		case "python":
+			st["loop"], st["python"] = id, strings.TrimSpace(specStr(m["python"]))
+		case "dag":
+			st["loop"], st["dag"] = id, stepDagName(m["dag"])
+		default:
 			st["loop"] = strings.TrimSpace(specStr(m["use"]))
-			if in := asMap(m["inputs"]); len(in) > 0 {
-				st["inputs"] = in
+		}
+		if in := asMap(m["inputs"]); len(in) > 0 {
+			st["inputs"] = in
+		}
+		for _, k := range stepNodeSettings {
+			v, has := m[k]
+			if !has || v == nil {
+				continue
 			}
-		} else {
-			st["loop"] = strings.TrimSpace(specStr(s))
+			if l, isList := v.([]any); isList && k == "needs" {
+				v = append([]any{}, l...)
+			}
+			st[k] = v
 		}
 		out = append(out, st)
 	}
@@ -848,7 +880,9 @@ func specV2ChainError(doc map[string]any) error {
 	ids := map[string]bool{}
 	var order []string
 	chains := map[string][]string{}
-	// measures[chain][i]: stage i is a measure step (a service, not a workflow).
+	// measures[chain][i]: stage i is not another workflow (a service, an op, a
+	// Python command or a drawn graph — checked by chainGraphErrors and
+	// specModulesError instead).
 	measures := map[string]map[int]bool{}
 	var problems []error
 	if err := specModulesError(doc); err != nil {
@@ -871,13 +905,21 @@ func specV2ChainError(doc map[string]any) error {
 			if err := feedbackHoldoutError(wm); err != nil {
 				problems = append(problems, err)
 			}
+			problems = append(problems, chainGraphErrors(wm)...)
 			stages, ok := chainStages(wm)
 			if !ok {
 				// Already translated (loops[].engine), e.g. read via readSpecAware.
 				if eng := asMap(wm["engine"]); specStr(eng["type"]) == "chain" {
 					for _, st := range asList(eng["stages"]) {
-						stages = append(stages, map[string]any{"loop": strings.TrimSpace(specStr(asMap(st)["loop"])),
-							"module": strings.TrimSpace(specStr(asMap(st)["module"]))})
+						sm := asMap(st)
+						c := map[string]any{"loop": strings.TrimSpace(specStr(sm["loop"])),
+							"module": strings.TrimSpace(specStr(sm["module"]))}
+						for _, k := range []string{"op", "python", "dag"} {
+							if v, has := sm[k]; has {
+								c[k] = v
+							}
+						}
+						stages = append(stages, c)
 					}
 					ok = true
 				}
@@ -891,7 +933,7 @@ func specV2ChainError(doc map[string]any) error {
 			steps := asMap(wm["steps"])
 			for _, other := range []string{"python", "dag", "skills"} {
 				if _, has := steps[other]; has {
-					problems = append(problems, fmt.Errorf("workflow %q: steps.workflows cannot be combined with steps.%s — a chain only runs other workflows", id, other))
+					problems = append(problems, fmt.Errorf("workflow %q: steps.workflows cannot be combined with steps.%s — make it one of the steps in steps.workflows instead", id, other))
 				}
 			}
 			if len(stages) == 0 {
@@ -901,7 +943,10 @@ func specV2ChainError(doc map[string]any) error {
 			l := make([]string, len(stages))
 			for i, st := range stages {
 				l[i] = specStr(st["loop"])
-				if specStr(st["module"]) != "" {
+				_, op := st["op"]
+				_, py := st["python"]
+				_, dag := st["dag"]
+				if specStr(st["module"]) != "" || op || py || dag {
 					if measures[id] == nil {
 						measures[id] = map[int]bool{}
 					}
@@ -942,7 +987,10 @@ func specV2ChainError(doc map[string]any) error {
 	visit = func(id string) error {
 		state[id] = active
 		path = append(path, id)
-		for _, st := range chains[id] {
+		for i, st := range chains[id] {
+			if measures[id][i] {
+				continue // not another workflow, so not a way back
+			}
 			if _, isChain := chains[st]; !isChain {
 				continue
 			}

@@ -1,0 +1,83 @@
+{
+  "design": [
+    {
+      "inputs": {
+        "task": "{{ args.task }}"
+      },
+      "loop": "workload",
+      "module": "a3f48236/mlsys-research.workload"
+    },
+    {
+      "inputs": {
+        "profile": "{{ args.profile }}"
+      },
+      "loop": "hardware",
+      "module": "a3f48236/mlsys-research.hardware",
+      "needs": [],
+      "retries": 1,
+      "timeout_s": 120
+    },
+    {
+      "inputs": {
+        "gpu_memory_gib": "{{ steps.hardware.gpu_memory_gib }}",
+        "input_tokens_p99": "{{ steps.workload.input_tokens_p99 }}"
+      },
+      "loop": "compose",
+      "module": "a3f48236/mlsys-research.compose",
+      "needs": [
+        "workload",
+        "hardware"
+      ],
+      "on_failure": "stop"
+    },
+    {
+      "inputs": {
+        "design": "{{ steps.compose.design_text }}"
+      },
+      "loop": "explain",
+      "needs": [
+        "compose"
+      ],
+      "on_failure": "continue",
+      "op": {
+        "config": {
+          "max_tokens": 64,
+          "model": "Qwen/Qwen2.5-7B-Instruct"
+        },
+        "messages": [
+          {
+            "content": "design",
+            "role": "user"
+          }
+        ],
+        "op": "LLMChatOp"
+      }
+    },
+    {
+      "inputs": {
+        "design": "{{ steps.compose.design_text }}"
+      },
+      "loop": "tidy",
+      "needs": [
+        "compose"
+      ],
+      "python": "tidy_design"
+    },
+    {
+      "dag": "trace_stats",
+      "loop": "stats",
+      "needs": [
+        "workload"
+      ]
+    }
+  ],
+  "line": [
+    {
+      "inputs": {
+        "task": "9.1"
+      },
+      "loop": "design",
+      "retries": 1
+    }
+  ]
+}

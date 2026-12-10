@@ -115,6 +115,13 @@ var serviceSeeds = []models.ServiceCatalog{
 	{ID: "sandbox-gpu.home", Tier: "platform", Title: "GPU sandboxes · home", Executor: sandboxLineExecutor,
 		About:        "Whole-GPU sandboxes at the home site. Your running quota first, then first come, first served; keep the create open to keep your place.",
 		DefaultSetup: `{}`, Capacity: 8, PerUserRunning: 2, PerUserLine: 2},
+	// Data jobs (Phase 5 step 3): jobs sent to the lum.id/data hub at home,
+	// which dispatches them to Lumilake / FlowMesh at home and office. The hub
+	// runs the line (warehouse_line.go) with these limits; NUS's hub does not
+	// dispatch, so it has no line.
+	{ID: "warehouse-jobs.home", Tier: "platform", Title: "Data jobs · home hub", Executor: warehouseLineExecutor,
+		About:        "Jobs sent to lum.id/data at the home hub (Lumilake and FlowMesh at home and office). Your running quota first, then first come, first served.",
+		DefaultSetup: `{}`, Capacity: 8, PerUserRunning: 4, PerUserLine: 16},
 	{ID: "fleet", Tier: "platform", Title: "Fleet", Executor: "fleet",
 		About: "GPU and CPU jobs and GPU sandboxes at the office, home and NUS sites. Its own queue per site."},
 	{ID: "data-warehouse", Tier: "platform", Title: "Data Warehouse", Executor: "data",
@@ -411,7 +418,8 @@ func lineRowsOf(rows []models.MeasureResult) []lineRow {
 // serviceMedianSeconds: how long the service's recent measurements took once
 // admitted (the last serviceETASamples that succeeded).
 func serviceMedianSeconds(id string) *float64 {
-	if strings.HasPrefix(id, fleetLineIDPrefix) || strings.HasPrefix(id, sandboxLineIDPrefix) {
+	if strings.HasPrefix(id, fleetLineIDPrefix) || strings.HasPrefix(id, sandboxLineIDPrefix) ||
+		strings.HasPrefix(id, warehouseLineIDPrefix) {
 		return nil // a fleet job's or a sandbox's duration is its own; no estimate is honest
 	}
 	var rows []models.MeasureResult
@@ -796,6 +804,9 @@ func lineAdmit(c *gin.Context, s models.ServiceCatalog) {
 	}
 	if isSandboxLine(s) {
 		return // its creates are admitted when they ask again
+	}
+	if isWarehouseLine(s) {
+		return // the hub admits its own jobs (warehouse_line.go)
 	}
 	serviceAdmit(c, s)
 }

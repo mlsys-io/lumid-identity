@@ -44,6 +44,9 @@ func serviceLineWords(l lineInfo) string {
 		if strings.HasPrefix(l.Service, sandboxLineIDPrefix) {
 			return fmt.Sprintf("waiting until one of your GPU sandboxes is deleted (#%d in line for %s)", l.Position, l.Title)
 		}
+		if strings.HasPrefix(l.Service, warehouseLineIDPrefix) {
+			return warehouseQuotaWords(l)
+		}
 		return fmt.Sprintf("waiting for your earlier %s run to finish (#%d in line)", l.Title, l.Position)
 	}
 	w := fmt.Sprintf("#%d in line for %s", l.Position, l.Title)
@@ -204,6 +207,9 @@ func requestLabels(sub, key string) (app, workflow, runID string) {
 	if sandboxLineKeyRe.MatchString(key) {
 		return sandboxLineLabels(sub, key)
 	}
+	if warehouseLineKeyRe.MatchString(key) {
+		return warehouseLineLabels(key)
+	}
 	var r models.MeasureRequest
 	if common.DB.Where("user_sub = ? AND mkey = ?", sub, key).Order("id DESC").First(&r).Error == nil {
 		if a, wf, ok := runOf(r.RunID); ok {
@@ -336,6 +342,7 @@ func MeServicesMine(c *gin.Context) {
 		if app == "" {
 			items = append(items, sandboxMineItems(sub)...)
 		}
+		items = append(items, warehouseMineItems(sub, app)...)
 	}
 	ok(c, "", gin.H{"items": items})
 }
@@ -351,12 +358,17 @@ func MeServicesCancel(c *gin.Context) {
 		Key string `json:"key"`
 	}
 	if c.ShouldBindJSON(&b) != nil ||
-		!(measureKeyRe.MatchString(b.Key) || fleetLineKeyRe.MatchString(b.Key) || sandboxLineKeyRe.MatchString(b.Key)) {
+		!(measureKeyRe.MatchString(b.Key) || fleetLineKeyRe.MatchString(b.Key) || sandboxLineKeyRe.MatchString(b.Key) ||
+			warehouseLineKeyRe.MatchString(b.Key)) {
 		fail(c, http.StatusBadRequest, 1400, "key is required")
 		return
 	}
 	if sandboxLineKeyRe.MatchString(b.Key) {
 		serviceCancelSandbox(c, sub, b.Key)
+		return
+	}
+	if warehouseLineKeyRe.MatchString(b.Key) {
+		serviceCancelWarehouse(c, sub, b.Key)
 		return
 	}
 	if fleetLineKeyRe.MatchString(b.Key) {

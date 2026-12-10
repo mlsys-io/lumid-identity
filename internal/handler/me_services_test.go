@@ -165,7 +165,7 @@ func TestServiceLineQuotaThenFirstComeFirstServed(t *testing.T) {
 			lined++
 		}
 	}
-	if len(plat) != 7 || lined != 4 {
+	if len(plat) != 8 || lined != 5 {
 		t.Errorf("platform services = %v", plat)
 	}
 	_ = aSub

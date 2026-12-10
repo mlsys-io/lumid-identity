@@ -696,6 +696,9 @@ func Register(r *gin.Engine) {
 			// The scheduler daemon mints each TENANT cycle a per-run refresh
 			// credential (run_credential.go) so the cycle never holds this secret.
 			internal.POST("/run-credential", InternalRunCredentialMint)
+			// The lum.id/data hub reports its job line; the answer carries the
+			// line's supply and Services-page cancels (warehouse_line.go).
+			internal.POST("/warehouse-line", InternalWarehouseLine)
 			// DB-backed /me/apps intent queue — the scheduler picker claims
 			// pending intents (atomic SKIP LOCKED) + posts results back.
 			internal.POST("/me-intents/claim", InternalMeIntentsClaim)

@@ -56,10 +56,11 @@ var (
 )
 
 // hasLine: a service whose work waits in a line (the app services, the Fleet
-// GPU lines and the GPU sandbox lines). The other platform services keep
+// GPU lines, the GPU sandbox lines and the data job lines). The other platform services keep
 // their own systems.
 func hasLine(s models.ServiceCatalog) bool {
-	return s.Tier == "app" || s.Executor == fleetLineExecutor || s.Executor == sandboxLineExecutor
+	return s.Tier == "app" || s.Executor == fleetLineExecutor || s.Executor == sandboxLineExecutor ||
+		s.Executor == warehouseLineExecutor
 }
 
 func isFleetLine(s models.ServiceCatalog) bool { return s.Executor == fleetLineExecutor }
@@ -224,6 +225,9 @@ func activeRowsFor(s models.ServiceCatalog) []models.MeasureResult {
 	}
 	if isSandboxLine(s) {
 		return sandboxLineAsMeasure(s)
+	}
+	if isWarehouseLine(s) {
+		return warehouseLineAsMeasure(s)
 	}
 	return serviceActiveRows(s.ID)
 }

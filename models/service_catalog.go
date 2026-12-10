@@ -31,7 +31,8 @@ type ServiceCatalog struct {
 	Aliases  string `gorm:"column:aliases;size:512" json:"-"`
 	OwnerSub string `gorm:"column:owner_sub;size:36" json:"-"`
 	OwnerApp string `gorm:"column:owner_app;size:128" json:"owner_app"`
-	// DefaultSetup: the service's default setup, JSON (shown; applied in phase 2).
+	// DefaultSetup: the service's default setup, JSON, in its own input names;
+	// it fills only inputs a caller left out (handler/service_setup.go).
 	DefaultSetup string `gorm:"column:default_setup;type:text" json:"-"`
 
 	Capacity       int `gorm:"column:capacity;not null;default:1" json:"capacity"`

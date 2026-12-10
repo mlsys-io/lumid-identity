@@ -467,6 +467,9 @@ func servicePatch(s models.ServiceCatalog, capacity, running, daily, line *int, 
 		if json.Unmarshal(setup, &obj) != nil {
 			return nil, "the default setup must be a JSON object"
 		}
+		if why := setupProblem(s, obj); why != "" {
+			return nil, why
+		}
 		canon, _ := canonicalJSON(obj)
 		upd["default_setup"] = canon
 	}

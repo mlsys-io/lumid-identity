@@ -103,8 +103,83 @@ type appModule struct {
 	// 2026-12-07: "step 3 too complex"). Optional; module ids of the same app,
 	// words only — nothing runs them unless a workflow adds them as steps.
 	StepsBefore []string
+	// Executor: a built-in runner that measures it instead of an image
+	// (lqt-backtest, mlsys-simulator, mlsys-sandbox) — an app OFFERING a
+	// platform-run service (2026-12-10, Phase 2). Empty for an image module.
+	Executor string
+	// Setup: the offer's default setup, in its own input names (fills what a
+	// caller leaves out, service_setup.go). Supply: its line's starting
+	// supply; the owner's or operator's live edits win over a republish.
+	Setup  map[string]any
+	Supply *moduleSupply
 	// Notes: what the platform changed (a clamped limit), in words.
 	Notes []string
+}
+
+// moduleSupply is a module's declared `supply:` (every number optional).
+type moduleSupply struct {
+	Capacity, Running, Daily, Line *int
+}
+
+// offerableExecutors: the built-in runners an app may offer a service on.
+var offerableExecutors = []string{"lqt-backtest", "mlsys-simulator", "mlsys-sandbox"}
+
+func isOfferableExecutor(name string) bool {
+	for _, e := range offerableExecutors {
+		if e == name {
+			return true
+		}
+	}
+	return false
+}
+
+// parseModuleSupply reads `supply: {capacity, per_user: {running, daily, line}}`.
+func parseModuleSupply(id string, v any) (*moduleSupply, error) {
+	m := asMap(v)
+	if m == nil {
+		return nil, fmt.Errorf("module %s: supply is a mapping {capacity, per_user: {running, daily, line}}", id)
+	}
+	num := func(where string, x any, lo, hi int) (*int, error) {
+		f, isNum := moduleNumber(x)
+		if !isNum || f != math.Trunc(f) || int(f) < lo || int(f) > hi {
+			return nil, fmt.Errorf("module %s: supply.%s must be a whole number from %d to %d", id, where, lo, hi)
+		}
+		n := int(f)
+		return &n, nil
+	}
+	out := &moduleSupply{}
+	var err error
+	for k, x := range m {
+		switch k {
+		case "capacity":
+			if out.Capacity, err = num("capacity", x, 0, 64); err != nil {
+				return nil, err
+			}
+		case "per_user":
+			pu := asMap(x)
+			if pu == nil {
+				return nil, fmt.Errorf("module %s: supply.per_user is a mapping {running, daily, line}", id)
+			}
+			for pk, px := range pu {
+				switch pk {
+				case "running":
+					out.Running, err = num("per_user.running", px, 1, 64)
+				case "daily":
+					out.Daily, err = num("per_user.daily", px, 0, 10000)
+				case "line":
+					out.Line, err = num("per_user.line", px, 0, 1000)
+				default:
+					err = fmt.Errorf("module %s: supply.per_user.%s is not a limit (running, daily, line)", id, pk)
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
+		default:
+			return nil, fmt.Errorf("module %s: supply.%s is not part of a supply (capacity, per_user)", id, k)
+		}
+	}
+	return out, nil
 }
 
 // moduleMetric is one declared number: its name and which way is better.
@@ -331,7 +406,25 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 	}
 	m := appModule{ID: id, Title: specStr(e["title"]), About: specStr(e["about"]),
 		Image: strings.TrimSpace(specStr(e["image"])), Run: strings.TrimSpace(specStr(e["run"])),
-		Share: strings.TrimSpace(specStr(e["share"])), Inputs: map[string]string{}}
+		Share: strings.TrimSpace(specStr(e["share"])), Inputs: map[string]string{},
+		Executor: strings.TrimSpace(specStr(e["executor"]))}
+	if v, has := e["supply"]; has && v != nil {
+		sup, err := parseModuleSupply(id, v)
+		if err != nil {
+			return m, err
+		}
+		m.Supply = sup
+	}
+	if v, has := e["setup"]; has && v != nil {
+		st := asMap(v)
+		if st == nil {
+			return m, fmt.Errorf("module %s: setup is a mapping of its inputs' default values", id)
+		}
+		m.Setup = st
+	}
+	if m.Executor != "" {
+		return parseExecutorModule(e, m)
+	}
 	if m.Image == "" {
 		return m, fmt.Errorf("module %s: image is required, pinned by digest (…@sha256:<64 hex>)", id)
 	}
@@ -432,6 +525,121 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 	return m, nil
 }
 
+// parseExecutorModule: an offer run by a built-in executor — no image, no
+// run; its inputs are the executor's unless the entry words them itself, and
+// its setup may set only those inputs.
+func parseExecutorModule(e map[string]any, m appModule) (appModule, error) {
+	id := m.ID
+	if !isOfferableExecutor(m.Executor) {
+		return m, fmt.Errorf("module %s: executor %q is not one Lumid runs (%s)", id, m.Executor,
+			strings.Join(offerableExecutors, ", "))
+	}
+	if m.Image != "" || m.Run != "" {
+		return m, fmt.Errorf("module %s: an executor service has no image or run (%s runs it)", id, m.Executor)
+	}
+	base := measureRegistry[m.Executor]
+	if raw, has := e["inputs"]; has && raw != nil {
+		in := asMap(raw)
+		if in == nil {
+			return m, fmt.Errorf("module %s: inputs is a mapping of input name to words", id)
+		}
+		for k, v := range in {
+			if _, ok := base.Inputs[k]; !ok {
+				return m, fmt.Errorf("module %s: %s takes no input %q", id, m.Executor, k)
+			}
+			m.Inputs[k] = specStr(v)
+		}
+	}
+	if len(m.Inputs) == 0 {
+		for k, v := range base.Inputs {
+			m.Inputs[k] = v
+		}
+	}
+	for k := range m.Setup {
+		if _, ok := base.Inputs[k]; !ok {
+			return m, fmt.Errorf("module %s: setup.%s is not an input of %s", id, k, m.Executor)
+		}
+	}
+	switch m.Share {
+	case "", "everyone", "you":
+	default:
+		return m, fmt.Errorf("module %s: share is everyone or you, not %q", id, m.Share)
+	}
+	if v, has := e["public"]; has && v != nil {
+		b, isBool := v.(bool)
+		if !isBool {
+			return m, fmt.Errorf("module %s: public is true or false", id)
+		}
+		m.Public = b
+	}
+	// Metrics, knobs and steps_before read as for an image module.
+	probe := map[string]any{"id": id, "image": "x@sha256:" + strings.Repeat("0", 64), "run": "x"}
+	for _, k := range []string{"metrics", "knobs", "steps_before"} {
+		if v, has := e[k]; has {
+			probe[k] = v
+		}
+	}
+	if raw, has := e["inputs"]; has {
+		probe["inputs"] = raw
+	} else {
+		in := map[string]any{}
+		for k, v := range m.Inputs {
+			in[k] = v
+		}
+		probe["inputs"] = in
+	}
+	pm, err := parseModuleEntry(probe)
+	if err != nil {
+		return m, err
+	}
+	m.Metrics, m.Knobs, m.StepsBefore = pm.Metrics, pm.Knobs, pm.StepsBefore
+	return m, nil
+}
+
+// specServiceAliases reads the spec's `services:` — the services this app
+// USES, by a short name: `alias: {use: <app>.<module> | <owner>/<app>.<module>
+// | <instrument>, setup?: {...}}`. A step's `module:` may name an alias
+// (LumidOS spec_v2 mirrors this). Aliases may not shadow the app's modules.
+func specServiceAliases(doc map[string]any, moduleIDs map[string]bool) (map[string]string, error) {
+	raw, has := doc["services"]
+	if !has || raw == nil {
+		return nil, nil
+	}
+	m := asMap(raw)
+	if m == nil {
+		return nil, errors.New("services is a mapping of a short name to {use, setup}")
+	}
+	out := map[string]string{}
+	for alias, v := range m {
+		if !moduleIDRe.MatchString(alias) {
+			return nil, fmt.Errorf("service %q: its name must be a short slug (lowercase letters, digits, _ or -)", alias)
+		}
+		if moduleIDs[alias] {
+			return nil, fmt.Errorf("service %s: a module of this app has the same name", alias)
+		}
+		e := asMap(v)
+		if e == nil {
+			return nil, fmt.Errorf("service %s: write it as {use: <app>.<service>, setup: {...}}", alias)
+		}
+		for k := range e {
+			if k != "use" && k != "setup" {
+				return nil, fmt.Errorf("service %s: %s is not part of a service use (use, setup)", alias, k)
+			}
+		}
+		use := strings.TrimSpace(specStr(e["use"]))
+		if _, _, _, isModule := parseModuleName(use); !isModule {
+			if _, builtin := measureRegistry[use]; !builtin {
+				return nil, fmt.Errorf("service %s: use %q names no service (write <app>.<service>)", alias, use)
+			}
+		}
+		if st, has := e["setup"]; has && st != nil && asMap(st) == nil {
+			return nil, fmt.Errorf("service %s: setup is a mapping of the service's inputs", alias)
+		}
+		out[alias] = use
+	}
+	return out, nil
+}
+
 // specModuleEntries is the spec's raw `modules:` list (entries that are not
 // mappings are kept as nil so their position can be named).
 func specModuleEntries(doc map[string]any) []map[string]any {
@@ -461,6 +669,13 @@ func specModulesError(doc map[string]any) error {
 			return fmt.Errorf("module %s is declared twice", m.ID)
 		}
 		ids[m.ID] = true
+	}
+	aliases, err := specServiceAliases(doc, ids)
+	if err != nil {
+		return err
+	}
+	for a := range aliases {
+		ids[a] = true // a step may measure with a service it uses, by its short name
 	}
 	for _, key := range []string{"workflows", "loops"} {
 		for _, w := range asList(doc[key]) {
@@ -897,6 +1112,18 @@ func moduleListItem(name string, m appModule) gin.H {
 		"run": m.Run, "versions": []string{m.digest()},
 		"limits": gin.H{"cpu": m.Limits.CPU, "memory": m.Limits.memory(), "timeout_s": m.Limits.TimeoutS,
 			"gpu": false, "network": "none", "max_output": "1 MiB", "max_inputs": "256 KiB"}}
+	if m.Executor != "" {
+		// Offered on a built-in executor: Lumid runs it, so no image or limits.
+		base := measureRegistry[m.Executor]
+		item["kind"], item["executor"], item["share"] = "service", m.Executor, base.Share
+		for _, k := range []string{"image", "digest", "run", "limits"} {
+			delete(item, k)
+		}
+		item["versions"] = base.versions()
+		if m.Setup != nil {
+			item["setup"] = m.Setup
+		}
+	}
 	if len(m.Notes) > 0 {
 		item["notes"] = m.Notes
 	}

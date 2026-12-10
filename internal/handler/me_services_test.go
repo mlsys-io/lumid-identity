@@ -220,3 +220,46 @@ func TestSandboxLinePassesOverAPersonAtTheirOwnLimit(t *testing.T) {
 		t.Fatalf("A2 after A1 = admitted %v held %q (submits %d)", r2.AdmittedAt, r2.HeldReason, f.posts)
 	}
 }
+
+// The offering app's name reaches the built-in executor under the executor's
+// own name (same line, same cache), and the service's setup fills what the
+// caller left out — never what it passed.
+func TestOfferedNameMeasuresWithTheServicesSetup(t *testing.T) {
+	f, owner := sandboxTestSetup(t)
+	if err := EnsureServiceCatalog(common.DB); err != nil {
+		t.Fatal(err)
+	}
+	setSetup := func(v string) {
+		common.DB.Model(&models.ServiceCatalog{}).Where("id = ?", "mlsys-research.sandbox").
+			Updates(map[string]any{"default_setup": v})
+		serviceCatalogCache.drop()
+	}
+	setSetup(`{"site":"home","queue_timeout_s":600}`)
+	t.Cleanup(func() { _ = EnsureServiceCatalog(common.DB) })
+
+	body := strings.Replace(sandboxBody(""), `"instrument":"mlsys-sandbox"`, `"instrument":"a3f48236-ffe9/mlsys-research.sandbox"`, 1)
+	body = strings.Replace(body, `,"site":"home"`, ``, 1)
+	code, got := measureCall(t, "POST", "/api/v1/me/measure", body, owner)
+	if code != http.StatusAccepted || got["status"] != "running" || f.posts != 1 {
+		t.Fatalf("submit = %d %v", code, got)
+	}
+	var row models.MeasureResult
+	if err := common.DB.First(&row, "mkey = ?", got["key"]).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.Instrument != "mlsys-sandbox" || !strings.Contains(row.Inputs, `"site":"home"`) ||
+		!strings.Contains(row.Inputs, `"queue_timeout_s":600`) {
+		t.Fatalf("stored = %s %s", row.Instrument, row.Inputs)
+	}
+	// A caller's own value wins over the setup.
+	body2 := strings.Replace(sandboxBody(`,"queue_timeout_s":120`), `"instrument":"mlsys-sandbox"`, `"instrument":"mlsys-research.sandbox"`, 1)
+	code, got = measureCall(t, "POST", "/api/v1/me/measure", body2, owner)
+	if code != http.StatusAccepted {
+		t.Fatalf("second = %d %v", code, got)
+	}
+	var row2 models.MeasureResult
+	common.DB.First(&row2, "mkey = ?", got["key"])
+	if !strings.Contains(row2.Inputs, `"queue_timeout_s":120`) || !strings.Contains(row2.Inputs, `"site":"home"`) {
+		t.Fatalf("caller's value lost: %s", row2.Inputs)
+	}
+}

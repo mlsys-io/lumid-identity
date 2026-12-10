@@ -214,6 +214,16 @@ func TestSandboxLine(t *testing.T) {
 	if again["admit"] != true {
 		t.Fatalf("after the notice a new create goes on as usual: %v", again)
 	}
+	// An admitted create whose box never showed up stops counting after sandboxLineStartBy.
+	common.DB.Model(&models.SandboxLineTicket{}).Where("lkey = ? AND ended = ?", sandboxLineKey("home", other, "box-b"), false).
+		Update("admitted_at", time.Now().Add(-sandboxLineStartBy-time.Second))
+	if s, _ := serviceByIDFresh("sandbox-gpu.home"); true {
+		for _, it := range sandboxLineAsMeasure(s) {
+			if it.Key == sandboxLineKey("home", other, "box-b") {
+				t.Fatalf("a stale admitted ticket still counts: %+v", it)
+			}
+		}
+	}
 	// A create that doesn't wait (SSH): told where it would stand, but no ticket.
 	hold := []any{map[string]any{"email": otherEmail, "name": "box-b", "gpus": 1}, map[string]any{"email": ownerEmail, "name": "box-c", "gpus": 1}}
 	probe := sbxPost(t, h, map[string]any{"site": "home", "email": otherEmail, "name": "ssh-box", "gpus": 1,

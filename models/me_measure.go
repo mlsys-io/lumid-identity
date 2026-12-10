@@ -48,6 +48,21 @@ type MeasureResult struct {
 	// it). Every other request it answered was reused and costs nothing.
 	ChargedRequestID uint `gorm:"column:charged_request_id;not null;default:0" json:"-"`
 
+	// The service line (2026-12-10, service_line.go). Service names the
+	// service_catalog row whose line this measurement waits in; "" = not a
+	// managed service (submitted at once, as before). A row is WAITING while
+	// status is queued and AdmittedAt is nil; QueuedPlan holds what to submit
+	// when it is admitted. LastReadAt: someone still wants it (a waiting row
+	// nobody reads for 30 minutes is dropped). CancelledBy: who cancelled it.
+	// HeldReason: why a waiting row was passed over at its turn, in the
+	// instrument's words ("waiting for a free RTX 5080 at office …").
+	Service     string     `gorm:"column:service;size:160;not null;default:'';index" json:"service,omitempty"`
+	AdmittedAt  *time.Time `gorm:"column:admitted_at" json:"admitted_at,omitempty"`
+	LastReadAt  *time.Time `gorm:"column:last_read_at" json:"-"`
+	CancelledBy string     `gorm:"column:cancelled_by;size:36" json:"-"`
+	QueuedPlan  string     `gorm:"column:queued_plan;type:mediumtext" json:"-"`
+	HeldReason  string     `gorm:"column:held_reason;size:300;not null;default:''" json:"-"`
+
 	Hits      int        `gorm:"column:hits;not null;default:0" json:"hits"`
 	ClaimedAt time.Time  `gorm:"column:claimed_at" json:"claimed_at"`
 	SettledAt *time.Time `gorm:"column:settled_at" json:"settled_at,omitempty"`

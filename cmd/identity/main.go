@@ -62,6 +62,11 @@ func main() {
 	if err := handler.EnsureTokenLifetimeSeed(common.DB); err != nil {
 		log.Printf("seed token lifetime totals: %v", err)
 	}
+	// The shared services (service_catalog): not fatal — measurements of an
+	// unseeded service simply run unmanaged, as before.
+	if err := handler.EnsureServiceCatalog(common.DB); err != nil {
+		log.Printf("seed service catalog: %v", err)
+	}
 	if err := common.OpenRedis(cfg, 30*time.Second); err != nil {
 		// Not fatal: login/introspection don't need Redis and the client reconnects lazily.
 		log.Printf("WARN redis unreachable at startup (%v); continuing degraded — OTP/cool-downs fail until it returns, rate limits fail open", err)
@@ -82,6 +87,9 @@ func main() {
 	// On-prem GPU throughput: per-minute snapshot of lumid-llm backend stats (lum.id/code Throughput).
 	handler.StartOnpremThroughputSampler()
 	handler.StartAssignmentReclaimLoop()
+	// The service line's dispatcher: admits whoever's turn it is, advances
+	// admitted measurements, drops abandoned ones (service_line.go).
+	handler.StartServiceLineLoop()
 
 	// Sweep expired auto-minted claude-sandbox PATs hourly.
 	handler.StartClaudeSandboxPATSweep()

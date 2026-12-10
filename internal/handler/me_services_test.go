@@ -1,0 +1,211 @@
+package handler
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"lumid_identity/internal/common"
+	"lumid_identity/models"
+)
+
+// serviceLineSetup: the LQT fake, two users, and the Backtest service seeded
+// with a test supply (capacity 2, 1 running per user, 3 a day).
+func serviceLineSetup(t *testing.T) (*fakeGateway, string, string, string, string) {
+	t.Helper()
+	g, a, b := lqtTestSetup(t)
+	if err := EnsureServiceCatalog(common.DB); err != nil {
+		t.Fatal(err)
+	}
+	set := func(upd map[string]any) {
+		common.DB.Model(&models.ServiceCatalog{}).Where("id = ?", "quant-research.backtest").Updates(upd)
+		serviceCatalogCache.drop()
+	}
+	set(map[string]any{"capacity": 2, "per_user_running": 1, "per_user_daily": 3, "per_user_line": 10,
+		"paused": false, "paused_reason": "", "owner_sub": "", "edited": false})
+	t.Cleanup(func() {
+		set(map[string]any{"owner_sub": "", "paused": false, "paused_reason": "", "edited": false})
+		_ = EnsureServiceCatalog(common.DB)
+	})
+	return g, a, b, subOf(t, a), subOf(t, b)
+}
+
+func lineOf(t *testing.T, d map[string]any) map[string]any {
+	t.Helper()
+	l, _ := d["line"].(map[string]any)
+	if l == nil {
+		t.Fatalf("no line in %v", d)
+	}
+	return l
+}
+
+func TestServiceLineQuotaThenFirstComeFirstServed(t *testing.T) {
+	g, a, b, aSub, bSub := serviceLineSetup(t)
+
+	// A asks for three backtests: the first runs, the others wait behind A's own.
+	_, a1 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("a1", true), a)
+	_, a2 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("a2", true), a)
+	code, a3 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("a3", true), a)
+	if a1["status"] != "running" || a2["status"] != "queued" || code != http.StatusAccepted || a3["status"] != "queued" {
+		t.Fatalf("A's three = %v / %v / %d %v", a1["status"], a2["status"], code, a3["status"])
+	}
+	if l := lineOf(t, a2); l["position"] != float64(1) || l["held"] != "your_quota" {
+		t.Fatalf("a2 line = %v", l)
+	}
+	if r, _ := a2["reason"].(string); !strings.Contains(r, "waiting for your earlier Backtest run") {
+		t.Errorf("a2 reason = %q", r)
+	}
+	if len(g.posts) != 1 {
+		t.Fatalf("submitted %d, want 1", len(g.posts))
+	}
+
+	// B arrives after A2 and A3, but A is at their running quota: B goes ahead.
+	_, b1 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("b1", true), b)
+	if b1["status"] != "running" || len(g.posts) != 2 {
+		t.Fatalf("B = %v (submitted %d)", b1, len(g.posts))
+	}
+
+	// Nobody polls: the dispatcher advances A1 to done and starts A2.
+	serviceLinePass()
+	var r1, r2, r3 models.MeasureResult
+	common.DB.First(&r1, "mkey = ?", a1["key"])
+	common.DB.First(&r2, "mkey = ?", a2["key"])
+	common.DB.First(&r3, "mkey = ?", a3["key"])
+	if r1.Status != "succeeded" || r2.Status != "running" || r2.AdmittedAt == nil || r3.AdmittedAt != nil {
+		t.Fatalf("after a pass: a1 %s, a2 %s (admitted %v), a3 admitted %v", r1.Status, r2.Status, r2.AdmittedAt, r3.AdmittedAt)
+	}
+
+	// An identical strategy is answered from the stored result and never joins the line.
+	before := len(g.posts)
+	if code, again := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("a1", true), b); code != 200 ||
+		again["status"] != "succeeded" || again["line"] != nil || len(g.posts) != before {
+		t.Fatalf("identical = %d %v (submits %d -> %d)", code, again, before, len(g.posts))
+	}
+
+	// The in-app view: A's waiting and running items.
+	_, mine := measureCall(t, "GET", "/api/v1/me/services/mine?app=quant-research", "", a)
+	if items, _ := mine["items"].([]any); len(items) != 2 {
+		t.Fatalf("mine = %v", mine)
+	}
+
+	// B may not cancel A's item; as the service's owner, B may.
+	if code, _ := measureCall(t, "POST", "/api/v1/me/services/cancel", `{"key":"`+a3["key"].(string)+`"}`, b); code != 403 {
+		t.Fatalf("B cancelled A's item: %d", code)
+	}
+	common.DB.Model(&models.ServiceCatalog{}).Where("id = ?", "quant-research.backtest").Update("owner_sub", bSub)
+	serviceCatalogCache.drop()
+	if code, c := measureCall(t, "POST", "/api/v1/me/services/cancel", `{"key":"`+a3["key"].(string)+`"}`, b); code != 200 ||
+		c["cancelled_by"] != "you cancelled it" {
+		t.Fatalf("owner cancel = %d %v", code, c)
+	}
+	_, seen := measureCall(t, "GET", "/api/v1/me/measure/"+a3["key"].(string), "", a)
+	if seen["status"] != "failed" || seen["cancelled_by"] != "the owner of quant-research cancelled it" {
+		t.Fatalf("A sees = %v", seen)
+	}
+
+	// Pause: only a manager may; a new item waits and says why.
+	if code, _ := measureCall(t, "PATCH", "/api/v1/me/services?id=quant-research.backtest", `{"paused":true}`, a); code != 403 {
+		t.Fatalf("A paused it: %d", code)
+	}
+	if code, p := measureCall(t, "PATCH", "/api/v1/me/services?id=quant-research.backtest",
+		`{"paused":true,"paused_reason":"upgrading the worker"}`, b); code != 200 || p["paused"] != true {
+		t.Fatalf("pause = %d %v", code, p)
+	}
+	_, b2 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("b2", true), b)
+	if l := lineOf(t, b2); l["held"] != "paused" || !strings.Contains(b2["reason"].(string), "upgrading the worker") {
+		t.Fatalf("paused item = %v", b2)
+	}
+	if _, p := measureCall(t, "PATCH", "/api/v1/me/services?id=quant-research.backtest", `{"paused":false}`, b); p["paused"] != false {
+		t.Fatalf("resume = %v", p)
+	}
+
+	// The daily quota refuses at the door, in words (A: a1, a2 and a4; the cancelled a3 does not count).
+	_, a4 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("a4", true), a)
+	if a4["status"] != "queued" {
+		t.Fatalf("a4 = %v", a4)
+	}
+	code, a5 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("a5", true), a)
+	if code != http.StatusTooManyRequests || !strings.Contains(a5["reason"].(string), "today's 3 Backtest runs") {
+		t.Fatalf("a5 = %d %v", code, a5)
+	}
+
+	// A waiting item nobody reads for 30 minutes is dropped, in words.
+	old := time.Now().Add(-31 * time.Minute)
+	common.DB.Model(&models.MeasureResult{}).Where("mkey = ?", a4["key"]).
+		Updates(map[string]any{"claimed_at": old, "last_read_at": old})
+	serviceLinePass()
+	var r4 models.MeasureResult
+	common.DB.First(&r4, "mkey = ?", a4["key"])
+	if r4.Status != "failed" || !strings.Contains(r4.Error, "nobody asked for it for 30 minutes") {
+		t.Fatalf("a4 after 31 min = %s %q", r4.Status, r4.Error)
+	}
+
+	// The list says how busy it is and A's quota.
+	_, list := measureCall(t, "GET", "/api/v1/me/services", "", a)
+	apps, _ := list["apps"].([]any)
+	var bt map[string]any
+	for _, x := range apps {
+		if m := x.(map[string]any); m["id"] == "quant-research.backtest" {
+			bt = m
+		}
+	}
+	you, _ := bt["you"].(map[string]any)
+	if bt == nil || bt["capacity"] != float64(2) || bt["can_manage"] != false || you["daily_quota"] != float64(3) {
+		t.Fatalf("list = %v", bt)
+	}
+	if plat, _ := list["platform"].([]any); len(plat) != 3 {
+		t.Errorf("platform services = %v", plat)
+	}
+	_ = aSub
+}
+
+// Switched off (SERVICE_LINE=off), a line service behaves as before: no line, submitted at once.
+func TestLineSwitchedOffSubmitsAtOnce(t *testing.T) {
+	g, a, _, _, _ := serviceLineSetup(t)
+	t.Setenv("SERVICE_LINE", "off")
+	_, x := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("x1", true), a)
+	_, y := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("y1", true), a)
+	if x["status"] != "running" || y["status"] != "running" || x["line"] != nil || len(g.posts) != 2 {
+		t.Fatalf("line off = %v / %v (submits %d)", x, y, len(g.posts))
+	}
+}
+
+// A person held by their own app's limit (compute.budget.parallel: 1) gives
+// their turn to the next person; they are told why, and are admitted once
+// their earlier run ends.
+func TestSandboxLinePassesOverAPersonAtTheirOwnLimit(t *testing.T) {
+	_, a, b := fleetTestSetup(t)
+	f := &fakeSandboxFM{workers: idle5080, state: "PENDING"}
+	srv := httptest.NewServer(http.HandlerFunc(f.handler))
+	t.Cleanup(srv.Close)
+	t.Setenv("FLEET_BASE_URL", srv.URL)
+	t.Setenv("MEASURE_MLSYS_IMAGES", "vt="+testSimImage)
+	t.Setenv("MEASURE_MLSYS_SANDBOX_IMAGES", "st="+testSandboxImage)
+	aSub, bSub := subOf(t, a), subOf(t, b)
+	measureCleanup(t, aSub, bSub)
+	spec := "name: mlsys-research\ncompute:\n  budget: {gpu_minutes: 600, per: total, parallel: 1}\n"
+	common.DB.Save(&models.MeAppSpec{UserSub: aSub, App: "mlsys-research", SpecYAML: spec, UpdatedAt: time.Now()})
+	t.Cleanup(func() { common.DB.Where("user_sub = ?", aSub).Delete(&models.MeAppSpec{}) })
+
+	_, a1 := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), a)
+	_, a2 := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), a)
+	if a1["status"] != "running" || a2["status"] != "queued" || !strings.Contains(a2["reason"].(string), "1 of 1 in use") {
+		t.Fatalf("A = %v / %v", a1, a2)
+	}
+	// B comes after A2 and is not held by A's limit.
+	_, b1 := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), b)
+	if b1["status"] != "running" || f.posts != 2 {
+		t.Fatalf("B behind A's held item = %v (submits %d)", b1, f.posts)
+	}
+	f.state = "DONE"
+	measureCall(t, "GET", "/api/v1/me/measure/"+a1["key"].(string), "", a)
+	f.state = "PENDING"
+	serviceLinePass()
+	var r2 models.MeasureResult
+	common.DB.First(&r2, "mkey = ?", a2["key"])
+	if r2.AdmittedAt == nil || r2.HeldReason != "" || f.posts != 3 {
+		t.Fatalf("A2 after A1 = admitted %v held %q (submits %d)", r2.AdmittedAt, r2.HeldReason, f.posts)
+	}
+}

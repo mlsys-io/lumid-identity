@@ -45,8 +45,10 @@ const (
 	sandboxLineIDPrefix = "sandbox-gpu."
 	// A waiting ticket nobody asked for in this long has left the line.
 	sandboxLineAlive = 90 * time.Second
-	// An admitted ticket that never shows up among the holders is let go after this.
-	sandboxLineStartBy = 3 * time.Minute
+	// An admitted ticket that never shows up among the holders is let go after this. The pod exists
+	// as soon as the create returns, and every ask and heartbeat (30 s) reports it, so this is two
+	// heartbeats and a margin. Longer, a box deleted before any report held its slot (live check 12-10).
+	sandboxLineStartBy = 75 * time.Second
 	// A site report older than this says nothing about who holds a GPU now.
 	sandboxLineReportFresh = 3 * time.Minute
 	sandboxLineRetryS      = 10
@@ -174,8 +176,9 @@ func sandboxHolders(site string) ([]sandboxHolder, models.SandboxLineSite, bool)
 // sandboxTickets: the live tickets of a line (waiting and seen lately, or admitted).
 func sandboxTickets(id string) []models.SandboxLineTicket {
 	var rows []models.SandboxLineTicket
-	common.DB.Where("service = ? AND ended = ? AND (admitted_at IS NOT NULL OR last_seen > ?)",
-		id, false, time.Now().Add(-sandboxLineAlive)).Order("arrived, id").Find(&rows)
+	now := time.Now()
+	common.DB.Where("service = ? AND ended = ? AND (admitted_at > ? OR (admitted_at IS NULL AND last_seen > ?))",
+		id, false, now.Add(-sandboxLineStartBy), now.Add(-sandboxLineAlive)).Order("arrived, id").Find(&rows)
 	return rows
 }
 
@@ -255,7 +258,7 @@ func sandboxTidy(s models.ServiceCatalog, holders []sandboxHolder) {
 			why = "started"
 		case t.AdmittedAt == nil && now.Sub(t.LastSeen) > sandboxLineAlive:
 			why = "left the line: nobody asked for it for 90 s"
-		case t.AdmittedAt != nil && now.Sub(*t.AdmittedAt) > sandboxLineStartBy:
+		case t.AdmittedAt != nil && now.Sub(*t.AdmittedAt) >= sandboxLineStartBy:
 			why = "admitted, but the sandbox never appeared"
 		default:
 			continue

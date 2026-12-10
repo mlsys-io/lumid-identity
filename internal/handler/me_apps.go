@@ -59,6 +59,36 @@ type meAppsInstallBody struct {
 	Slug    string `json:"slug"    binding:"required"`
 	Runtime string `json:"runtime"` // "local" | "cloud"; defaults to local in P0
 	As      string `json:"as"`      // optional rename
+	// Services: this install's own setup for services the app uses,
+	// {<alias>: {setup: {...}}} — written to .user-overrides.yaml by the
+	// installer and kept across updates (services plan §3/§4).
+	Services map[string]installServiceSetup `json:"services"`
+}
+
+type installServiceSetup struct {
+	Setup map[string]any `json:"setup"`
+}
+
+// installServicesProblem: why an install's service setups can't be taken, or "".
+func installServicesProblem(sv map[string]installServiceSetup) string {
+	if len(sv) == 0 {
+		return ""
+	}
+	if len(sv) > 16 {
+		return "at most 16 service setups"
+	}
+	for alias, e := range sv {
+		if !moduleIDRe.MatchString(alias) {
+			return "service " + alias + ": not a service name of this app"
+		}
+		if e.Setup == nil {
+			return "service " + alias + ": setup is a mapping of the service's inputs"
+		}
+	}
+	if raw, err := json.Marshal(sv); err != nil || len(raw) > 8<<10 {
+		return "the service setups are at most 8 KiB"
+	}
+	return ""
 }
 
 // POST /api/v1/me/apps
@@ -90,6 +120,10 @@ func MeAppsInstall(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid 'as' name")
 		return
 	}
+	if why := installServicesProblem(body.Services); why != "" {
+		fail(c, http.StatusBadRequest, 1400, why)
+		return
+	}
 	// Kind gate — only kind=app (and legacy autoresearch) is installable.
 	// Skills are imported by apps, agents are subscribed, datasets are
 	// mounted, strategy/workflow are browse-only. Fail-OPEN when the kind
@@ -113,11 +147,15 @@ func MeAppsInstall(c *gin.Context) {
 		}
 	}
 
-	id := writeIntent(c, "install", userID, map[string]any{
+	payload := map[string]any{
 		"slug":    body.Slug,
 		"runtime": body.Runtime,
 		"as":      body.As,
-	})
+	}
+	if len(body.Services) > 0 {
+		payload["services"] = body.Services
+	}
+	id := writeIntent(c, "install", userID, payload)
 	if id == "" {
 		return // writeIntent already wrote the error response
 	}
@@ -248,6 +286,9 @@ func MeAppsList(c *gin.Context) {
 		Status   string `json:"status"` // "ready" | "installing" | "failed"
 		Error    string `json:"error,omitempty"`
 		UI       *appUI `json:"ui,omitempty"` // optional Studio sidebar + surface declaration (xpcloud.yaml::ui)
+		// Update: installed from someone else's repo whose published version is
+		// newer ("Update available · v0.10.6 → v0.10.8"; me_app_updates.go).
+		Update *appUpdate `json:"update,omitempty"`
 	}
 	out := make([]appCard, 0, 16)
 	onDisk := map[string]bool{} // names backed by a real install (dedupe vs pending intents)
@@ -323,6 +364,20 @@ func MeAppsList(c *gin.Context) {
 				out[i].UI = ui
 			}
 			out[i].HasXPCld = true
+		}
+	}
+
+	var ready []string
+	for i := range out {
+		if out[i].Tenant && out[i].Status == "ready" {
+			ready = append(ready, out[i].Name)
+		}
+	}
+	if ups := appUpdatesFor(userID, ready); len(ups) > 0 {
+		for i := range out {
+			if u := ups[out[i].Name]; u != nil && out[i].Tenant {
+				out[i].Update = u
+			}
 		}
 	}
 

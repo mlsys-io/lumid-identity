@@ -118,6 +118,10 @@ func serviceView(s models.ServiceCatalog, sub string, rows []models.MeasureResul
 	}
 	item["owner_app"] = s.OwnerApp
 	item["executor"] = s.Executor
+	if s.OwnerSub != "" {
+		// Which published app offers it ("<owner_sub>/<app>", the marketplace slug).
+		item["offered_by"] = s.OwnerSub + "/" + s.OwnerApp
+	}
 	// The names its measurements go by (an old instrument name, a public
 	// module "<owner>/<alias>"), so a client can match a service it shows.
 	aliases := []string{}

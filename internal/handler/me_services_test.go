@@ -263,3 +263,54 @@ func TestOfferedNameMeasuresWithTheServicesSetup(t *testing.T) {
 		t.Fatalf("caller's value lost: %s", row2.Inputs)
 	}
 }
+
+// One queue across services: running first, then waiting in line order; the
+// other person's items say nothing about them.
+func TestServicesQueueListsEveryWaitWithoutNamingOthers(t *testing.T) {
+	g, a, b, _, _ := serviceLineSetup(t)
+	_, a1 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("qa1", true), a)
+	_, a2 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("qa2", true), a)
+	_, b1 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("qb1", true), b)
+	_, b2 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("qb2", true), b)
+	if a1["status"] != "running" || b1["status"] != "running" || a2["status"] != "queued" || b2["status"] != "queued" || len(g.posts) != 2 {
+		t.Fatalf("setup = %v %v %v %v", a1["status"], b1["status"], a2["status"], b2["status"])
+	}
+	code, q := measureCall(t, "GET", "/api/v1/me/services/queue", "", b)
+	items, _ := q["items"].([]any)
+	if code != 200 || len(items) != 4 {
+		t.Fatalf("queue = %d %v", code, q)
+	}
+	get := func(i int) map[string]any { return items[i].(map[string]any) }
+	if get(0)["state"] != "running" || get(1)["state"] != "running" || get(2)["position"] != 1.0 || get(3)["position"] != 2.0 {
+		t.Fatalf("order = %v", items)
+	}
+	for _, it := range items {
+		m := it.(map[string]any)
+		if m["mine"] == true {
+			if m["key"] == nil || m["app"] != "quant-research" {
+				t.Errorf("own item lacks its labels: %v", m)
+			}
+			continue
+		}
+		for _, k := range []string{"key", "app", "workflow", "run_id"} {
+			if _, has := m[k]; has {
+				t.Errorf("another person's item carries %s: %v", k, m)
+			}
+		}
+		if w, _ := m["words"].(string); strings.Contains(w, "your") {
+			t.Errorf("another person's words say 'your': %q", w)
+		}
+	}
+	// A's waiting one, seen by A, says it waits for A's earlier one.
+	_, qa := measureCall(t, "GET", "/api/v1/me/services/queue", "", a)
+	found := false
+	for _, it := range qa["items"].([]any) {
+		m := it.(map[string]any)
+		if m["mine"] == true && m["state"] == "waiting" {
+			found = strings.Contains(m["words"].(string), "your earlier Backtest")
+		}
+	}
+	if !found {
+		t.Fatalf("A's view = %v", qa)
+	}
+}

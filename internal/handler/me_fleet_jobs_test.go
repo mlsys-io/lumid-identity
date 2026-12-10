@@ -331,6 +331,26 @@ func TestFleetFlowMeshDryRunRecordsNothing(t *testing.T) {
 	}
 }
 
+// services 4b: a job that says its app writes under fleet-jobs/<sub>/<app>/ and keeps the app.
+func TestFleetLumilakeRunKeyedByApp(t *testing.T) {
+	fake, owner, _ := fleetTestSetup(t)
+	if code, _ := fleetCallAPI(t, "POST", "/api/v1/me/fleet/jobs",
+		`{"workflow":"name: w\ninputs: {}\nops: []\n","site":"office","inputs":{"x":["1"]},"app":"../up"}`, owner); code != 400 {
+		t.Fatalf("a bad app name = %d, want 400", code)
+	}
+	code, job := fleetCallAPI(t, "POST", "/api/v1/me/fleet/jobs",
+		`{"workflow":"name: w\ninputs: {}\nops: []\n","site":"office","inputs":{"x":["1"]},"app":"my-lab"}`, owner)
+	if code != http.StatusAccepted || job["app"] != "my-lab" {
+		t.Fatalf("run = %d %v", code, job)
+	}
+	var sent map[string]any
+	_ = json.Unmarshal([]byte(fake.body[len(fake.body)-1]), &sent)
+	loc := sent["data"].([]any)[0].(map[string]any)["output_location"].(map[string]any)
+	if p, _ := loc["prefix"].(string); !regexp.MustCompile(`^fleet-jobs/[^/]+/my-lab/\d{8}-\d{6}-[0-9a-f]{6}/$`).MatchString(p) {
+		t.Errorf("output_location = %v, want fleet-jobs/<sub>/my-lab/<run>/", loc)
+	}
+}
+
 func TestFleetLumilakeRunStatusResultTrace(t *testing.T) {
 	fake, owner, _ := fleetTestSetup(t)
 	code, job := fleetCallAPI(t, "POST", "/api/v1/me/fleet/jobs",
@@ -473,15 +493,28 @@ func TestFleetOutputPrefixIsPerUser(t *testing.T) {
 
 func TestFleetRunOutputPrefixIsPerRun(t *testing.T) {
 	at := time.Date(2026, 11, 25, 9, 30, 0, 0, time.UTC)
-	a := fleetRunOutputPrefix("u-a", at, "abc123")
+	a := fleetRunOutputPrefix("u-a", "", at, "abc123")
 	if a != "fleet-jobs/u-a/20261125-093000-abc123/" {
 		t.Errorf("got %q", a)
 	}
-	if b := fleetRunOutputPrefix("u-a", at, "def456"); b == a || !strings.HasPrefix(b, fleetOutputPrefix("u-a")) {
+	if b := fleetRunOutputPrefix("u-a", "", at, "def456"); b == a || !strings.HasPrefix(b, fleetOutputPrefix("u-a")) {
 		t.Errorf("runs must get distinct folders under the user's prefix: %q %q", a, b)
 	}
 	if n := fleetNonce(); len(n) != 6 {
 		t.Errorf("nonce %q", n)
+	}
+}
+
+// services 4b: an app's runs sit under fleet-jobs/<sub>/<app>/ — still the user's prefix.
+func TestFleetRunOutputPrefixByApp(t *testing.T) {
+	at := time.Date(2026, 12, 10, 9, 30, 0, 0, time.UTC)
+	if got := fleetRunOutputPrefix("u-a", "my-serving-lab", at, "abc123"); got != "fleet-jobs/u-a/my-serving-lab/20261210-093000-abc123/" {
+		t.Errorf("got %q", got)
+	}
+	for _, bad := range []string{"../x", "a/b", ".hidden"} {
+		if got := fleetRunOutputPrefix("u-a", bad, at, "abc123"); got != "fleet-jobs/u-a/20261210-093000-abc123/" {
+			t.Errorf("%q: got %q", bad, got)
+		}
 	}
 }
 

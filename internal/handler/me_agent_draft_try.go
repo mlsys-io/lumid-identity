@@ -192,7 +192,7 @@ func toolDraftTry(c *gin.Context, ctx context.Context, userID string, args map[s
 		return map[string]any{"error": err.Error()}, false
 	}
 	item := map[string]any{"workflow": workflow, "inputs": inputs,
-		"output_location": map[string]any{"type": "s3", "prefix": fleetRunOutputPrefix(userID, time.Now(), fleetNonce())}}
+		"output_location": map[string]any{"type": "s3", "prefix": fleetRunOutputPrefix(userID, "", time.Now(), fleetNonce())}}
 	body, _ := json.Marshal(map[string]any{"data": []any{item}})
 	base := fleetSiteBase(fleetKindLL, site)
 	resp, code := fleetDo(ctx, fleetCall{method: http.MethodPost, url: base + "/api/v1/jobs", bearer: bearer,

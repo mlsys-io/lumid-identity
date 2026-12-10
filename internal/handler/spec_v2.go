@@ -483,6 +483,11 @@ func datasetFromV2(d any) any {
 		if _, ok := out["local_path"]; !ok {
 			out["local_path"] = s[5:]
 		}
+	case strings.HasPrefix(s, "table:"):
+		// A Data Warehouse table the app reads (services 4a): listed, never copied.
+		if _, ok := out["table"]; !ok {
+			out["table"] = strings.TrimSpace(s[6:])
+		}
 	default:
 		if _, ok := out["repo"]; !ok {
 			out["repo"] = s

@@ -37,6 +37,8 @@ var AllTables = []interface{}{
 	&SandboxLineSite{},
 	&WarehouseLineHub{},
 	&WarehouseLineCancel{},
+	&AppStorage{},
+	&AppStorageTenant{},
 	&MeasureResult{},
 	&MeasureRequest{},
 	&ServiceCatalog{},

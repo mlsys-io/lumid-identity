@@ -29,6 +29,9 @@ type MeFleetJob struct {
 	// App the job ran for, when the caller said (services 4b): its outputs are
 	// under fleet-jobs/<sub>/<app>/.
 	App string `gorm:"column:app;size:128" json:"app,omitempty"`
+	// LumidJob: the lum.id/data hub job this ran for, when the hub sent it
+	// (services batch 2): the hub's own id, so its job and this row join up.
+	LumidJob string `gorm:"column:lumid_job;size:128;index" json:"lumid_job,omitempty"`
 
 	// Last unified status observed (queued|running|succeeded|failed|canceled).
 	// A cache for the list view, refreshed whenever the job is read; the

@@ -232,6 +232,9 @@ func Register(r *gin.Engine) {
 			// Phase D follow-up: per-tenant snapshot for the
 			// super-admin dashboard's tenants tile.
 			admin.GET("/tenants", AdminTenants)
+			// One person's storage quota (me_storage_quota.go): read, set, clear.
+			admin.GET("/storage-quota", AdminStorageQuotaGet)
+			admin.PATCH("/storage-quota", AdminStorageQuotaPatch)
 		}
 
 		// User-scoped write surface for the new web-first UI (xp.io/go/*

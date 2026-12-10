@@ -123,16 +123,26 @@ func asksGPU(v any, depth int) bool {
 }
 
 // fleetLineFor: the line a job joins, if any (the line is on, the job wants a
-// GPU, and its site has a fleet-gpu row).
-func fleetLineFor(site, format string, b fleetRunBody) (models.ServiceCatalog, bool) {
-	if !serviceLineOn() || !fleetWantsGPU(format, b.Workflow, b.Hardware) {
+// GPU, and its site has a fleet-gpu row). askGPU, when set, is asked for a
+// Lumilake job with no hardware.gpu — only once the site is known to have a
+// line, so a site without one costs no call.
+func fleetLineFor(site, format string, b fleetRunBody, askGPU func() bool) (models.ServiceCatalog, bool) {
+	if !serviceLineOn() {
+		return models.ServiceCatalog{}, false
+	}
+	static := fleetWantsGPU(format, b.Workflow, b.Hardware)
+	ask := !static && format == fleetFormatLumilake && askGPU != nil
+	if !static && !ask {
 		return models.ServiceCatalog{}, false
 	}
 	s, ok := serviceByIDFresh(fleetLineIDPrefix + site)
 	if !ok || !isFleetLine(s) {
 		return models.ServiceCatalog{}, false
 	}
-	return s, true
+	if static || askGPU() {
+		return s, true
+	}
+	return models.ServiceCatalog{}, false
 }
 
 // fleetLineRequest is what a waiting job submits when its turn comes.
@@ -175,7 +185,7 @@ func fleetLineEnqueue(c *gin.Context, sub string, s models.ServiceCatalog, b fle
 	row := models.MeFleetJob{
 		Site: site, Kind: kind, NativeID: native, UserSub: sub, Format: format,
 		Name: fleetClip(b.Name, 128), Study: b.Labels.Study, Experiment: b.Labels.Experiment,
-		App: b.App, Status: "queued", LineService: s.ID, LineID: native, Request: string(req),
+		App: b.App, LumidJob: b.LumidJob, Status: "queued", LineService: s.ID, LineID: native, Request: string(req),
 	}
 	if err := common.DB.Create(&row).Error; err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "could not put the job in line: "+err.Error())

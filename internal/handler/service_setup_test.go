@@ -113,3 +113,57 @@ func TestServicePatchRefusesASetupTheServiceDoesntTake(t *testing.T) {
 		t.Fatalf("real input refused: %v %q", upd, why)
 	}
 }
+
+// Simulate as an executor offer: a module on mlsys-simulator taking the design
+// inputs with setup {image, job: design} validates, and the catalog's default
+// setup fills image and job before plan(), so the caller passes only a design.
+func TestSimulateOfferOnTheDesignJob(t *testing.T) {
+	t.Setenv("MEASURE_MLSYS_IMAGES", "")
+	img := "ghcr.io/mlsys-io/hello-mlsys-agent@sha256:3c9bbf55f6d9a69b929d3bfa6b614f9b60afa9c01ca604e5195e207305eedb46"
+	m, err := parseModuleEntry(moduleEntry(t, `id: simulate
+title: Simulate a design
+executor: mlsys-simulator
+setup: {image: "`+img+`", job: design}
+inputs: {task: the exercise, base: the template, overrides: decision -> value, workload: the workload, profile: the GPU, seed: the seed}
+metrics:
+- {name: goodput_tok_s, better: higher}
+knobs:
+- {name: serving.max_concurrency, in: overrides, values: [4, 8]}
+share: everyone
+public: true
+`))
+	if err != nil {
+		t.Fatalf("executor module refused: %v", err)
+	}
+	if m.Executor != "mlsys-simulator" || m.Setup["job"] != "design" || len(m.Inputs) != 6 {
+		t.Fatalf("module = %+v", m)
+	}
+	if why := setupProblem(models.ServiceCatalog{Title: "Simulator", Executor: "mlsys-simulator"}, m.Setup); why != "" {
+		t.Fatalf("setup refused: %s", why)
+	}
+
+	rows := []models.ServiceCatalog{}
+	for _, s := range serviceSeeds {
+		if s.ID == "mlsys-research.simulator" {
+			s.DefaultSetup = `{"image":"` + img + `","job":"design"}`
+		}
+		rows = append(rows, s)
+	}
+	withCatalog(t, rows)
+	inst := measureRegistry["mlsys-simulator"]
+	in := map[string]any{"task": "9.2", "overrides": map[string]any{"serving.max_concurrency": json.Number("16")}}
+	s, ok := catalogFor(inst.Name)
+	if !ok {
+		t.Fatal("no catalog row for mlsys-simulator")
+	}
+	if filled := fillSetup(in, decodeSetup(s.DefaultSetup), inst.Inputs); !reflect.DeepEqual(filled, []string{"image", "job"}) {
+		t.Fatalf("filled = %v", filled)
+	}
+	p, err := inst.plan(in)
+	if err != nil {
+		t.Fatalf("plan: %v", err)
+	}
+	if p.material["job"] != "design" || p.label != "v0.1.6" || !strings.Contains(p.workflow, "mlab.service import design") {
+		t.Fatalf("plan = %+v", p)
+	}
+}

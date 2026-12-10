@@ -315,6 +315,9 @@ type fleetRunBody struct {
 	} `json:"labels"`
 	// App keys the default output prefix (fleet-jobs/<sub>/<app>/…) and the row.
 	App string `json:"app"`
+	// LumidJob: the lum.id/data hub job this fleet job runs for, when the hub
+	// sends it (services batch 2). Kept on the row and echoed, never sent upstream.
+	LumidJob string `json:"lumid_job"`
 }
 
 // MeFleetJobRun — POST /me/fleet/jobs.
@@ -352,6 +355,11 @@ func MeFleetJobRun(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid app "+strconv.Quote(b.App))
 		return
 	}
+	b.LumidJob = strings.TrimSpace(b.LumidJob)
+	if b.LumidJob != "" && !fleetLabelRe.MatchString(b.LumidJob) {
+		fail(c, http.StatusBadRequest, 1400, "invalid lumid_job "+strconv.Quote(b.LumidJob))
+		return
+	}
 	format := strings.ToLower(strings.TrimSpace(b.Format))
 	if format == "" || format == "auto" {
 		format = detectFleetFormat(b.Workflow)
@@ -375,7 +383,10 @@ func MeFleetJobRun(c *gin.Context) {
 
 	if !b.DryRun {
 		// A GPU job at a site with a line waits its turn there (fleet_line.go).
-		if svc, lined := fleetLineFor(site, format, b); lined {
+		// A Lumilake job that names no GPU asks Lumilake whether its ops need
+		// one (fleet_requires_gpu.go; fails open to CPU).
+		askGPU := func() bool { return lumilakeRequiresGPU(c.Request.Context(), site, b, bearer) }
+		if svc, lined := fleetLineFor(site, format, b, askGPU); lined {
 			fleetLineEnqueue(c, sub, svc, b, site, format, kind)
 			return
 		}
@@ -416,7 +427,7 @@ func MeFleetJobRun(c *gin.Context) {
 	row := models.MeFleetJob{
 		Site: site, Kind: kind, NativeID: native, UserSub: sub, Format: format,
 		Name: fleetClip(b.Name, 128), Study: b.Labels.Study, Experiment: b.Labels.Experiment,
-		App: b.App, Status: status, Terminal: terminal,
+		App: b.App, LumidJob: b.LumidJob, Status: status, Terminal: terminal,
 	}
 	if err := common.DB.Create(&row).Error; err != nil {
 		// The job is running and cannot be un-run; say so rather than 500 and
@@ -532,6 +543,9 @@ func fleetJobView(r models.MeFleetJob) gin.H {
 	}
 	if r.App != "" {
 		out["app"] = r.App
+	}
+	if r.LumidJob != "" {
+		out["lumid_job"] = r.LumidJob
 	}
 	fleetLineWaitingView(out, r)
 	return out

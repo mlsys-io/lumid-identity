@@ -5230,6 +5230,9 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 		if ra, ok := args["args"].(map[string]any); ok && len(ra) > 0 {
 			payload["args"] = ra
 		}
+		if refuse, words := storageRefusal(userID); refuse { // storage_refusal.go
+			return map[string]any{"error": words, "status": "not_started", "storage": true}, false
+		}
 		intentID := writeIntentDirect(userID, "enqueue_runs", payload)
 		if intentID == "" {
 			return map[string]any{"error": "could not queue the arm"}, false

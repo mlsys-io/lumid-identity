@@ -193,7 +193,11 @@ func MeServices(c *gin.Context) {
 			// A platform service with a line (Fleet GPUs per site).
 			platform = append(platform, serviceView(s, sub, activeRowsFor(s)))
 		default:
-			platform = append(platform, serviceView(s, sub, nil))
+			item := serviceView(s, sub, nil)
+			if s.Executor == llmPlatformExecutor {
+				withLLMLine(c.Request.Context(), item) // the SoC relay's line (llm_line.go)
+			}
+			platform = append(platform, item)
 		}
 	}
 	ok(c, "", gin.H{"apps": apps, "platform": platform, "line_on": serviceLineOn()})

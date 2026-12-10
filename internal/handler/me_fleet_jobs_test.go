@@ -359,8 +359,19 @@ func TestFleetLumilakeRunStatusResultTrace(t *testing.T) {
 	if code != http.StatusAccepted || job["id"] != "office:ll:req-zzzzzz999999" {
 		t.Fatalf("run = %d %v", code, job)
 	}
+	// The submit, after the requires-gpu ask (a job with no hardware.gpu at a
+	// site with a GPU line asks first; the fake has no such route: fail open).
+	sub0 := -1
+	for i, call := range fake.calls {
+		if call == "POST /ll/office/api/v1/jobs" && sub0 < 0 {
+			sub0 = i
+		}
+	}
+	if sub0 < 0 {
+		t.Fatalf("no submit among %v", fake.calls)
+	}
 	var sent map[string]any
-	_ = json.Unmarshal([]byte(fake.body[0]), &sent)
+	_ = json.Unmarshal([]byte(fake.body[sub0]), &sent)
 	if sent["hardware"] == nil {
 		t.Error("hardware must be sent at REQUEST level")
 	}
@@ -375,7 +386,7 @@ func TestFleetLumilakeRunStatusResultTrace(t *testing.T) {
 		t.Errorf("output_location = %v, want fleet-jobs/<sub>/<run>/", loc)
 	}
 	// Written as the caller (their compute PAT), not the service read token.
-	if a := fake.auth[0]; a == "Bearer svc-read-token" || !strings.HasPrefix(a, "Bearer lm_pat_") {
+	if a := fake.auth[sub0]; a == "Bearer svc-read-token" || !strings.HasPrefix(a, "Bearer lm_pat_") {
 		t.Errorf("Lumilake write went upstream with %q", a)
 	}
 

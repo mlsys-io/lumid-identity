@@ -215,6 +215,10 @@ func MeLoopRunNow(c *gin.Context) {
 		runNowRefuse(c, why, retry)
 		return
 	}
+	if refuse, words := storageRefusal(userID); refuse { // storage_refusal.go
+		storageRunRefuse(c, words)
+		return
+	}
 
 	var body meLoopRunBody
 	_ = c.ShouldBindJSON(&body) // optional body

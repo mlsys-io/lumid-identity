@@ -216,9 +216,12 @@ type ChargeReq struct {
 type ChargeRes struct {
 	Allowed    bool   `json:"allowed"`
 	DenyReason string `json:"deny_reason,omitempty"`
-	Today      Totals `json:"today"`
-	Limits     Limits `json:"limits"`
-	ResetAt    string `json:"reset_at"`
+	// DenyMessage: the refusal in words, when the reason has some
+	// (quota_exceeded_storage: "Not started: your apps use …").
+	DenyMessage string `json:"deny_message,omitempty"`
+	Today       Totals `json:"today"`
+	Limits      Limits `json:"limits"`
+	ResetAt     string `json:"reset_at"`
 	// kind=claude_proxy only: the user's pool utilization after this charge,
 	// as a percentage of the fixed-window 5h/7d token caps.
 	FiveHourPct *float64 `json:"five_hour_pct,omitempty"`
@@ -865,6 +868,11 @@ func ClaudePoolCommit(db *gorm.DB, userSub string, now time.Time) error {
 		userSub, now, now, now, int(ClaudePoolShortWindow().Seconds())).Error
 }
 
+// StorageRefusal, when set (the handler package sets it), says whether a new
+// app run for a person is refused because their apps are over their storage
+// quota, and why in words. cycle_start asks it; nil = never refused.
+var StorageRefusal func(sub string) (bool, string)
+
 // CheckAndCharge enforces the four daily caps and (on allowed && !DryRun)
 // writes a usage_events row. Unknown kinds are recorded but ungated.
 func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
@@ -876,7 +884,7 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 	}
 
 	after := totals
-	deny := ""
+	deny, denyMessage := "", ""
 	var fivePct, sevenPct *float64
 	var fiveReset, sevenReset time.Time
 	var opus *opusState
@@ -943,6 +951,11 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 		after.Cycles += n
 		if after.Cycles > limits.CyclesDaily {
 			deny = "quota_exceeded_cycles_daily"
+		} else if StorageRefusal != nil {
+			// A new app run over the person's storage quota (handler/storage_refusal.go).
+			if refuse, words := StorageRefusal(req.UserSub); refuse {
+				deny, denyMessage = "quota_exceeded_storage", words
+			}
 		}
 	case "cycle_llm":
 		tok := req.InputTokens + req.OutputTokens
@@ -972,6 +985,7 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 	res := ChargeRes{
 		Allowed:       deny == "",
 		DenyReason:    deny,
+		DenyMessage:   denyMessage,
 		Limits:        limits,
 		ResetAt:       NextResetAt().Format(time.RFC3339),
 		FiveHourPct:   fivePct,

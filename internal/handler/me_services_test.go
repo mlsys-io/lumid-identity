@@ -331,3 +331,41 @@ func TestPauseOnAnotherReplicaIsSeenAtOnce(t *testing.T) {
 		t.Fatalf("reason = %q", r)
 	}
 }
+
+// A step of one app calling another app's service labels the item with the
+// service's app; the run it carries names the app and workflow it belongs to,
+// and that is what the line shows and what ?app= finds (live 12-10: My Serving
+// Lab's GPU step went through MLSys Research's helper, app=mlsys-research).
+func TestItemsGoByTheRunThatAsked(t *testing.T) {
+	_, a, _, _, _ := serviceLineSetup(t)
+	body := strings.Replace(lqtBody("run1", true), `"app":"quant-research"`,
+		`"app":"quant-research","run_id":"scheduled:my-serving-lab:gpu_check:20261210T072358Z"`, 1)
+	if code, got := measureCall(t, "POST", "/api/v1/me/measure", body, a); code >= 300 {
+		t.Fatalf("submit = %d %v", code, got)
+	}
+	for _, q := range []string{"", "?app=my-serving-lab", "?app=quant-research"} {
+		_, mine := measureCall(t, "GET", "/api/v1/me/services/mine"+q, "", a)
+		items, _ := mine["items"].([]any)
+		if len(items) != 1 {
+			t.Fatalf("mine%s = %v", q, mine)
+		}
+		m := items[0].(map[string]any)
+		if m["app"] != "my-serving-lab" || m["workflow"] != "gpu_check" {
+			t.Fatalf("mine%s labels = %v / %v", q, m["app"], m["workflow"])
+		}
+	}
+	for _, q := range []string{"?app=my-serving", "?app=my_serving-lab"} {
+		_, mine := measureCall(t, "GET", "/api/v1/me/services/mine"+q, "", a)
+		if items, _ := mine["items"].([]any); len(items) != 0 {
+			t.Fatalf("mine%s should find nothing: %v", q, mine)
+		}
+	}
+	if a, wf, ok := runOf("scheduled:x:y:z:extra"); !ok || a != "x" || wf != "y" {
+		t.Fatalf("runOf = %q %q %v", a, wf, ok)
+	}
+	for _, bad := range []string{"", "02-backtest", "manual:x:y:z", "scheduled::y:z", "scheduled:x:y"} {
+		if _, _, ok := runOf(bad); ok {
+			t.Fatalf("runOf(%q) accepted", bad)
+		}
+	}
+}

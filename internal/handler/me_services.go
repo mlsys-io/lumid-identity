@@ -179,9 +179,24 @@ func MeServices(c *gin.Context) {
 func requestLabels(sub, key string) (app, workflow, runID string) {
 	var r models.MeasureRequest
 	if common.DB.Where("user_sub = ? AND mkey = ?", sub, key).Order("id DESC").First(&r).Error == nil {
+		if a, wf, ok := runOf(r.RunID); ok {
+			// The run that asked names the app and workflow it belongs to; the
+			// caller's own labels may name the service's app instead (a step of
+			// My Serving Lab calling MLSys Research's helper sends app=mlsys-research).
+			return a, wf, r.RunID
+		}
 		return r.App, r.Workflow, r.RunID
 	}
 	return "", "", ""
+}
+
+// runOf: the app and workflow of a run id "scheduled:<app>:<workflow>:<ts>".
+func runOf(runID string) (app, workflow string, ok bool) {
+	parts := strings.SplitN(runID, ":", 4)
+	if len(parts) != 4 || parts[0] != "scheduled" || parts[1] == "" || parts[2] == "" || parts[3] == "" {
+		return "", "", false
+	}
+	return parts[1], parts[2], true
 }
 
 // MeServiceDetail: GET /me/services/detail?id=.
@@ -256,7 +271,8 @@ func MeServicesMine(c *gin.Context) {
 		Where("measure_requests.user_sub = ? AND measure_results.service <> '' AND measure_results.status IN ?",
 			sub, []string{"queued", "running"})
 	if app != "" {
-		q = q.Where("measure_requests.app = ?", app)
+		// Its own label, or a run of that app (whose step may label the item with the service's app).
+		q = q.Where("measure_requests.app = ? OR measure_requests.run_id LIKE ?", app, "scheduled:"+escapeLike(app)+":%")
 	}
 	if runID != "" {
 		q = q.Where("measure_requests.run_id = ?", runID)
@@ -487,4 +503,9 @@ func servicePatch(s models.ServiceCatalog, capacity, running, daily, line *int, 
 		upd["default_setup"] = canon
 	}
 	return upd, ""
+}
+
+// escapeLike: s as a literal inside a MySQL LIKE pattern.
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }

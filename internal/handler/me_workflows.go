@@ -351,6 +351,9 @@ type DatasetRef struct {
 	ID      string `json:"id,omitempty"`
 	Repo    string `json:"repo,omitempty"`
 	Version string `json:"version,omitempty"`
+	// Table is a Data Warehouse table the app reads (`data: source: table:<schema>.<name>`,
+	// services 4a): listed, never mounted or copied.
+	Table string `json:"table,omitempty"`
 }
 
 // readAppDatasets parses the app's TOP-LEVEL `datasets:` block (xpcloud.yaml) —
@@ -378,6 +381,7 @@ func readAppDatasetsBytes(b []byte) []DatasetRef {
 			ID      string `yaml:"id"`
 			Repo    string `yaml:"repo"`
 			Version string `yaml:"version"`
+			Table   string `yaml:"table"`
 		} `yaml:"datasets"`
 	}
 	if yaml.Unmarshal(b, &doc) != nil {
@@ -385,10 +389,10 @@ func readAppDatasetsBytes(b []byte) []DatasetRef {
 	}
 	out := make([]DatasetRef, 0, len(doc.Datasets))
 	for _, d := range doc.Datasets {
-		if d.ID == "" && d.Repo == "" {
+		if d.ID == "" && d.Repo == "" && d.Table == "" {
 			continue
 		}
-		out = append(out, DatasetRef{ID: d.ID, Repo: d.Repo, Version: d.Version})
+		out = append(out, DatasetRef{ID: d.ID, Repo: d.Repo, Version: d.Version, Table: d.Table})
 	}
 	return out
 }

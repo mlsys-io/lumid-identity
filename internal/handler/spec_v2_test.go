@@ -273,3 +273,11 @@ func TestSpecV2TableSource(t *testing.T) {
 		t.Fatalf("table source: %v", got)
 	}
 }
+
+// The workflow Data tab lists a table the app reads (readAppDatasetsBytes).
+func TestReadAppDatasetsTable(t *testing.T) {
+	got := readAppDatasetsBytes([]byte("name: kol\ndata:\n  - {id: tweets, source: \"table:news.kol_tweets\"}\n  - {id: tape, source: \"repo:o/tape\", version: v1}\n"))
+	if len(got) != 2 || got[0].Table != "news.kol_tweets" || got[0].Repo != "" || got[1].Repo != "o/tape" {
+		t.Fatalf("datasets %+v", got)
+	}
+}

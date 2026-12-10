@@ -665,6 +665,9 @@ func Register(r *gin.Engine) {
 			runInternal.POST("/budget-verdict", InternalBudgetVerdict)
 			// A detached Run-now posts its own result (bin/lumid-run-cycle).
 			runInternal.POST("/me-intents/:id/result", InternalMeIntentResult)
+			// ...and keeps its claim fresh while it runs, so a run longer than
+			// staleClaimAfter is not re-queued and run a second time.
+			runInternal.POST("/me-intents/:id/alive", InternalMeIntentAlive)
 			// Trajectory control signals for installs identity cannot see —
 			// the runner claims them at cycle start, appends them to its
 			// signals.jsonl, then acks (app_runner._sync_identity_overlays).

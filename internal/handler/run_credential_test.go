@@ -44,6 +44,7 @@ func runCredRouter(t *testing.T) *gin.Engine {
 	run := v1.Group("/internal", RequireBridgeOrRunCredential())
 	run.POST("/usage/charge", InternalUsageCharge)
 	run.POST("/me-intents/:id/result", InternalMeIntentResult)
+	run.POST("/me-intents/:id/alive", InternalMeIntentAlive)
 	run.POST("/app-signals/claim", InternalAppSignalsClaim)
 	run.POST("/app-signals/ack", InternalAppSignalsAck)
 	run.POST("/app-runs", InternalAppRunRecord)
@@ -538,5 +539,47 @@ func TestRunCredChargeIsAttributedToItsAppAndRun(t *testing.T) {
 	}
 	if ev.App != nil || ev.RunID != nil {
 		t.Fatalf("unattributed row stored %v %v", ev.App, ev.RunID)
+	}
+}
+
+// /alive takes the same credential rules as /result: the run's own intent, its
+// own user, and nothing for a scheduled run's credential.
+func TestRunCredIntentAliveBoundToItsIntent(t *testing.T) {
+	db := runCredDB(t)
+	r := runCredRouter(t)
+	alice := runCredUser(t, db, "iaa", "active")
+	bob := runCredUser(t, db, "iab", "active")
+	suffix := fmt.Sprint(time.Now().UnixNano() % 1_000_000_000)
+	mineID, bobsID := "rc-al-a-"+suffix, "rc-al-b-"+suffix
+	old := time.Now().Add(-time.Hour)
+	for id, sub := range map[string]string{mineID: alice, bobsID: bob} {
+		if err := db.Create(&models.MeAppIntent{ID: id, Action: "run_loop", UserSub: sub, Status: "claimed", ClaimedAt: &old}).Error; err != nil {
+			t.Fatalf("seed intent: %v", err)
+		}
+	}
+	refresh, _ := mintRunCred(t, r, alice, "app-a", mineID)
+	if code, out := runCredDo(t, r, "/api/v1/internal/me-intents/"+mineID+"/alive", "{}", "", refresh); code != http.StatusOK {
+		t.Fatalf("own intent: code=%d resp=%+v", code, out)
+	}
+	var row models.MeAppIntent
+	db.Where("id = ?", mineID).First(&row)
+	if row.ClaimedAt == nil || time.Since(*row.ClaimedAt) > time.Minute {
+		t.Fatalf("claim not refreshed: %v", row.ClaimedAt)
+	}
+	if code, _ := runCredDo(t, r, "/api/v1/internal/me-intents/"+bobsID+"/alive", "{}", "", refresh); code != http.StatusForbidden {
+		t.Fatalf("bob's intent: code=%d, want 403", code)
+	}
+	forged, _ := mintRunCred(t, r, alice, "app-a", bobsID)
+	if code, _ := runCredDo(t, r, "/api/v1/internal/me-intents/"+bobsID+"/alive", "{}", "", forged); code != http.StatusConflict {
+		t.Fatalf("cross-user intent: code=%d, want 409", code)
+	}
+	var bobs models.MeAppIntent
+	db.Where("id = ?", bobsID).First(&bobs)
+	if bobs.ClaimedAt == nil || time.Since(*bobs.ClaimedAt) < 30*time.Minute {
+		t.Fatalf("bob's claim was refreshed by alice's credential")
+	}
+	sched, _ := mintRunCred(t, r, alice, "app-a", "")
+	if code, _ := runCredDo(t, r, "/api/v1/internal/me-intents/"+mineID+"/alive", "{}", "", sched); code != http.StatusForbidden {
+		t.Fatalf("scheduled run's credential: code=%d, want 403", code)
 	}
 }

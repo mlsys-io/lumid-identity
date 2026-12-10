@@ -280,6 +280,45 @@ func retryTxConflict(what string, fn func() error) error {
 	return err
 }
 
+// InternalMeIntentAlive — POST /api/v1/internal/me-intents/:id/alive (bridge
+// secret or the intent's own run credential). A detached Run-now
+// (bin/lumid-run-cycle) calls it every couple of minutes while it runs, so a
+// claim that is still working is never taken for a dead picker.
+//
+// Without it, staleClaimAfter re-queued EVERY Run-now longer than 10 minutes
+// and the scheduler ran it again, up to maxClaimAttempts times: on 2026-12-10
+// My Serving Lab's GPU check (a 25-minute RTX 5080 measurement) started a
+// second run, and a second GPU job, exactly 10 minutes after the first.
+//
+// Only a row still `claimed` is touched; anything else answers 409 (it was
+// re-queued or already finished) and the caller just stops asking.
+func InternalMeIntentAlive(c *gin.Context) {
+	id := c.Param("id")
+	if !meIntentIDRe.MatchString(id) {
+		fail(c, http.StatusBadRequest, 1400, "invalid intent id")
+		return
+	}
+	cred := runCredentialOf(c)
+	if cred != nil && (cred.IntentID == "" || cred.IntentID != id) {
+		fail(c, http.StatusForbidden, 1403, "run credential is bound to another intent")
+		return
+	}
+	q := common.DB.Model(&models.MeAppIntent{}).Where("id = ? AND status = ?", id, "claimed")
+	if cred != nil {
+		q = q.Where("user_sub = ?", cred.UserID)
+	}
+	res := q.Update("claimed_at", time.Now())
+	if res.Error != nil {
+		fail(c, http.StatusInternalServerError, 1500, "alive: "+res.Error.Error())
+		return
+	}
+	if res.RowsAffected == 0 {
+		fail(c, http.StatusConflict, 1409, "intent is not claimed")
+		return
+	}
+	ok_(c, "alive", gin.H{"intent_id": id})
+}
+
 // InternalMeIntentResult — POST /api/v1/internal/me-intents/:id/result
 // (X-Bridge-Secret). Body is the picker's result envelope (arbitrary JSON).
 // Marks the row done|failed (via installResultOK) and stores the result for

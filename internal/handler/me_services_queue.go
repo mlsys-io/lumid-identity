@@ -36,6 +36,9 @@ func MeServicesQueue(c *gin.Context) {
 		lines := lineRowsOf(rows)
 		sortLine(lines)
 		supply := supplyOf(s)
+		if isSandboxLine(s) {
+			supply = sandboxSupply(s)
+		}
 		median := serviceMedianSeconds(s.ID)
 		manage := serviceCanManage(sub, s)
 		var running, waiting []gin.H

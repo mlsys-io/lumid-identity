@@ -716,6 +716,7 @@ func Register(r *gin.Engine) {
 			// through chat (which edits the install) stayed invisible to the
 			// very tools that had just created it.
 			internal.POST("/app-spec", InternalAppSpecRecord)
+			internal.POST("/app-offers", InternalAppOffers)
 			// Claude Code quota reporter — each account's cron/stop-hook
 			// POSTs here; no user session, only X-Bridge-Secret.
 			internal.POST("/claude-quota/report", InternalClaudeQuotaReport)

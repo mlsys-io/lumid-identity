@@ -502,13 +502,27 @@ func MeMeasure(c *gin.Context) {
 	inst, known := measureRegistry[b.Instrument]
 	if !known {
 		// An app compute module: "<app>.<module>" (the caller's own install)
-		// or "<owner>/<app>.<module>" (a public one). Refusals in words.
-		if mod, _, isModule, refusal := resolveModule(sub, b.Instrument, b.App); isModule {
-			if refusal != nil {
+		// or "<owner>/<app>.<module>" (a public one). Refusals in words —
+		// unless the name is a service an app offers on a built-in executor
+		// ("quant-research.backtest" → lqt-backtest): then that executor
+		// measures it, under the executor's own name, so its cache and line
+		// are the old name's.
+		mod, _, isModule, refusal := resolveModule(sub, b.Instrument, b.App)
+		switch {
+		case isModule && refusal == nil && mod.Executor != "":
+			// The app offers it on a built-in executor: one line per executor.
+			inst, known = measureRegistry[mod.Executor]
+		case isModule && refusal == nil:
+			inst, known = moduleInstrument(b.Instrument, mod), true
+		default:
+			// Only a name that finds nothing falls back to the catalog; a module
+			// that exists but is refused stays refused.
+			if base, ok := executorFor(b.Instrument); ok && (refusal == nil || refusal.code == http.StatusNotFound) {
+				inst, known = base, true
+			} else if isModule {
 				fail(c, refusal.code, 1000+refusal.code, refusal.why)
 				return
 			}
-			inst, known = moduleInstrument(b.Instrument, mod), true
 		}
 	}
 	if !known {
@@ -526,6 +540,10 @@ func MeMeasure(c *gin.Context) {
 	if err := dec.Decode(&inputs); err != nil || inputs == nil {
 		fail(c, http.StatusBadRequest, 1400, "inputs must be a JSON object")
 		return
+	}
+	// The service's default setup fills what the caller left out (service_setup.go).
+	if s, ok := catalogFor(inst.Name); ok {
+		fillSetup(inputs, decodeSetup(s.DefaultSetup), inst.Inputs)
 	}
 	plan, err := inst.plan(inputs)
 	if err != nil {

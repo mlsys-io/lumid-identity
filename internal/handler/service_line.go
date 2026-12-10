@@ -74,19 +74,23 @@ var serviceSeeds = []models.ServiceCatalog{
 	{ID: "quant-research.backtest", Tier: "app", Title: "Backtest", OwnerApp: "quant-research",
 		Executor: "lqt-backtest", Aliases: "lqt-backtest",
 		About: "A strategy replayed on recorded Kalshi and Polymarket history (the LQT backtest worker). " +
-			"A replay pinned to a past window is answered from the stored result for everyone who asks for it again.",
-		DefaultSetup: `{"fill_model":"AtLimitOrMid","window":"the market's own recorded tape"}`,
+			"A replay pinned to a past window is answered from the stored result for everyone who asks for it again. " +
+			"It replays the market's own recorded tape.",
+		// A setup is real inputs that fill what a caller leaves out
+		// (service_setup.go); none by default, so every caller's key stays.
+		DefaultSetup: `{}`,
 		Capacity:     2, PerUserRunning: 1, PerUserDaily: 50, PerUserLine: 10},
 	{ID: "mlsys-research.simulator", Tier: "app", Title: "Simulator", OwnerApp: "mlsys-research",
 		Executor: "mlsys-simulator", Aliases: "mlsys-simulator,mlsys-research.simulate",
 		About: "The MLSys serving simulator, pinned by image: a design on a workload and a GPU profile, seeded " +
 			"and deterministic, so an identical design is simulated once for everyone. Runs on Fleet CPUs.",
-		DefaultSetup: `{"image":"v0.1.5","seed":42}`,
+		DefaultSetup: `{}`,
 		Capacity:     8, PerUserRunning: 4, PerUserLine: 50},
 	{ID: "mlsys-research.sandbox", Tier: "app", Title: "Sandbox measurement", OwnerApp: "mlsys-research",
 		Executor: "mlsys-sandbox", Aliases: "mlsys-sandbox",
 		About: "A design served for real by vLLM on ONE GPU with the same workload, scored like the simulator. " +
 			"Never reused: every run is a fresh observation. Runs on Fleet GPUs.",
+		// Its own defaults, in its own input names.
 		DefaultSetup: `{"site":"office","queue_timeout_s":900}`,
 		// The real limit is the free matching GPUs (the precheck holds the
 		// line when none is free); per user 2 = MEASURE_GPU_RUNNING_CAP's
@@ -101,6 +105,13 @@ var serviceSeeds = []models.ServiceCatalog{
 }
 
 // EnsureServiceCatalog writes the seed rows. A row the operator or its owner
+// retiredSeedSetups: Phase 1's descriptive default setups (2026-12-10), which
+// are not the services' input names.
+var retiredSeedSetups = map[string]bool{
+	`{"fill_model":"AtLimitOrMid","window":"the market's own recorded tape"}`: true,
+	`{"image":"v0.1.5","seed":42}`:                                            true,
+}
+
 // edited keeps its supply; its words and aliases follow the seed.
 func EnsureServiceCatalog(db *gorm.DB) error {
 	for _, s := range serviceSeeds {
@@ -111,11 +122,21 @@ func EnsureServiceCatalog(db *gorm.DB) error {
 			}
 			continue
 		}
-		upd := map[string]any{"tier": s.Tier, "title": s.Title, "about": s.About, "executor": s.Executor,
-			"aliases": s.Aliases, "owner_app": s.OwnerApp}
+		upd := map[string]any{"tier": s.Tier, "executor": s.Executor}
+		if cur.OwnerSub == "" {
+			// Not yet claimed by its app's publish (/internal/app-offers):
+			// the seed's words. Once claimed, the published app's words win.
+			upd["title"], upd["about"], upd["aliases"], upd["owner_app"] = s.Title, s.About, s.Aliases, s.OwnerApp
+		} else {
+			upd["aliases"] = withAlias(cur.Aliases, s.Aliases)
+		}
 		if !cur.Edited {
 			upd["capacity"], upd["per_user_running"] = s.Capacity, s.PerUserRunning
 			upd["per_user_daily"], upd["per_user_line"] = s.PerUserDaily, s.PerUserLine
+			upd["default_setup"] = s.DefaultSetup
+		} else if retiredSeedSetups[cur.DefaultSetup] {
+			// Phase 1's setups were descriptions, not inputs; now that a setup
+			// fills inputs, the old seed text must not survive an edited row.
 			upd["default_setup"] = s.DefaultSetup
 		}
 		if err := db.Model(&models.ServiceCatalog{}).Where("id = ?", s.ID).Updates(upd).Error; err != nil {
@@ -185,12 +206,7 @@ func serviceFor(instrument string) (models.ServiceCatalog, bool) {
 	if !serviceLineOn() {
 		return models.ServiceCatalog{}, false
 	}
-	for _, s := range serviceCatalog() {
-		if s.Tier == "app" && aliasMatches(s.Aliases, instrument) {
-			return s, true
-		}
-	}
-	return models.ServiceCatalog{}, false
+	return catalogFor(instrument)
 }
 
 func serviceCanManage(sub string, s models.ServiceCatalog) bool {

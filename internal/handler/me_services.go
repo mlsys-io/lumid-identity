@@ -118,6 +118,15 @@ func serviceView(s models.ServiceCatalog, sub string, rows []models.MeasureResul
 	}
 	item["owner_app"] = s.OwnerApp
 	item["executor"] = s.Executor
+	// The names its measurements go by (an old instrument name, a public
+	// module "<owner>/<alias>"), so a client can match a service it shows.
+	aliases := []string{}
+	for _, a := range strings.Split(s.Aliases, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			aliases = append(aliases, a)
+		}
+	}
+	item["aliases"] = aliases
 	item["capacity"], item["busy"], item["waiting"] = s.Capacity, busy, waiting
 	item["paused"] = s.Paused
 	if s.Paused && s.PausedReason != "" {
@@ -265,7 +274,13 @@ func MeServicesMine(c *gin.Context) {
 			"app": a, "workflow": wf, "run_id": rid, "line": line,
 			"arrived_at": row.ClaimedAt.UTC().Format(time.RFC3339)}
 		if !line.Admitted {
-			e["words"] = serviceLineWords(*line)
+			// The same words a measure read gives: the line, then why it is
+			// held, e.g. "#2 in line · waiting for your earlier backtest".
+			words := serviceLineWords(*line)
+			if row.HeldReason != "" && line.Held != "paused" {
+				words += " · " + row.HeldReason
+			}
+			e["words"] = words
 		}
 		items = append(items, e)
 	}
@@ -460,6 +475,9 @@ func servicePatch(s models.ServiceCatalog, capacity, running, daily, line *int, 
 		var obj map[string]any
 		if json.Unmarshal(setup, &obj) != nil {
 			return nil, "the default setup must be a JSON object"
+		}
+		if why := setupProblem(s, obj); why != "" {
+			return nil, why
 		}
 		canon, _ := canonicalJSON(obj)
 		upd["default_setup"] = canon

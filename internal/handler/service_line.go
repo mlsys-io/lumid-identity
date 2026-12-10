@@ -177,6 +177,19 @@ func serviceCatalog() []models.ServiceCatalog {
 	return rows
 }
 
+// serviceByIDFresh reads one catalog row from the database, past the cache:
+// for decisions (admission) and for what a waiting item is told.
+func serviceByIDFresh(id string) (models.ServiceCatalog, bool) {
+	if common.DB == nil {
+		return serviceByID(id)
+	}
+	var row models.ServiceCatalog
+	if common.DB.First(&row, "id = ?", id).Error != nil {
+		return models.ServiceCatalog{}, false
+	}
+	return row, true
+}
+
 func serviceByID(id string) (models.ServiceCatalog, bool) {
 	for _, s := range serviceCatalog() {
 		if s.ID == id {
@@ -397,7 +410,7 @@ func serviceLineFor(row *models.MeasureResult) *lineInfo {
 	if row.Service == "" || (row.Status != "queued" && row.Status != "running") {
 		return nil
 	}
-	s, ok := serviceByID(row.Service)
+	s, ok := serviceByIDFresh(row.Service)
 	if !ok {
 		return nil
 	}
@@ -481,6 +494,12 @@ func withServiceLock(id string, wait int, fn func()) bool {
 // serviceAdmit admits whoever's turn it is on service `s` and submits them.
 // Call it holding the service's lock.
 func serviceAdmit(c *gin.Context, s models.ServiceCatalog) {
+	// Decide on the row as it is NOW: the catalog cache is per replica, so a
+	// pause or a lowered capacity made on the other replica would otherwise
+	// be ignored here for up to serviceCatalogTTL (seen live 2026-12-10).
+	if fresh, ok := serviceByIDFresh(s.ID); ok {
+		s = fresh
+	}
 	rows := serviceActiveRows(s.ID)
 	byKey := map[string]*models.MeasureResult{}
 	for i := range rows {

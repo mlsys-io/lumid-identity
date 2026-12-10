@@ -314,3 +314,20 @@ func TestServicesQueueListsEveryWaitWithoutNamingOthers(t *testing.T) {
 		t.Fatalf("A's view = %v", qa)
 	}
 }
+
+// A pause made on another replica (this one's catalog cache still says
+// running) is seen at once: admission and the item's words read the row fresh.
+func TestPauseOnAnotherReplicaIsSeenAtOnce(t *testing.T) {
+	g, a, _, _, _ := serviceLineSetup(t)
+	_ = serviceCatalog() // warm this replica's cache: not paused
+	// The other replica pauses it: the database changes, this cache does not.
+	common.DB.Model(&models.ServiceCatalog{}).Where("id = ?", "quant-research.backtest").
+		Updates(map[string]any{"paused": true, "paused_reason": "maintenance"})
+	code, got := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("p1", true), a)
+	if code != http.StatusAccepted || got["status"] != "queued" || len(g.posts) != 0 {
+		t.Fatalf("submit while paused elsewhere = %d %v (posts %d)", code, got, len(g.posts))
+	}
+	if r, _ := got["reason"].(string); !strings.Contains(r, "maintenance") {
+		t.Fatalf("reason = %q", r)
+	}
+}

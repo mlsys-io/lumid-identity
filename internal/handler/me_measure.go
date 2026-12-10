@@ -594,6 +594,12 @@ func MeMeasure(c *gin.Context) {
 	// A managed service (service_line.go) has ONE line: this measurement joins
 	// it instead of being submitted at once.
 	svc, managed := serviceFor(inst.Name)
+	if managed {
+		// Its supply and pause as they are now, not as this replica cached them.
+		if fresh, ok := serviceByIDFresh(svc.ID); ok {
+			svc = fresh
+		}
+	}
 	if inst.precheck != nil {
 		if why, wait := inst.precheck(c, sub, plan, labels.App, labels.Workflow); why != "" && !(wait && managed) {
 			if wait {

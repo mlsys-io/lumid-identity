@@ -21,11 +21,16 @@ import (
 // SERVICE_LINE switch: the catalog says what a service is, the switch only
 // whether it keeps a line.
 func catalogFor(name string) (models.ServiceCatalog, bool) {
-	for _, s := range serviceCatalog() {
-		if s.Tier != "app" {
-			continue
+	rows := serviceCatalog()
+	// An exact id first: an owner's own line ("<sub>/<app>.<id>") is never
+	// taken by another row's alias that happens to end the same way.
+	for _, s := range rows {
+		if s.Tier == "app" && name == s.ID {
+			return s, true
 		}
-		if name == s.ID || strings.HasSuffix(name, "/"+s.ID) || aliasMatches(s.Aliases, name) {
+	}
+	for _, s := range rows {
+		if s.Tier == "app" && (strings.HasSuffix(name, "/"+s.ID) || aliasMatches(s.Aliases, name)) {
 			return s, true
 		}
 	}

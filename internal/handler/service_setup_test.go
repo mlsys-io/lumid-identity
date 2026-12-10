@@ -44,6 +44,15 @@ func TestOfferedNamesRouteToTheirExecutor(t *testing.T) {
 			t.Errorf("%s routed to an executor", name)
 		}
 	}
+	// An owner's own line wins over a seed alias ending the same way.
+	own := models.ServiceCatalog{ID: "0bob/mlsys-research.simulate", Tier: "app", Executor: "module"}
+	withCatalog(t, append([]models.ServiceCatalog{own}, serviceSeeds...))
+	if s, _ := catalogFor("0bob/mlsys-research.simulate"); s.ID != own.ID {
+		t.Errorf("own line lost to %s", s.ID)
+	}
+	if s, _ := catalogFor("a3f4/mlsys-research.simulate"); s.ID != "mlsys-research.simulator" {
+		t.Errorf("seed alias = %s", s.ID)
+	}
 	if _, ok := serviceFor("lqt-backtest"); ok {
 		t.Error("serviceFor ignored SERVICE_LINE=off")
 	}

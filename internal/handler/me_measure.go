@@ -96,6 +96,11 @@ type measureInstrument struct {
 	// answer is returned as status not_measured with that reason.
 	// wait=true means "not now, ask again" (a slot frees up), not a refusal.
 	precheck func(c *gin.Context, sub string, plan measurePlan, app, workflow string) (why string, wait bool)
+	// userWait, when set, is the part of precheck that is about the caller
+	// alone (their own slots are full). The service line passes over such a
+	// row and admits the next person; any other "wait" holds everyone who
+	// needs the same resource (see serviceAdmit).
+	userWait func(sub, app, workflow string) string
 	// versions lists the accepted versions, for the listing.
 	versions func() []string
 	// keyAs, when set, is the instrument name the content key covers instead
@@ -162,6 +167,7 @@ var measureRegistry = map[string]measureInstrument{
 		versions: func() []string { return sandboxAcceptedTags() },
 		executor: "fleet",
 		precheck: sandboxPrecheck,
+		userWait: sandboxSlotWait,
 	},
 }
 
@@ -544,6 +550,7 @@ func MeMeasure(c *gin.Context) {
 		found = common.DB.First(&row, "mkey = ?", key).Error == nil
 	}
 	if found {
+		touchLineRead(&row)
 		measureAdvance(c, &row)
 		switch {
 		case row.Status == "succeeded" && !b.Fresh && !row.NoReuse:
@@ -566,8 +573,11 @@ func MeMeasure(c *gin.Context) {
 		// it again below.
 	}
 
+	// A managed service (service_line.go) has ONE line: this measurement joins
+	// it instead of being submitted at once.
+	svc, managed := serviceFor(inst.Name)
 	if inst.precheck != nil {
-		if why, wait := inst.precheck(c, sub, plan, labels.App, labels.Workflow); why != "" {
+		if why, wait := inst.precheck(c, sub, plan, labels.App, labels.Workflow); why != "" && !(wait && managed) {
 			if wait {
 				// Not a refusal: a slot frees up soon. Nothing is claimed or
 				// recorded; asking again after retry_after proceeds.
@@ -598,11 +608,26 @@ func MeMeasure(c *gin.Context) {
 		fail(c, http.StatusForbidden, 1403, "the "+plan.site+" fleet runs jobs for admins only; leave site empty to use office or home")
 		return
 	}
-	if msg, retry := measureQuota(sub, b.Fresh && found && row.Status == "succeeded" && !row.NoReuse); msg != "" {
+	if msg, retry := measureQuota(sub, b.Fresh && found && row.Status == "succeeded" && !row.NoReuse, managed); msg != "" {
 		c.Header("Retry-After", strconv.Itoa(retry))
 		c.JSON(http.StatusTooManyRequests, gin.H{"ret_code": 1429, "message": msg,
 			"data": gin.H{"key": key, "status": "not_measured", "retry_after": retry, "reason": msg}})
 		return
+	}
+	if managed {
+		// A paused service still takes a place in line; the response says why it waits.
+		if msg := serviceQuotaRefusal(svc, sub); msg != "" {
+			c.Header("Retry-After", "3600")
+			c.JSON(http.StatusTooManyRequests, gin.H{"ret_code": 1429, "message": msg,
+				"data": gin.H{"key": key, "status": "not_measured", "retry_after": 3600, "reason": msg,
+					"service": svc.ID}})
+			return
+		}
+	}
+	lineCols := map[string]any{"service": "", "admitted_at": nil, "queued_plan": "", "last_read_at": nil, "cancelled_by": "", "held_reason": ""}
+	if managed {
+		lineCols["service"], lineCols["queued_plan"], lineCols["last_read_at"] = svc.ID,
+			encodeQueuedPlan(plan, labels.App, labels.Workflow), time.Now()
 	}
 
 	now := time.Now()
@@ -610,6 +635,10 @@ func MeMeasure(c *gin.Context) {
 		row = models.MeasureResult{Key: key, Instrument: inst.Name, Version: plan.version,
 			ShareScope: measureScope(inst, sub), Status: "queued", Executor: inst.executor, ExecutorSub: sub,
 			ClaimedAt: now, NoReuse: inst.Name == "mlsys-sandbox"}
+		if managed {
+			lr := now
+			row.Service, row.QueuedPlan, row.LastReadAt = svc.ID, lineCols["queued_plan"].(string), &lr
+		}
 		row.Inputs, _ = canonicalJSON(plan.material)
 		if err := common.DB.Create(&row).Error; err != nil {
 			// Lost the race: someone claimed this key a moment ago. Join it.
@@ -628,7 +657,9 @@ func MeMeasure(c *gin.Context) {
 			Where("mkey = ? AND status = ? AND updated_at = ?", key, row.Status, row.UpdatedAt).
 			Updates(map[string]any{"status": "queued", "executor_sub": sub, "executor_ref": "",
 				"claimed_at": now, "result": "", "error": "", "settled_at": nil, "not_before": nil,
-				"no_reuse": inst.Name == "mlsys-sandbox", "share_scope": measureScope(inst, sub)})
+				"no_reuse": inst.Name == "mlsys-sandbox", "share_scope": measureScope(inst, sub),
+				"service": lineCols["service"], "admitted_at": nil, "queued_plan": lineCols["queued_plan"],
+				"last_read_at": lineCols["last_read_at"], "cancelled_by": "", "held_reason": ""})
 		if res.Error != nil || res.RowsAffected == 0 {
 			_ = common.DB.First(&row, "mkey = ?", key).Error
 			measureRecord(labels, "joined")
@@ -641,6 +672,26 @@ func MeMeasure(c *gin.Context) {
 	outcome := "submitted"
 	if b.Fresh && found {
 		outcome = "fresh"
+	}
+	if managed {
+		// Admit whoever's turn it is (this request's own row included, when a
+		// slot is free and it is next); if another replica holds the line's
+		// lock, its dispatcher admits it within seconds.
+		withServiceLock(svc.ID, 2, func() { serviceAdmit(c, svc) })
+		_ = common.DB.First(&row, "mkey = ?", key).Error
+		if id := measureRecord(labels, outcome); id != 0 {
+			row.ChargedRequestID = id
+			common.DB.Model(&row).Update("charged_request_id", id)
+		}
+		code := http.StatusAccepted
+		if row.Status == "failed" || row.Status == "not_measured" {
+			code = http.StatusBadGateway
+			if row.Status == "not_measured" {
+				code = http.StatusOK
+			}
+		}
+		measureRespond(c, code, &row, sub, false)
+		return
 	}
 	if inst.executor == "lqt" {
 		_, _, err = lqtMeasureSubmit(&row, sub)
@@ -678,6 +729,7 @@ func MeMeasureGet(c *gin.Context) {
 		fail(c, http.StatusNotFound, 1404, "no such measurement")
 		return
 	}
+	touchLineRead(&row)
 	measureAdvance(c, &row)
 	code := http.StatusOK
 	if row.Status == "queued" || row.Status == "running" {
@@ -692,11 +744,15 @@ func measureVisible(row *models.MeasureResult, sub string) bool {
 }
 
 // measureQuota returns a refusal and a Retry-After, or "" when allowed.
-func measureQuota(sub string, fresh bool) (string, int) {
+// managed: the measurement joins a service's line, whose own per-user limits
+// replace the running cap (the daily budget and the forced-rerun limit stay).
+// Rows waiting in a line never count as running.
+func measureQuota(sub string, fresh, managed bool) (string, int) {
 	var running int64
 	common.DB.Model(&models.MeasureResult{}).
-		Where("executor_sub = ? AND status IN ?", sub, []string{"queued", "running"}).Count(&running)
-	if cap := measureLimit("MEASURE_RUNNING_CAP", 4); running >= int64(cap) {
+		Where("executor_sub = ? AND status IN ? AND (service = '' OR admitted_at IS NOT NULL)",
+			sub, []string{"queued", "running"}).Count(&running)
+	if cap := measureLimit("MEASURE_RUNNING_CAP", 4); !managed && running >= int64(cap) {
 		return fmt.Sprintf("%d of your measurements are already running (limit %d); "+
 			"identical measurements are free, new ones wait", running, cap), 30
 	}
@@ -764,6 +820,15 @@ func measureAdvance(c *gin.Context, row *models.MeasureResult) {
 	if row.Status != "queued" && row.Status != "running" {
 		return
 	}
+	if measureWaitingInLine(row) {
+		// Not submitted yet: its turn comes from the line (service_line.go).
+		// With the line switched off nobody hands out turns, so it is
+		// submitted now, as an unmanaged measurement would have been.
+		if !serviceLineOn() {
+			serviceAdmitDirect(c, row)
+		}
+		return
+	}
 	if row.Executor == "lqt" {
 		lqtMeasureAdvance(c, row)
 		return
@@ -773,7 +838,7 @@ func measureAdvance(c *gin.Context, row *models.MeasureResult) {
 		return
 	}
 	if row.ExecutorRef == "" {
-		if time.Since(row.ClaimedAt) > measureClaimStale {
+		if time.Since(measureStartedAt(row)) > measureClaimStale {
 			measureSettle(row, "failed", "", "the submission did not complete; asking again retries it")
 		}
 		return
@@ -935,6 +1000,21 @@ func measureRespond(c *gin.Context, code int, row *models.MeasureResult, sub str
 	}
 	if row.ExecutorSub == sub && row.ExecutorRef != "" {
 		out["executor_ref"] = row.ExecutorRef
+	}
+	if line := serviceLineFor(row); line != nil {
+		out["line"] = line
+		if !line.Admitted {
+			out["reason"] = serviceLineWords(*line)
+			if row.HeldReason != "" && line.Held != "paused" {
+				out["reason"] = out["reason"].(string) + " · " + row.HeldReason
+			}
+			if line.ETAS != nil && *line.ETAS > measureRetryAfter {
+				out["retry_after"] = min(*line.ETAS, 60)
+			}
+		}
+	}
+	if row.CancelledBy != "" {
+		out["cancelled_by"] = cancelledByWords(row, sub)
 	}
 	if label != "" {
 		out["version_label"] = label

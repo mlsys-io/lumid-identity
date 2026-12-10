@@ -484,6 +484,7 @@ type spent struct {
 	TokensIn, TokensOut      int     // pooled-llm calls this user paid for
 	Runs, Reused, Unmetered  int
 	Running                  int
+	Waiting                  int // in a service's line, not admitted yet
 	ByDevice                 map[string]float64
 	ByWorkflow, ByInstrument map[string]gin.H
 	ByDay                    map[string]float64
@@ -506,10 +507,12 @@ func usageSpent(sub, app, workflow string, t time.Time) spent {
 		TokensIn   *int      `gorm:"column:tokens_in"`
 		TokensOut  *int      `gorm:"column:tokens_out"`
 		CreatedAt  time.Time `gorm:"column:created_at"`
+		InLine     bool      `gorm:"column:in_line"` // waiting in a service's line: holds nothing yet
 	}
 	q := common.DB.Table("measure_requests AS q").
 		Select("q.id AS req_id, q.workflow, r.instrument, r.charged_request_id AS charged, q.outcome, r.status, r.gpu_s AS gpu_s, "+
-			"r.cpu_s AS cpu_s, r.gpu_type, r.cost_usd AS cost_usd, r.tokens_in AS tokens_in, r.tokens_out AS tokens_out, q.created_at").
+			"r.cpu_s AS cpu_s, r.gpu_type, r.cost_usd AS cost_usd, r.tokens_in AS tokens_in, r.tokens_out AS tokens_out, q.created_at, "+
+			"(r.service <> '' AND r.admitted_at IS NULL AND r.status = 'queued') AS in_line").
 		Joins("JOIN measure_results AS r ON r.mkey = q.mkey").
 		Where("q.user_sub = ? AND q.outcome IN ?", sub, []string{"submitted", "fresh", "cached", "joined"})
 	if !t.IsZero() {
@@ -543,6 +546,10 @@ func usageSpent(sub, app, workflow string, t time.Time) spent {
 			if r.CostUSD != nil {
 				s.SavedUSD += *r.CostUSD
 			}
+			continue
+		}
+		if r.InLine {
+			s.Waiting++
 			continue
 		}
 		if r.Status == "queued" || r.Status == "running" {
@@ -753,7 +760,7 @@ func MeUsage(c *gin.Context) {
 	s := usageSpent(sub, app, "", since)
 	used := gin.H{"gpu_s": round3(s.GPUS), "cpu_s": round3(s.CPUS), "cost_usd": math.Round(s.USD*1e6) / 1e6,
 		"tokens_in": s.TokensIn, "tokens_out": s.TokensOut,
-		"runs": s.Runs, "running": s.Running, "unmetered_runs": s.Unmetered, "by_device": s.ByDevice, "by_workflow": s.ByWorkflow,
+		"runs": s.Runs, "running": s.Running, "waiting": s.Waiting, "unmetered_runs": s.Unmetered, "by_device": s.ByDevice, "by_workflow": s.ByWorkflow,
 		"by_instrument": s.ByInstrument, "by_day": s.ByDay}
 	if s.HasLLM {
 		used["llm"] = s.LLM

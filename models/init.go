@@ -35,6 +35,7 @@ var AllTables = []interface{}{
 	&MeFleetJob{},
 	&MeasureResult{},
 	&MeasureRequest{},
+	&ServiceCatalog{},
 	&DeprecatedUse{},
 	&MeAppExperiment{},
 	&MeAppProposal{},

@@ -287,6 +287,12 @@ func Register(r *gin.Engine) {
 			me.POST("/measure", MeMeasure)
 			me.GET("/measure/instruments", MeMeasureInstruments)
 			me.GET("/measure/:key", MeMeasureGet)
+			// Shared services and their lines (service_line.go, me_services.go).
+			me.GET("/services", MeServices)
+			me.GET("/services/detail", MeServiceDetail)
+			me.GET("/services/mine", MeServicesMine)
+			me.POST("/services/cancel", MeServicesCancel)
+			me.PATCH("/services", MePatchService)
 			// Usage metering + compute budgets (me_usage.go).
 			me.GET("/usage", MeUsage)
 			me.GET("/usage/rates", MeUsageRates)

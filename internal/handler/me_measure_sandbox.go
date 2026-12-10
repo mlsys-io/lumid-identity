@@ -148,15 +148,8 @@ func mlsysSandboxPlan(in map[string]any) (measurePlan, error) {
 // every matching GPU is busy. Asking again later proceeds. The daily count
 // and "no such GPU" are refusals.
 func sandboxPrecheck(c *gin.Context, sub string, plan measurePlan, app, workflow string) (string, bool) {
-	var running int64
-	common.DB.Model(&models.MeasureResult{}).Where("executor_sub = ? AND instrument = ? AND status IN ?",
-		sub, "mlsys-sandbox", []string{"queued", "running"}).Count(&running)
-	limit := measureLimit("MEASURE_GPU_RUNNING_CAP", 2)
-	if p := appParallel(sub, app, workflow); p > 0 && p < limit {
-		limit = p
-	}
-	if running >= int64(limit) {
-		return fmt.Sprintf("waiting for a GPU slot (%d of %d in use)", running, limit), true
+	if why := sandboxSlotWait(sub, app, workflow); why != "" {
+		return why, true
 	}
 	// A measurement that never got a GPU (not_measured: no worker picked it up,
 	// refused) used nothing, so it does not count against the day.
@@ -178,6 +171,24 @@ func sandboxPrecheck(c *gin.Context, sub string, plan measurePlan, app, workflow
 			words, plan.site, total, strings.Join(names, ", ")), true
 	}
 	return "", false
+}
+
+// sandboxSlotWait: the caller's own GPU measurements already fill their slots
+// (MEASURE_GPU_RUNNING_CAP, or the app's compute.budget.parallel if lower).
+func sandboxSlotWait(sub, app, workflow string) string {
+	var running int64
+	// Rows waiting in the Sandbox measurement line hold no GPU yet.
+	common.DB.Model(&models.MeasureResult{}).Where("executor_sub = ? AND instrument = ? AND status IN ? "+
+		"AND (service = '' OR admitted_at IS NOT NULL)",
+		sub, "mlsys-sandbox", []string{"queued", "running"}).Count(&running)
+	limit := measureLimit("MEASURE_GPU_RUNNING_CAP", 2)
+	if p := appParallel(sub, app, workflow); p > 0 && p < limit {
+		limit = p
+	}
+	if running >= int64(limit) {
+		return fmt.Sprintf("waiting for a GPU slot (%d of %d in use)", running, limit)
+	}
+	return ""
 }
 
 func sandboxGPUWords(req map[string]any) string {
@@ -288,7 +299,7 @@ func sandboxQueueTimedOut(c *gin.Context, row *models.MeasureResult, id fleetJob
 			queue = int(v)
 		}
 	}
-	if time.Since(row.ClaimedAt) <= time.Duration(queue)*time.Second {
+	if time.Since(measureStartedAt(row)) <= time.Duration(queue)*time.Second {
 		return false
 	}
 	fleetDo(c.Request.Context(), fleetCall{method: http.MethodPost, bearer: bearer,

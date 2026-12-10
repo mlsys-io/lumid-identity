@@ -169,12 +169,26 @@ func sandboxBody(extra string) string {
 func TestSandboxSaysNotMeasuredBeforeTakingAGPU(t *testing.T) {
 	f, owner := sandboxTestSetup(t)
 	f.workers = strings.Replace(idle5080, `"IDLE"`, `"BUSY"`, 1)
-	// Every matching GPU busy is "wait", not a refusal: nothing is claimed.
+	// Every matching GPU busy is "wait", not a refusal: it waits in the
+	// Sandbox measurement line, says why, and takes no GPU.
 	code, got := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), owner)
-	if code != http.StatusAccepted || got["status"] != "waiting" || !strings.Contains(got["reason"].(string), "busy") ||
+	if code != http.StatusAccepted || got["status"] != "queued" || !strings.Contains(got["reason"].(string), "busy") ||
 		f.posts != 0 {
 		t.Fatalf("busy = %d %v (submits %d)", code, got, f.posts)
 	}
+	waiting := got["key"].(string)
+	// Switched off, a new request is answered "waiting" and nothing is claimed,
+	// as before; the one already waiting is submitted on its next read once a GPU is free.
+	t.Setenv("SERVICE_LINE", "off")
+	if code, got := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(`,"queue_timeout_s":120`), owner); code != http.StatusAccepted ||
+		got["status"] != "waiting" || f.posts != 0 {
+		t.Fatalf("busy, line off = %d %v", code, got)
+	}
+	f.workers = idle5080
+	if _, got := measureCall(t, "GET", "/api/v1/me/measure/"+waiting, "", owner); got["status"] != "running" || f.posts != 1 {
+		t.Fatalf("waiting row, line off = %v (submits %d)", got, f.posts)
+	}
+	t.Setenv("SERVICE_LINE", "")
 	f.workers = strings.Replace(idle5080, "RTX 5080", "RTX PRO 4000", 1)
 	code, got = measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), owner)
 	if code != 200 || got["status"] != "not_measured" || !strings.Contains(got["reason"].(string), "no GPU worker") {
@@ -195,8 +209,10 @@ func TestSandboxRunsReturnsEveryStageAndIsNeverReused(t *testing.T) {
 		t.Fatalf("second while running = %d %v", code, again)
 	}
 	if code, third := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), owner); code != http.StatusAccepted ||
-		third["status"] != "waiting" || !strings.Contains(third["reason"].(string), "2 of 2 in use") || f.posts != 2 {
+		third["status"] != "queued" || f.posts != 2 {
 		t.Fatalf("third while two run = %d %v", code, third)
+	} else if l, _ := third["line"].(map[string]any); l["held"] != "your_quota" {
+		t.Fatalf("third's line = %v", third["line"])
 	}
 	f.state = "DONE"
 	code, got := measureCall(t, "GET", "/api/v1/me/measure/"+first["key"].(string), "", owner)
@@ -232,12 +248,20 @@ func TestSandboxBudgetRefusesARunThatWouldGoOver(t *testing.T) {
 	t.Cleanup(func() { common.DB.Where("user_sub = ?", sub).Delete(&models.MeAppSpec{}) })
 	// parallel: 1 from the spec wins over the platform cap of 2.
 	_, first := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), owner)
-	if code, again := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), owner); code != http.StatusAccepted ||
-		again["status"] != "waiting" || !strings.Contains(again["reason"].(string), "1 of 1") {
-		t.Fatalf("parallel 1 = %d %v", code, again)
+	again := map[string]any{}
+	if code, a := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), owner); code != http.StatusAccepted ||
+		a["status"] != "queued" || !strings.Contains(a["reason"].(string), "1 of 1") || f.posts != 1 {
+		t.Fatalf("parallel 1 = %d %v", code, a)
+	} else {
+		again = a
 	}
 	f.state = "DONE"
 	measureCall(t, "GET", "/api/v1/me/measure/"+first["key"].(string), "", owner) // settles: 412 s used
+	// Its slot is free: the waiting one is admitted and runs to the end too.
+	serviceLinePass()
+	if _, got := measureCall(t, "GET", "/api/v1/me/measure/"+again["key"].(string), "", owner); got["status"] != "succeeded" || f.posts != 2 {
+		t.Fatalf("second after the first = %v (submits %d)", got, f.posts)
+	}
 	// The next run is estimated at 412 s; 412 + 412 > 600 s, so it is refused, in words.
 	code, got := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(""), owner)
 	if code != 200 || got["status"] != "not_measured" || got["budget"] != true ||
@@ -250,7 +274,10 @@ func TestSandboxNobodyPickingItUpIsCancelledAsNotMeasured(t *testing.T) {
 	f, owner := sandboxTestSetup(t)
 	_, first := measureCall(t, "POST", "/api/v1/me/measure", sandboxBody(`,"queue_timeout_s":60`), owner)
 	key := first["key"].(string)
-	common.DB.Model(&models.MeasureResult{}).Where("mkey = ?", key).Update("claimed_at", time.Now().Add(-2*time.Minute))
+	// The queue timeout counts from admission (time in the line does not count).
+	ago := time.Now().Add(-2 * time.Minute)
+	common.DB.Model(&models.MeasureResult{}).Where("mkey = ?", key).
+		Updates(map[string]any{"claimed_at": ago, "admitted_at": ago})
 	code, got := measureCall(t, "GET", "/api/v1/me/measure/"+key, "", owner)
 	if code != 200 || got["status"] != "not_measured" || !strings.Contains(got["reason"].(string), "cancelled") || f.cancels != 1 {
 		t.Fatalf("timed out = %d %v (cancels %d)", code, got, f.cancels)

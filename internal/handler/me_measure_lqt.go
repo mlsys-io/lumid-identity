@@ -198,7 +198,7 @@ func lqtMeasureAdvance(c *gin.Context, row *models.MeasureResult) {
 			}
 			return
 		}
-		if time.Since(row.ClaimedAt) > measureClaimStale {
+		if time.Since(measureStartedAt(row)) > measureClaimStale {
 			measureSettle(row, "failed", "", "the submission did not complete; asking again retries it")
 		}
 		return

@@ -132,6 +132,11 @@ func measureRouter() *gin.Engine {
 	r.GET("/api/v1/me/measure/:key", MeMeasureGet)
 	r.GET("/api/v1/me/usage", MeUsage)
 	r.GET("/api/v1/me/usage/rates", MeUsageRates)
+	r.GET("/api/v1/me/services", MeServices)
+	r.GET("/api/v1/me/services/detail", MeServiceDetail)
+	r.GET("/api/v1/me/services/mine", MeServicesMine)
+	r.POST("/api/v1/me/services/cancel", MeServicesCancel)
+	r.PATCH("/api/v1/me/services", MePatchService)
 	return r
 }
 
@@ -155,6 +160,13 @@ func measureBodyFor(payload string) string {
 }
 
 func measureCleanup(t *testing.T, subs ...string) {
+	// The service catalog at its seeded limits (an earlier run or test may
+	// have changed a row), and no cached copy of an older one.
+	common.DB.Model(&models.ServiceCatalog{}).Where("tier = ?", "app").Update("edited", false)
+	if err := EnsureServiceCatalog(common.DB); err != nil {
+		t.Fatal(err)
+	}
+	serviceCatalogCache.drop()
 	t.Cleanup(func() {
 		common.DB.Where("executor_sub IN ?", subs).Delete(&models.MeasureResult{})
 		common.DB.Where("user_sub IN ?", subs).Delete(&models.MeasureRequest{})
@@ -266,6 +278,9 @@ func TestMeasureRunningCapSaysNotMeasured(t *testing.T) {
 	_, owner, _ := fleetTestSetup(t)
 	t.Setenv("MEASURE_MLSYS_IMAGES", "vt="+testSimImage)
 	t.Setenv("MEASURE_RUNNING_CAP", "1")
+	// The simulator is a line service; its own limits replace this cap there
+	// (me_services_test.go). Off, the platform cap still refuses.
+	t.Setenv("SERVICE_LINE", "off")
 	measureCleanup(t, subOf(t, owner))
 	if code, _ := measureCall(t, "POST", "/api/v1/me/measure", measureBodyFor(`{"task":"9.1","seeds":[7]}`), owner); code != http.StatusAccepted {
 		t.Fatalf("first = %d", code)

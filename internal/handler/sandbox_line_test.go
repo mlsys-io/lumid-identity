@@ -151,7 +151,7 @@ func TestSandboxLine(t *testing.T) {
 		t.Fatalf("A should start: %v", a)
 	}
 	// B (another person) asks while A is starting: the line is full.
-	b := sbxPost(t, h, map[string]any{"site": "home", "email": otherEmail, "name": "box-b", "gpus": 1,
+	b := sbxPost(t, h, map[string]any{"site": "home", "email": otherEmail, "name": "box-b", "gpus": 1, "join": true,
 		"fits": false, "reason": "luyaomini2: in use", "free": 0, "total": 1, "holders": []any{}})
 	if b["admit"] != false || b["waiting"] != true || b["held"] != "full" {
 		t.Fatalf("B should wait (full): %v", b)
@@ -178,18 +178,18 @@ func TestSandboxLine(t *testing.T) {
 		t.Fatalf("services list lacks the sandbox line: %s", w.Body.String())
 	}
 	// A is deleted (gone from the holders); B asks again with a free card → admitted.
-	b2 := sbxPost(t, h, map[string]any{"site": "home", "email": otherEmail, "name": "box-b", "gpus": 1,
+	b2 := sbxPost(t, h, map[string]any{"site": "home", "email": otherEmail, "name": "box-b", "gpus": 1, "join": true,
 		"fits": true, "free": 1, "total": 1, "holders": []any{}})
 	if b2["admit"] != true {
 		t.Fatalf("B should start once A is gone: %v", b2)
 	}
 	// The owner's next create waits (full); the per-person line limit refuses a second waiting one.
-	c1 := sbxPost(t, h, map[string]any{"site": "home", "email": ownerEmail, "name": "box-c", "gpus": 1,
+	c1 := sbxPost(t, h, map[string]any{"site": "home", "email": ownerEmail, "name": "box-c", "gpus": 1, "join": true,
 		"fits": false, "free": 0, "total": 1, "holders": []any{map[string]any{"email": otherEmail, "name": "box-b", "gpus": 1}}})
 	if c1["waiting"] != true {
 		t.Fatalf("C should wait: %v", c1)
 	}
-	c2 := sbxPost(t, h, map[string]any{"site": "home", "email": ownerEmail, "name": "box-d", "gpus": 1,
+	c2 := sbxPost(t, h, map[string]any{"site": "home", "email": ownerEmail, "name": "box-d", "gpus": 1, "join": true,
 		"fits": false, "free": 0, "total": 1, "holders": []any{map[string]any{"email": otherEmail, "name": "box-b", "gpus": 1}}})
 	if c2["refused"] != true {
 		t.Fatalf("D should be refused (one waiting per person): %v", c2)
@@ -204,15 +204,24 @@ func TestSandboxLine(t *testing.T) {
 	if code != 200 || res["status"] != "canceled" {
 		t.Fatalf("owner's cancel = %d %v", code, res)
 	}
-	told := sbxPost(t, h, map[string]any{"site": "home", "email": ownerEmail, "name": "box-c", "gpus": 1,
+	told := sbxPost(t, h, map[string]any{"site": "home", "email": ownerEmail, "name": "box-c", "gpus": 1, "join": true,
 		"fits": false, "free": 0, "total": 1, "holders": []any{}})
 	if told["cancelled"] != true {
 		t.Fatalf("the next ask should be told it was cancelled: %v", told)
 	}
-	again := sbxPost(t, h, map[string]any{"site": "home", "email": ownerEmail, "name": "box-c", "gpus": 1,
+	again := sbxPost(t, h, map[string]any{"site": "home", "email": ownerEmail, "name": "box-c", "gpus": 1, "join": true,
 		"fits": true, "free": 1, "total": 1, "holders": []any{}})
 	if again["admit"] != true {
 		t.Fatalf("after the notice a new create goes on as usual: %v", again)
+	}
+	// A create that doesn't wait (SSH): told where it would stand, but no ticket.
+	hold := []any{map[string]any{"email": otherEmail, "name": "box-b", "gpus": 1}, map[string]any{"email": ownerEmail, "name": "box-c", "gpus": 1}}
+	probe := sbxPost(t, h, map[string]any{"site": "home", "email": otherEmail, "name": "ssh-box", "gpus": 1,
+		"fits": false, "free": 0, "total": 1, "holders": hold})
+	var n int64
+	common.DB.Model(&models.SandboxLineTicket{}).Where("lkey = ?", sandboxLineKey("home", other, "ssh-box")).Count(&n)
+	if probe["admit"] != false || probe["joined"] != false || n != 0 {
+		t.Fatalf("a create that doesn't wait must leave no ticket: %v (tickets %d)", probe, n)
 	}
 	// Someone lum.id doesn't know, a site with no line, and the switch: admitted.
 	if x := sbxPost(t, h, map[string]any{"site": "home", "email": "nobody@example.invalid", "name": "x", "gpus": 1}); x["admit"] != true {

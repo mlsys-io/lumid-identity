@@ -270,7 +270,11 @@ func sandboxTidy(s models.ServiceCatalog, holders []sandboxHolder) {
 type sandboxAdmitBody struct {
 	Site string `json:"site"`
 	// Report: a heartbeat — the holders only, no create.
-	Report  bool            `json:"report"`
+	Report bool `json:"report"`
+	// Join: the asker waits in line and will ask again (lum.id's Sandboxes
+	// page). Without it (SSH, scripts) the answer is the same, but a create
+	// that is not admitted leaves no ticket, so it holds no one up.
+	Join    bool            `json:"join"`
 	Email   string          `json:"email"`
 	Name    string          `json:"name"`
 	GPUs    int             `json:"gpus"`
@@ -366,7 +370,7 @@ func sandboxAsk(s models.ServiceCatalog, b sandboxAdmitBody, sub string) gin.H {
 
 	var t models.SandboxLineTicket
 	if common.DB.Where("lkey = ? AND service = ? AND ended = ?", key, s.ID, false).First(&t).Error != nil {
-		if s.PerUserLine > 0 {
+		if b.Join && s.PerUserLine > 0 {
 			var n int64
 			common.DB.Model(&models.SandboxLineTicket{}).
 				Where("service = ? AND user_sub = ? AND ended = ? AND admitted_at IS NULL AND last_seen > ?",
@@ -386,6 +390,25 @@ func sandboxAsk(s models.ServiceCatalog, b sandboxAdmitBody, sub string) gin.H {
 	t.Reason = ""
 	if !b.Fits {
 		t.Reason = trimTo(b.Reason, 300)
+	}
+	if t.ID == 0 && !b.Join {
+		// Judged as a new arrival at the end of the line; a ticket only if admitted.
+		items, _, _ := sandboxItems(s)
+		items = append(items, sbxItem{Key: key, Sub: sub, Want: t.Want, Fits: t.Fits, Arrived: now})
+		sup := sandboxSupply(s)
+		yes, held := sandboxDecide(items, sup, key)
+		if yes {
+			t.AdmittedAt = &now
+			common.DB.Create(&t)
+			return gin.H{"admit": true, "line": true, "key": key}
+		}
+		info := lineView(lineRowsOfItems(items), sup, key, nil)
+		info.Service, info.Title = s.ID, s.Title
+		if info.Held == "paused" {
+			info.PausedReason = s.PausedReason
+		}
+		return gin.H{"admit": false, "joined": false, "key": key, "line": info, "held": held,
+			"words": sandboxWaitWords(info, held, t.Reason)}
 	}
 	if t.ID == 0 {
 		common.DB.Create(&t)

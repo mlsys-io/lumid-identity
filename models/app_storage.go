@@ -31,3 +31,24 @@ type AppStorageTenant struct {
 }
 
 func (AppStorageTenant) TableName() string { return "me_app_storage_tenant" }
+
+// AppStorageRetention — one app's retention and what a cleanup WOULD remove
+// under it (services Phase 4b, a dry run). The scheduler shard computes it with
+// the sizes and each push replaces the person's rows. Nothing is removed:
+// removal stays off until the operator turns it on. Nil days = keep forever.
+type AppStorageRetention struct {
+	Sub           string    `gorm:"column:sub;primaryKey;size:64" json:"-"`
+	App           string    `gorm:"column:app;primaryKey;size:128" json:"app"`
+	KeepRunsDays  *int      `gorm:"column:keep_runs_days" json:"keep_runs_days"`
+	KeepTrashDays *int      `gorm:"column:keep_trash_days" json:"keep_trash_days"`
+	RunsSource    string    `gorm:"column:runs_source;size:16" json:"runs_source"`
+	TrashSource   string    `gorm:"column:trash_source;size:16" json:"trash_source"`
+	RunsN         int64     `gorm:"column:runs_n" json:"runs_n"`
+	RunsBytes     int64     `gorm:"column:runs_bytes" json:"runs_bytes"`
+	TrashN        int64     `gorm:"column:trash_n" json:"trash_n"`
+	TrashBytes    int64     `gorm:"column:trash_bytes" json:"trash_bytes"`
+	KeptRuns      int64     `gorm:"column:kept_runs" json:"kept_runs"`
+	AsOf          time.Time `gorm:"column:as_of" json:"as_of"`
+}
+
+func (AppStorageRetention) TableName() string { return "me_app_storage_retention" }

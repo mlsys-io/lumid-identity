@@ -84,6 +84,8 @@ var fleetFlowMeshScopes = []string{
 var (
 	fleetLabelRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}$`)
 	fleetNativeFM = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	// The app a job runs for (services 4b): a path part of its output prefix.
+	fleetAppRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
 // fleetJobID is <site>:<kind>:<native>.
@@ -311,6 +313,8 @@ type fleetRunBody struct {
 		Study      string `json:"study"`
 		Experiment string `json:"experiment"`
 	} `json:"labels"`
+	// App keys the default output prefix (fleet-jobs/<sub>/<app>/…) and the row.
+	App string `json:"app"`
 }
 
 // MeFleetJobRun — POST /me/fleet/jobs.
@@ -342,6 +346,11 @@ func MeFleetJobRun(c *gin.Context) {
 			fail(c, http.StatusBadRequest, 1400, "invalid label "+strconv.Quote(l))
 			return
 		}
+	}
+	b.App = strings.TrimSpace(b.App)
+	if b.App != "" && (!fleetAppRe.MatchString(b.App) || strings.Contains(b.App, "..")) {
+		fail(c, http.StatusBadRequest, 1400, "invalid app "+strconv.Quote(b.App))
+		return
 	}
 	format := strings.ToLower(strings.TrimSpace(b.Format))
 	if format == "" || format == "auto" {
@@ -407,7 +416,7 @@ func MeFleetJobRun(c *gin.Context) {
 	row := models.MeFleetJob{
 		Site: site, Kind: kind, NativeID: native, UserSub: sub, Format: format,
 		Name: fleetClip(b.Name, 128), Study: b.Labels.Study, Experiment: b.Labels.Experiment,
-		Status: status, Terminal: terminal,
+		App: b.App, Status: status, Terminal: terminal,
 	}
 	if err := common.DB.Create(&row).Error; err != nil {
 		// The job is running and cannot be un-run; say so rather than 500 and
@@ -450,7 +459,7 @@ func fleetPrepareCall(ctx context.Context, sub string, b fleetRunBody, site, kin
 		if !b.DryRun {
 			loc := b.OutputLocation
 			if loc == nil {
-				loc = map[string]any{"type": "s3", "prefix": fleetRunOutputPrefix(sub, time.Now(), fleetNonce())}
+				loc = map[string]any{"type": "s3", "prefix": fleetRunOutputPrefix(sub, b.App, time.Now(), fleetNonce())}
 			}
 			item["output_location"] = loc
 		}
@@ -483,8 +492,15 @@ func fleetOutputPrefix(sub string) string { return "fleet-jobs/" + sub + "/" }
 // user's runs used to share fleet-jobs/<sub>/, and Lumilake writes item-000001.txt
 // at the same key every time, so each run overwrote the last (2026-11-25). The
 // folder is still the user's (claimed by them on first write), just per run.
-func fleetRunOutputPrefix(sub string, at time.Time, nonce string) string {
-	return fleetOutputPrefix(sub) + at.UTC().Format("20060102-150405") + "-" + nonce + "/"
+// With an app (services 4b, 2026-12-10) the run's folder sits under it,
+// fleet-jobs/<sub>/<app>/<run>/, so each app's outputs can be counted and
+// cleaned; still a child of the user's own prefix, so no new grant.
+func fleetRunOutputPrefix(sub, app string, at time.Time, nonce string) string {
+	p := fleetOutputPrefix(sub)
+	if app != "" && fleetAppRe.MatchString(app) && !strings.Contains(app, "..") {
+		p += app + "/"
+	}
+	return p + at.UTC().Format("20060102-150405") + "-" + nonce + "/"
 }
 
 func fleetNonce() string {
@@ -513,6 +529,9 @@ func fleetJobView(r models.MeFleetJob) gin.H {
 	}
 	if r.Study != "" || r.Experiment != "" {
 		out["labels"] = gin.H{"study": r.Study, "experiment": r.Experiment}
+	}
+	if r.App != "" {
+		out["app"] = r.App
 	}
 	fleetLineWaitingView(out, r)
 	return out

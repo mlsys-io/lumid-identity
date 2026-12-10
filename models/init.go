@@ -39,6 +39,7 @@ var AllTables = []interface{}{
 	&WarehouseLineCancel{},
 	&AppStorage{},
 	&AppStorageTenant{},
+	&AppStorageRetention{},
 	&MeasureResult{},
 	&MeasureRequest{},
 	&ServiceCatalog{},

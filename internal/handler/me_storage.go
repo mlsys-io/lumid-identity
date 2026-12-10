@@ -13,6 +13,11 @@ package handler
 // Each push replaces that person's rows. GET /api/v1/me/storage answers from
 // them, per app and per kind, with the person's storage quota. Phase 4a only
 // WARNS when a person is near or over it; nothing is refused or removed.
+//
+// Phase 4b: the push also carries each app's retention (`storage: {keep_runs,
+// keep_trash}`) and a DRY RUN of it — how many runs and trash entries a cleanup
+// would remove, and their size. /me/storage shows it per app and in total, with
+// removal "off": there is no removal yet, and the operator decides when.
 
 import (
 	"net/http"
@@ -61,13 +66,33 @@ type appStorageRow struct {
 	Files int64  `json:"files"`
 }
 
-type appStoragePush struct {
-	Sub      string          `json:"sub"`
-	AsOf     string          `json:"as_of"`
-	Partial  bool            `json:"partial"`
-	MeasureS float64         `json:"measure_s"`
-	Rows     []appStorageRow `json:"rows"`
+type retentionCount struct {
+	N     int64 `json:"n"`
+	Bytes int64 `json:"bytes"`
+	Files int64 `json:"files"`
 }
+
+type appRetentionRow struct {
+	App           string         `json:"app"`
+	KeepRunsDays  *int           `json:"keep_runs_days"`
+	KeepTrashDays *int           `json:"keep_trash_days"`
+	RunsSource    string         `json:"runs_source"`
+	TrashSource   string         `json:"trash_source"`
+	Runs          retentionCount `json:"runs"`
+	Trash         retentionCount `json:"trash"`
+	KeptRuns      int64          `json:"kept_runs"`
+}
+
+type appStoragePush struct {
+	Sub       string            `json:"sub"`
+	AsOf      string            `json:"as_of"`
+	Partial   bool              `json:"partial"`
+	MeasureS  float64           `json:"measure_s"`
+	Rows      []appStorageRow   `json:"rows"`
+	Retention []appRetentionRow `json:"retention"`
+}
+
+var retentionSources = map[string]bool{"": true, "default": true, "app": true, "install": true}
 
 // appStorageErr checks a push; "" when it is fine.
 func appStorageErr(p *appStoragePush) string {
@@ -97,6 +122,27 @@ func appStorageErr(p *appStoragePush) string {
 			return "duplicate row " + r.App + "/" + r.Kind
 		}
 		seen[k] = true
+	}
+	if len(p.Retention) > storageMaxRow {
+		return "too many retention rows"
+	}
+	seenApp := map[string]bool{}
+	for _, r := range p.Retention {
+		if !storageAppRe.MatchString(r.App) || seenApp[r.App] {
+			return "bad or duplicate retention app"
+		}
+		seenApp[r.App] = true
+		if !retentionSources[r.RunsSource] || !retentionSources[r.TrashSource] {
+			return "unknown retention source"
+		}
+		for _, d := range []*int{r.KeepRunsDays, r.KeepTrashDays} {
+			if d != nil && *d < 1 {
+				return "retention days must be positive"
+			}
+		}
+		if r.Runs.N < 0 || r.Runs.Bytes < 0 || r.Trash.N < 0 || r.Trash.Bytes < 0 || r.KeptRuns < 0 {
+			return "negative count"
+		}
 	}
 	return ""
 }
@@ -148,6 +194,23 @@ func InternalAppStorage(c *gin.Context) {
 				return err
 			}
 		}
+		if err := tx.Where("sub = ?", p.Sub).Delete(&models.AppStorageRetention{}).Error; err != nil {
+			return err
+		}
+		rets := make([]models.AppStorageRetention, 0, len(p.Retention))
+		for _, r := range p.Retention {
+			rets = append(rets, models.AppStorageRetention{
+				Sub: p.Sub, App: r.App, KeepRunsDays: r.KeepRunsDays, KeepTrashDays: r.KeepTrashDays,
+				RunsSource: r.RunsSource, TrashSource: r.TrashSource,
+				RunsN: r.Runs.N, RunsBytes: r.Runs.Bytes, TrashN: r.Trash.N, TrashBytes: r.Trash.Bytes,
+				KeptRuns: r.KeptRuns, AsOf: asOf,
+			})
+		}
+		if len(rets) > 0 {
+			if err := tx.CreateInBatches(rets, 500).Error; err != nil {
+				return err
+			}
+		}
 		return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&models.AppStorageTenant{
 			Sub: p.Sub, AsOf: asOf, Partial: p.Partial, MeasureS: p.MeasureS,
 		}).Error
@@ -169,10 +232,21 @@ type storageSize struct {
 func (s *storageSize) add(b, f int64) { s.Bytes += b; s.Files += f }
 
 type storageApp struct {
-	App   string                 `json:"app"`
-	Bytes int64                  `json:"bytes"`
-	Files int64                  `json:"files"`
-	Kinds map[string]storageSize `json:"kinds"`
+	App       string                      `json:"app"`
+	Bytes     int64                       `json:"bytes"`
+	Files     int64                       `json:"files"`
+	Kinds     map[string]storageSize      `json:"kinds"`
+	Retention *models.AppStorageRetention `json:"retention,omitempty"`
+}
+
+// storageCleanup — what a cleanup under every app's retention would remove
+// (a dry run). Removal is "off": nothing is removed until the operator says so.
+type storageCleanup struct {
+	RunsN      int64  `json:"runs_n"`
+	RunsBytes  int64  `json:"runs_bytes"`
+	TrashN     int64  `json:"trash_n"`
+	TrashBytes int64  `json:"trash_bytes"`
+	Removal    string `json:"removal"`
 }
 
 type storageQuota struct {
@@ -183,20 +257,21 @@ type storageQuota struct {
 }
 
 type storageView struct {
-	Measured bool         `json:"measured"`
-	AsOf     string       `json:"as_of,omitempty"`
-	Partial  bool         `json:"partial"`
-	Apps     []storageApp `json:"apps"`
-	Memory   storageSize  `json:"memory"`
-	Other    storageSize  `json:"other"`
-	Total    storageSize  `json:"total"`
-	Quota    storageQuota `json:"quota"`
+	Measured bool           `json:"measured"`
+	AsOf     string         `json:"as_of,omitempty"`
+	Partial  bool           `json:"partial"`
+	Apps     []storageApp   `json:"apps"`
+	Memory   storageSize    `json:"memory"`
+	Other    storageSize    `json:"other"`
+	Total    storageSize    `json:"total"`
+	Quota    storageQuota   `json:"quota"`
+	Cleanup  storageCleanup `json:"cleanup"`
 }
 
 // buildStorageView turns a person's rows into the /me/storage answer. Pure.
 // app != "" keeps only that app in Apps (the totals and quota stay whole).
-func buildStorageView(rows []models.AppStorage, tenant *models.AppStorageTenant, capBytes int64, app string) storageView {
-	v := storageView{Apps: []storageApp{}}
+func buildStorageView(rows []models.AppStorage, tenant *models.AppStorageTenant, rets []models.AppStorageRetention, capBytes int64, app string) storageView {
+	v := storageView{Apps: []storageApp{}, Cleanup: storageCleanup{Removal: "off"}}
 	if tenant != nil && tenant.Sub != "" {
 		v.Measured = true
 		v.AsOf = tenant.AsOf.UTC().Format(time.RFC3339)
@@ -224,6 +299,19 @@ func buildStorageView(rows []models.AppStorage, tenant *models.AppStorageTenant,
 		k.add(r.Bytes, r.Files)
 		a.Kinds[r.Kind] = k
 	}
+	for i := range rets {
+		r := rets[i]
+		v.Cleanup.RunsN += r.RunsN
+		v.Cleanup.RunsBytes += r.RunsBytes
+		v.Cleanup.TrashN += r.TrashN
+		v.Cleanup.TrashBytes += r.TrashBytes
+		a := byApp[r.App]
+		if a == nil { // retention for an app with nothing stored yet
+			a = &storageApp{App: r.App, Kinds: map[string]storageSize{}}
+			byApp[r.App] = a
+		}
+		a.Retention = &rets[i]
+	}
 	for _, a := range byApp {
 		if app == "" || a.App == app {
 			v.Apps = append(v.Apps, *a)
@@ -248,16 +336,20 @@ func buildStorageView(rows []models.AppStorage, tenant *models.AppStorageTenant,
 	return v
 }
 
-func loadStorage(sub string) ([]models.AppStorage, *models.AppStorageTenant, error) {
+func loadStorage(sub string) ([]models.AppStorage, *models.AppStorageTenant, []models.AppStorageRetention, error) {
 	var rows []models.AppStorage
 	if err := common.DB.Where("sub = ?", sub).Find(&rows).Error; err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var t models.AppStorageTenant
 	if err := common.DB.Where("sub = ?", sub).Limit(1).Find(&t).Error; err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return rows, &t, nil
+	var rets []models.AppStorageRetention
+	if err := common.DB.Where("sub = ?", sub).Find(&rets).Error; err != nil {
+		return nil, nil, nil, err
+	}
+	return rows, &t, rets, nil
 }
 
 // storedTenantBytes — each person's pushed total, for the admin tenants table.
@@ -293,19 +385,20 @@ func MeStorage(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
 	}
-	rows, tenant, err := loadStorage(userID)
+	rows, tenant, rets, err := loadStorage(userID)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "storage unavailable")
 		return
 	}
 	capMB := storageCapMB()
-	v := buildStorageView(rows, tenant, capMB*1024*1024, strings.TrimSpace(c.Query("app")))
+	v := buildStorageView(rows, tenant, rets, capMB*1024*1024, strings.TrimSpace(c.Query("app")))
 	usedMB := float64(v.Total.Bytes) / (1024 * 1024)
 	c.JSON(http.StatusOK, gin.H{
 		"ret_code": 0, "message": "ok",
 		"data": gin.H{
 			"measured": v.Measured, "as_of": v.AsOf, "partial": v.Partial,
 			"apps": v.Apps, "memory": v.Memory, "other": v.Other, "total": v.Total, "quota": v.Quota,
+			"cleanup":    v.Cleanup,
 			"used_bytes": v.Total.Bytes, "used_mb": usedMB, "cap_mb": capMB,
 			"fraction": v.Quota.Fraction, "measured_at": v.AsOf,
 		},

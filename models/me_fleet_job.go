@@ -26,6 +26,9 @@ type MeFleetJob struct {
 	Name       string `gorm:"column:name;size:128" json:"name,omitempty"`
 	Study      string `gorm:"column:study;size:128;index" json:"study,omitempty"`
 	Experiment string `gorm:"column:experiment;size:128" json:"experiment,omitempty"`
+	// App the job ran for, when the caller said (services 4b): its outputs are
+	// under fleet-jobs/<sub>/<app>/.
+	App string `gorm:"column:app;size:128" json:"app,omitempty"`
 
 	// Last unified status observed (queued|running|succeeded|failed|canceled).
 	// A cache for the list view, refreshed whenever the job is read; the

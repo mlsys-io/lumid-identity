@@ -175,7 +175,7 @@ func fleetLineEnqueue(c *gin.Context, sub string, s models.ServiceCatalog, b fle
 	row := models.MeFleetJob{
 		Site: site, Kind: kind, NativeID: native, UserSub: sub, Format: format,
 		Name: fleetClip(b.Name, 128), Study: b.Labels.Study, Experiment: b.Labels.Experiment,
-		Status: "queued", LineService: s.ID, LineID: native, Request: string(req),
+		App: b.App, Status: "queued", LineService: s.ID, LineID: native, Request: string(req),
 	}
 	if err := common.DB.Create(&row).Error; err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "could not put the job in line: "+err.Error())

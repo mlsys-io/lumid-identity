@@ -699,6 +699,9 @@ func Register(r *gin.Engine) {
 			// The lum.id/data hub reports its job line; the answer carries the
 			// line's supply and Services-page cancels (warehouse_line.go).
 			internal.POST("/warehouse-line", InternalWarehouseLine)
+			// Each scheduler shard pushes the sizes of the apps it keeps per
+			// person (me_storage.go); /me/storage answers from them.
+			internal.POST("/app-storage", InternalAppStorage)
 			// DB-backed /me/apps intent queue — the scheduler picker claims
 			// pending intents (atomic SKIP LOCKED) + posts results back.
 			internal.POST("/me-intents/claim", InternalMeIntentsClaim)

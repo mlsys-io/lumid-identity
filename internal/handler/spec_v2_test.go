@@ -264,3 +264,12 @@ func TestSimpleSchemeWorkflowsBecomeLoops(t *testing.T) {
 		}
 	}
 }
+
+// services 4a: a table: source is a Data Warehouse table the app reads — it maps
+// to "table", never to a repo (the Python twin has the same test).
+func TestSpecV2TableSource(t *testing.T) {
+	got := asMap(datasetFromV2(map[string]any{"id": "tweets", "source": "table:news.kol_tweets"}))
+	if got["table"] != "news.kol_tweets" || got["repo"] != nil || got["source"] != nil {
+		t.Fatalf("table source: %v", got)
+	}
+}

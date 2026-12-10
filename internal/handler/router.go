@@ -291,6 +291,8 @@ func Register(r *gin.Engine) {
 			me.GET("/services", MeServices)
 			me.GET("/services/detail", MeServiceDetail)
 			me.GET("/services/mine", MeServicesMine)
+			me.GET("/services/queue", MeServicesQueue)
+			me.GET("/marketplace/services", MeMarketplaceServices)
 			me.POST("/services/cancel", MeServicesCancel)
 			me.PATCH("/services", MePatchService)
 			// Usage metering + compute budgets (me_usage.go).

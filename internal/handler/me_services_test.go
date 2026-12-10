@@ -263,3 +263,109 @@ func TestOfferedNameMeasuresWithTheServicesSetup(t *testing.T) {
 		t.Fatalf("caller's value lost: %s", row2.Inputs)
 	}
 }
+
+// One queue across services: running first, then waiting in line order; the
+// other person's items say nothing about them.
+func TestServicesQueueListsEveryWaitWithoutNamingOthers(t *testing.T) {
+	g, a, b, _, _ := serviceLineSetup(t)
+	_, a1 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("qa1", true), a)
+	_, a2 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("qa2", true), a)
+	_, b1 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("qb1", true), b)
+	_, b2 := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("qb2", true), b)
+	if a1["status"] != "running" || b1["status"] != "running" || a2["status"] != "queued" || b2["status"] != "queued" || len(g.posts) != 2 {
+		t.Fatalf("setup = %v %v %v %v", a1["status"], b1["status"], a2["status"], b2["status"])
+	}
+	code, q := measureCall(t, "GET", "/api/v1/me/services/queue", "", b)
+	items, _ := q["items"].([]any)
+	if code != 200 || len(items) != 4 {
+		t.Fatalf("queue = %d %v", code, q)
+	}
+	get := func(i int) map[string]any { return items[i].(map[string]any) }
+	if get(0)["state"] != "running" || get(1)["state"] != "running" || get(2)["position"] != 1.0 || get(3)["position"] != 2.0 {
+		t.Fatalf("order = %v", items)
+	}
+	for _, it := range items {
+		m := it.(map[string]any)
+		if m["mine"] == true {
+			if m["key"] == nil || m["app"] != "quant-research" {
+				t.Errorf("own item lacks its labels: %v", m)
+			}
+			continue
+		}
+		for _, k := range []string{"key", "app", "workflow", "run_id"} {
+			if _, has := m[k]; has {
+				t.Errorf("another person's item carries %s: %v", k, m)
+			}
+		}
+		if w, _ := m["words"].(string); strings.Contains(w, "your") {
+			t.Errorf("another person's words say 'your': %q", w)
+		}
+	}
+	// A's waiting one, seen by A, says it waits for A's earlier one.
+	_, qa := measureCall(t, "GET", "/api/v1/me/services/queue", "", a)
+	found := false
+	for _, it := range qa["items"].([]any) {
+		m := it.(map[string]any)
+		if m["mine"] == true && m["state"] == "waiting" {
+			found = strings.Contains(m["words"].(string), "your earlier Backtest")
+		}
+	}
+	if !found {
+		t.Fatalf("A's view = %v", qa)
+	}
+}
+
+// A pause made on another replica (this one's catalog cache still says
+// running) is seen at once: admission and the item's words read the row fresh.
+func TestPauseOnAnotherReplicaIsSeenAtOnce(t *testing.T) {
+	g, a, _, _, _ := serviceLineSetup(t)
+	_ = serviceCatalog() // warm this replica's cache: not paused
+	// The other replica pauses it: the database changes, this cache does not.
+	common.DB.Model(&models.ServiceCatalog{}).Where("id = ?", "quant-research.backtest").
+		Updates(map[string]any{"paused": true, "paused_reason": "maintenance"})
+	code, got := measureCall(t, "POST", "/api/v1/me/measure", lqtBody("p1", true), a)
+	if code != http.StatusAccepted || got["status"] != "queued" || len(g.posts) != 0 {
+		t.Fatalf("submit while paused elsewhere = %d %v (posts %d)", code, got, len(g.posts))
+	}
+	if r, _ := got["reason"].(string); !strings.Contains(r, "maintenance") {
+		t.Fatalf("reason = %q", r)
+	}
+}
+
+// A step of one app calling another app's service labels the item with the
+// service's app; the run it carries names the app and workflow it belongs to,
+// and that is what the line shows and what ?app= finds (live 12-10: My Serving
+// Lab's GPU step went through MLSys Research's helper, app=mlsys-research).
+func TestItemsGoByTheRunThatAsked(t *testing.T) {
+	_, a, _, _, _ := serviceLineSetup(t)
+	body := strings.Replace(lqtBody("run1", true), `"app":"quant-research"`,
+		`"app":"quant-research","run_id":"scheduled:my-serving-lab:gpu_check:20261210T072358Z"`, 1)
+	if code, got := measureCall(t, "POST", "/api/v1/me/measure", body, a); code >= 300 {
+		t.Fatalf("submit = %d %v", code, got)
+	}
+	for _, q := range []string{"", "?app=my-serving-lab", "?app=quant-research"} {
+		_, mine := measureCall(t, "GET", "/api/v1/me/services/mine"+q, "", a)
+		items, _ := mine["items"].([]any)
+		if len(items) != 1 {
+			t.Fatalf("mine%s = %v", q, mine)
+		}
+		m := items[0].(map[string]any)
+		if m["app"] != "my-serving-lab" || m["workflow"] != "gpu_check" {
+			t.Fatalf("mine%s labels = %v / %v", q, m["app"], m["workflow"])
+		}
+	}
+	for _, q := range []string{"?app=my-serving", "?app=my_serving-lab"} {
+		_, mine := measureCall(t, "GET", "/api/v1/me/services/mine"+q, "", a)
+		if items, _ := mine["items"].([]any); len(items) != 0 {
+			t.Fatalf("mine%s should find nothing: %v", q, mine)
+		}
+	}
+	if a, wf, ok := runOf("scheduled:x:y:z:extra"); !ok || a != "x" || wf != "y" {
+		t.Fatalf("runOf = %q %q %v", a, wf, ok)
+	}
+	for _, bad := range []string{"", "02-backtest", "manual:x:y:z", "scheduled::y:z", "scheduled:x:y"} {
+		if _, _, ok := runOf(bad); ok {
+			t.Fatalf("runOf(%q) accepted", bad)
+		}
+	}
+}

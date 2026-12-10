@@ -135,6 +135,7 @@ func measureRouter() *gin.Engine {
 	r.GET("/api/v1/me/services", MeServices)
 	r.GET("/api/v1/me/services/detail", MeServiceDetail)
 	r.GET("/api/v1/me/services/mine", MeServicesMine)
+	r.GET("/api/v1/me/services/queue", MeServicesQueue)
 	r.POST("/api/v1/me/services/cancel", MeServicesCancel)
 	r.PATCH("/api/v1/me/services", MePatchService)
 	return r

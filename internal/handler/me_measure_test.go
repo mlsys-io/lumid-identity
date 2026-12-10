@@ -431,3 +431,95 @@ func TestMeasuredOnWords(t *testing.T) {
 		t.Fatalf("capped: %d", len(got))
 	}
 }
+
+// job design: one design in the service's own input names; the payload is
+// those inputs (unset dropped), the key covers the job and them, and the stage
+// runs mlab.service.design, which answers flat metrics + measured_on.
+func TestMlsysDesignPlan(t *testing.T) {
+	t.Setenv("MEASURE_MLSYS_IMAGES", "vt="+testSimImage)
+	base := `{"image":"` + testSimImage + `","job":"design","task":"9.2","base":"baseline",` +
+		`"overrides":{"serving.max_concurrency":16},"workload":"","profile":null,"seed":42}`
+	p, err := mlsysSimulatorPlan(decodeInputs(t, base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := p.material["payload"].(map[string]any)
+	if p.material["job"] != "design" || len(payload) != 4 || payload["task"] != "9.2" || payload["seed"] != json.Number("42") {
+		t.Fatalf("material = %v", p.material)
+	}
+	if _, has := payload["workload"]; has {
+		t.Error("an empty input reached the payload")
+	}
+	key := func(s string) string {
+		t.Helper()
+		pp, err := mlsysSimulatorPlan(decodeInputs(t, s))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return measureKey("mlsys-simulator", pp.version, pp.keyed())
+	}
+	k := key(base)
+	if key(strings.Replace(base, `"seed":42`, `"seed":42,"site":"home","timeout_s":900`, 1)) != k {
+		t.Error("site / timeout changed the key")
+	}
+	if key(strings.Replace(base, `:16}`, `:32}`, 1)) == k {
+		t.Error("other overrides share a key")
+	}
+	if key(strings.Replace(base, `"seed":42`, `"seed":43`, 1)) == k {
+		t.Error("another seed shares a key")
+	}
+	// A numeric task is its text: 9.2 and "9.2" are the same exercise.
+	if key(strings.Replace(base, `"task":"9.2"`, `"task":9.2`, 1)) != k {
+		t.Error("task 9.2 as a number keyed differently")
+	}
+	// The same inputs under job evaluate (with a payload) are another measurement.
+	ev := `{"image":"` + testSimImage + `","job":"evaluate","payload":{"task":"9.2","base":"baseline","overrides":{"serving.max_concurrency":16},"seed":42}}`
+	if key(ev) == k {
+		t.Error("evaluate and design share a key")
+	}
+	for name, in := range map[string]string{
+		"seed not an integer": strings.Replace(base, `"seed":42`, `"seed":4.5`, 1),
+		"seed as text":        strings.Replace(base, `"seed":42`, `"seed":"42"`, 1),
+		"overrides a list":    strings.Replace(base, `{"serving.max_concurrency":16}`, `[1]`, 1),
+	} {
+		if _, err := mlsysSimulatorPlan(decodeInputs(t, in)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// No inputs at all is a valid design (mlab.service's defaults).
+	if _, err := mlsysSimulatorPlan(decodeInputs(t, `{"image":"`+testSimImage+`","job":"design"}`)); err != nil {
+		t.Errorf("a bare design refused: %v", err)
+	}
+
+	var g map[string]any
+	if err := json.Unmarshal([]byte(p.workflow), &g); err != nil {
+		t.Fatal(err)
+	}
+	stage := g["spec"].(map[string]any)["stages"].([]any)[0].(map[string]any)["spec"].(map[string]any)
+	code := stage["code"].(string)
+	if stage["image"] != testSimImage || stage["network"] != "none" ||
+		!strings.Contains(code, "from mlab.service import design") || !strings.Contains(code, "return design(json.loads(PAYLOAD))") {
+		t.Fatalf("stage = %v", stage)
+	}
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not on PATH")
+	}
+	cmd := exec.Command(py, "-c", "import json,sys\nns={}\nexec(sys.stdin.read().split('def main')[0], ns)\n"+
+		"d=json.loads(ns['PAYLOAD']);print(d['overrides']['serving.max_concurrency'], type(d['seed']).__name__)")
+	cmd.Stdin = strings.NewReader(code)
+	out, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "16 int" {
+		t.Fatalf("python read %q (%v)", out, err)
+	}
+}
+
+// The image MLSys Research's `simulate` module pins (mlab.service, v0.1.6) is
+// an accepted version by default.
+func TestMlsysDefaultImagesAcceptTheServiceImage(t *testing.T) {
+	t.Setenv("MEASURE_MLSYS_IMAGES", "")
+	ref := "ghcr.io/mlsys-io/hello-mlsys-agent@sha256:3c9bbf55f6d9a69b929d3bfa6b614f9b60afa9c01ca604e5195e207305eedb46"
+	if mlsysImages()[ref] != "v0.1.6" {
+		t.Fatalf("images = %v", mlsysImages())
+	}
+}

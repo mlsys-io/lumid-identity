@@ -377,7 +377,8 @@ func storedTenantBytes(subs []string) map[string]int64 {
 //
 //	memory, other, total, quota:{used_bytes, limit_bytes, fraction, level}}
 //
-// plus the old keys (used_bytes, used_mb, cap_mb, fraction, measured_at).
+// plus quota_source ("default" | "set": the person's own quota, me_storage_quota.go)
+// and the old keys (used_bytes, used_mb, cap_mb, fraction, measured_at).
 // measured=false means no shard has pushed this person's sizes yet.
 func MeStorage(c *gin.Context) {
 	userID, authed := currentUserID(c)
@@ -390,16 +391,18 @@ func MeStorage(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, 1500, "storage unavailable")
 		return
 	}
-	capMB := storageCapMB()
-	v := buildStorageView(rows, tenant, rets, capMB*1024*1024, strings.TrimSpace(c.Query("app")))
+	capBytes, quotaSource := storageQuotaFor(userID) // per person (me_storage_quota.go)
+	capMB := capBytes / (1024 * 1024)
+	v := buildStorageView(rows, tenant, rets, capBytes, strings.TrimSpace(c.Query("app")))
 	usedMB := float64(v.Total.Bytes) / (1024 * 1024)
 	c.JSON(http.StatusOK, gin.H{
 		"ret_code": 0, "message": "ok",
 		"data": gin.H{
 			"measured": v.Measured, "as_of": v.AsOf, "partial": v.Partial,
 			"apps": v.Apps, "memory": v.Memory, "other": v.Other, "total": v.Total, "quota": v.Quota,
-			"cleanup":    v.Cleanup,
-			"used_bytes": v.Total.Bytes, "used_mb": usedMB, "cap_mb": capMB,
+			"cleanup":      v.Cleanup,
+			"quota_source": quotaSource,
+			"used_bytes":   v.Total.Bytes, "used_mb": usedMB, "cap_mb": capMB,
 			"fraction": v.Quota.Fraction, "measured_at": v.AsOf,
 		},
 	})

@@ -94,6 +94,9 @@ func agentEnqueueOneshot(userID, app, loop string, args map[string]any) (string,
 	if why, _ := runNowLimit(userID); why != "" {
 		return "", fmt.Errorf("%s", why)
 	}
+	if refuse, words := storageRefusal(userID); refuse { // storage_refusal.go
+		return "", fmt.Errorf("%s", words)
+	}
 	payload := map[string]any{"app": app, "loop": loop, "via": "agent"}
 	// Pull the run-shaping keys up to the top level, where _process_run_loop
 	// reads them; anything else stays in `args` for the loop's template.

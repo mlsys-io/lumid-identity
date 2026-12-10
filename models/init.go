@@ -40,6 +40,7 @@ var AllTables = []interface{}{
 	&AppStorage{},
 	&AppStorageTenant{},
 	&AppStorageRetention{},
+	&StorageQuota{},
 	&MeasureResult{},
 	&MeasureRequest{},
 	&ServiceCatalog{},

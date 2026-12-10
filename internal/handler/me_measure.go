@@ -125,10 +125,17 @@ var measureRegistry = map[string]measureInstrument{
 		Share: "global",
 		Inputs: map[string]string{
 			"image":     "the pinned simulator image reference (…@sha256:…); must be an accepted version",
-			"job":       "the mlab job to run: evaluate",
-			"payload":   "the job's JSON payload (task, profile, candidates, seeds, workloads)",
+			"job":       "the mlab job to run: evaluate (payload in, nested results out) or design (one design in, flat metrics out)",
+			"payload":   "job evaluate: the job's JSON payload (task, profile, candidates, seeds, workloads)",
 			"site":      "compute site (default office); not part of the key",
 			"timeout_s": "per-job timeout in seconds (default 600); not part of the key",
+			// job design (mlab.service.design, mlsys_design.go): one design.
+			"task":      "job design: the exercise, 9.1, 9.2 or 9.3 (default 9.2)",
+			"base":      "job design: the template design to start from (default baseline)",
+			"overrides": "job design: a JSON object of decision -> value, e.g. {\"serving.max_concurrency\": 16} (default {})",
+			"workload":  "job design: development, or one of the exercise's holdout workloads (default development)",
+			"profile":   "job design: the simulated GPU profile, e.g. protocol-v1.21 (default as mlab.jobs)",
+			"seed":      "job design: the simulator seed, an integer (default 42)",
 		},
 		plan:     mlsysSimulatorPlan,
 		versions: func() []string { return mlsysAcceptedTags() },
@@ -186,9 +193,12 @@ const mlsysDefaultImages = "v0.1.3=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:3c9
 	"v0.1.4=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:c0fe3c0f9b379553be127a40cb1b44bf7fdb1519fd7558f6905d7173481f0e14," +
 	// v0.1.5: simulator energy model (#15), agent catalog v3 with the Ryzen AI MAX+ 395 (#16), vLLM gateway fix (#8).
 	// Same exercises as v0.1.4 (protocol v1.21); a separate version, so results never mix across them.
-	"v0.1.5=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:0f9b82477a6fe9f881e81a8c63e6a9a298b4a65d50a5fa32d5ef51f9ca7f78c5"
+	"v0.1.5=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:0f9b82477a6fe9f881e81a8c63e6a9a298b4a65d50a5fa32d5ef51f9ca7f78c5," +
+	// v0.1.6: mlab.service.design — one design in, flat metrics + measured_on out (job design);
+	// the image MLSys Research's `simulate` module pins.
+	"v0.1.6=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:3c9bbf55f6d9a69b929d3bfa6b614f9b60afa9c01ca604e5195e207305eedb46"
 
-var mlsysJobs = map[string]bool{"evaluate": true}
+var mlsysJobs = map[string]bool{"evaluate": true, "design": true}
 
 // mlsysImages maps an accepted image reference to its tag.
 func mlsysImages() map[string]string {
@@ -224,11 +234,21 @@ func mlsysSimulatorPlan(in map[string]any) (measurePlan, error) {
 	}
 	job, _ := in["job"].(string)
 	if !mlsysJobs[job] {
-		return measurePlan{}, fmt.Errorf("job %q is not measured centrally (accepted: evaluate)", job)
+		return measurePlan{}, fmt.Errorf("job %q is not measured centrally (accepted: evaluate, design)", job)
 	}
-	payload, isMap := in["payload"].(map[string]any)
-	if !isMap || len(payload) == 0 {
-		return measurePlan{}, errors.New("payload must be a non-empty JSON object")
+	var payload map[string]any
+	if job == "design" {
+		p, err := mlsysDesignPayload(in)
+		if err != nil {
+			return measurePlan{}, err
+		}
+		payload = p
+	} else {
+		p, isMap := in["payload"].(map[string]any)
+		if !isMap || len(p) == 0 {
+			return measurePlan{}, errors.New("payload must be a non-empty JSON object")
+		}
+		payload = p
 	}
 	site, _ := in["site"].(string)
 	if site == "" {
@@ -277,6 +297,9 @@ func mlsysWorkflow(image, tag, job string, payload map[string]any, name string, 
 		"    import json\n" +
 		"    from mlab.jobs import run\n" +
 		"    return json.loads(run(" + pyStr(job) + ", PAYLOAD))\n"
+	if job == "design" {
+		code = mlsysDesignCode(pj)
+	}
 	graph := map[string]any{
 		"apiVersion": "flowmesh/v1", "kind": "Workflow",
 		"metadata": map[string]any{"name": name, "annotations": map[string]any{

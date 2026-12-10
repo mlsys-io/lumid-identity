@@ -628,7 +628,7 @@ func specServiceAliases(doc map[string]any, moduleIDs map[string]bool) (map[stri
 		}
 		use := strings.TrimSpace(specStr(e["use"]))
 		if _, _, _, isModule := parseModuleName(use); !isModule {
-			if _, builtin := measureRegistry[use]; !builtin {
+			if !isOfferableExecutor(use) { // LumidOS spec_v2 accepts the same bare names
 				return nil, fmt.Errorf("service %s: use %q names no service (write <app>.<service>)", alias, use)
 			}
 		}

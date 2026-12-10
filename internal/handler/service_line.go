@@ -96,6 +96,16 @@ var serviceSeeds = []models.ServiceCatalog{
 		// line when none is free); per user 2 = MEASURE_GPU_RUNNING_CAP's
 		// default, and an app's compute.budget.parallel lowers it.
 		Capacity: 8, PerUserRunning: 2, PerUserLine: 6},
+	// The Fleet GPU lines (fleet_line.go): a GPU job sent to /me/fleet/jobs
+	// for the site waits its turn here. Capacity = the site's GPU workers on
+	// 2026-12-10 (/me/compute: office 3×5080 + 2×5090 + 2×RTX 6000 Ada, home
+	// 5 minis); the operator changes it on the Services page.
+	{ID: "fleet-gpu.office", Tier: "platform", Title: "Fleet GPUs · office", Executor: fleetLineExecutor,
+		About:        "GPU jobs at the office site (FlowMesh and Lumilake). Your running quota first, then first come, first served.",
+		DefaultSetup: `{}`, Capacity: 7, PerUserRunning: 2, PerUserLine: 10},
+	{ID: "fleet-gpu.home", Tier: "platform", Title: "Fleet GPUs · home", Executor: fleetLineExecutor,
+		About:        "GPU jobs at the home site (FlowMesh and Lumilake). Your running quota first, then first come, first served.",
+		DefaultSetup: `{}`, Capacity: 5, PerUserRunning: 2, PerUserLine: 10},
 	{ID: "fleet", Tier: "platform", Title: "Fleet", Executor: "fleet",
 		About: "GPU and CPU jobs and GPU sandboxes at the office, home and NUS sites. Its own queue per site."},
 	{ID: "data-warehouse", Tier: "platform", Title: "Data Warehouse", Executor: "data",
@@ -392,6 +402,9 @@ func lineRowsOf(rows []models.MeasureResult) []lineRow {
 // serviceMedianSeconds: how long the service's recent measurements took once
 // admitted (the last serviceETASamples that succeeded).
 func serviceMedianSeconds(id string) *float64 {
+	if strings.HasPrefix(id, fleetLineIDPrefix) {
+		return nil // a fleet job's duration is its own; no estimate is honest
+	}
 	var rows []models.MeasureResult
 	common.DB.Select("admitted_at, settled_at").
 		Where("service = ? AND status = ? AND admitted_at IS NOT NULL AND settled_at IS NOT NULL", id, "succeeded").
@@ -676,6 +689,15 @@ func serviceLinePass() {
 		}
 	}()
 	for _, s := range serviceCatalog() {
+		if isFleetLine(s) {
+			s := s
+			withServiceLock(s.ID, 0, func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				fleetLinePass(ctx, s)
+			})
+			continue
+		}
 		if s.Tier != "app" {
 			continue
 		}
@@ -755,4 +777,13 @@ func touchLineRead(row *models.MeasureResult) {
 	}
 	row.LastReadAt = &now
 	common.DB.Model(&models.MeasureResult{}).Where("mkey = ?", row.Key).Update("last_read_at", now)
+}
+
+// lineAdmit admits whoever's turn it is on any line (hold its lock).
+func lineAdmit(c *gin.Context, s models.ServiceCatalog) {
+	if isFleetLine(s) {
+		fleetLineAdmit(c.Request.Context(), s)
+		return
+	}
+	serviceAdmit(c, s)
 }

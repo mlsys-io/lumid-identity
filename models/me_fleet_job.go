@@ -33,6 +33,20 @@ type MeFleetJob struct {
 	Status   string `gorm:"column:status;size:16" json:"status"`
 	Terminal bool   `gorm:"column:terminal" json:"terminal"`
 
+	// The Fleet GPU line (2026-12-10, services Phase 5): a GPU job at a site
+	// with a line waits here, as status "queued", until it is its turn.
+	// LineService names the line ("fleet-gpu.office"); LineID is the
+	// provisional native id ("line-<32 hex>") the caller was given, kept
+	// after the job is submitted so that id still finds it. AdmittedAt is
+	// when it took a slot; Request is what it submits then (cleared once
+	// submitted); LineReason says why it waits, or why it ended without
+	// starting.
+	LineService string     `gorm:"column:line_service;size:64;index" json:"-"`
+	LineID      string     `gorm:"column:line_id;size:48;index" json:"-"`
+	AdmittedAt  *time.Time `gorm:"column:admitted_at" json:"-"`
+	Request     string     `gorm:"column:request;type:mediumtext" json:"-"`
+	LineReason  string     `gorm:"column:line_reason;size:300" json:"-"`
+
 	CreatedAt time.Time `gorm:"column:created_at;autoCreateTime;index:ix_fleetjob_user,priority:2" json:"created_at"`
 	UpdatedAt time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
 }

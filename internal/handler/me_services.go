@@ -38,6 +38,9 @@ func serviceLineWords(l lineInfo) string {
 		}
 		return l.Title + " is paused by its owner"
 	case "your_quota":
+		if strings.HasPrefix(l.Service, fleetLineIDPrefix) {
+			return fmt.Sprintf("waiting for your earlier GPU job to finish (#%d in line for %s)", l.Position, l.Title)
+		}
 		return fmt.Sprintf("waiting for your earlier %s run to finish (#%d in line)", l.Title, l.Position)
 	}
 	w := fmt.Sprintf("#%d in line for %s", l.Position, l.Title)
@@ -89,6 +92,13 @@ func serviceSetup(s models.ServiceCatalog) any {
 
 func serviceUsedToday(id, sub string) int64 {
 	var n int64
+	if strings.HasPrefix(id, fleetLineIDPrefix) {
+		// Jobs that joined the line in the last 24 h, except ones cancelled before they started.
+		common.DB.Model(&models.MeFleetJob{}).
+			Where("line_service = ? AND user_sub = ? AND created_at > ? AND NOT (status = ? AND admitted_at IS NULL)",
+				id, sub, time.Now().Add(-24*time.Hour), "canceled").Count(&n)
+		return n
+	}
 	common.DB.Model(&models.MeasureResult{}).
 		Where("service = ? AND executor_sub = ? AND claimed_at > ? AND status <> ? AND cancelled_by = ''",
 			id, sub, time.Now().Add(-24*time.Hour), "not_measured").Count(&n)
@@ -98,7 +108,7 @@ func serviceUsedToday(id, sub string) int64 {
 // serviceView: one service as the list and the detail show it to `sub`.
 func serviceView(s models.ServiceCatalog, sub string, rows []models.MeasureResult) gin.H {
 	item := gin.H{"id": s.ID, "tier": s.Tier, "title": s.Title, "about": s.About}
-	if s.Tier != "app" {
+	if !hasLine(s) {
 		return item
 	}
 	busy, waiting, youRunning, youWaiting := 0, 0, 0, 0
@@ -166,9 +176,13 @@ func MeServices(c *gin.Context) {
 	}
 	apps, platform := []gin.H{}, []gin.H{}
 	for _, s := range serviceCatalog() {
-		if s.Tier == "app" {
-			apps = append(apps, serviceView(s, sub, serviceActiveRows(s.ID)))
-		} else {
+		switch {
+		case s.Tier == "app":
+			apps = append(apps, serviceView(s, sub, activeRowsFor(s)))
+		case hasLine(s):
+			// A platform service with a line (Fleet GPUs per site).
+			platform = append(platform, serviceView(s, sub, activeRowsFor(s)))
+		default:
 			platform = append(platform, serviceView(s, sub, nil))
 		}
 	}
@@ -177,6 +191,9 @@ func MeServices(c *gin.Context) {
 
 // requestLabels: the newest labels `sub` asked for `key` under.
 func requestLabels(sub, key string) (app, workflow, runID string) {
+	if fleetLineKeyRe.MatchString(key) {
+		return fleetLineLabels(key)
+	}
 	var r models.MeasureRequest
 	if common.DB.Where("user_sub = ? AND mkey = ?", sub, key).Order("id DESC").First(&r).Error == nil {
 		if a, wf, ok := runOf(r.RunID); ok {
@@ -211,9 +228,9 @@ func MeServiceDetail(c *gin.Context) {
 		fail(c, http.StatusNotFound, 1404, "no such service")
 		return
 	}
-	rows := serviceActiveRows(s.ID)
+	rows := activeRowsFor(s)
 	item := serviceView(s, sub, rows)
-	if s.Tier != "app" {
+	if !hasLine(s) {
 		ok(c, "", item)
 		return
 	}
@@ -304,6 +321,9 @@ func MeServicesMine(c *gin.Context) {
 		}
 		items = append(items, e)
 	}
+	if runID == "" {
+		items = append(items, fleetMineItems(sub, app)...)
+	}
 	ok(c, "", gin.H{"items": items})
 }
 
@@ -317,8 +337,12 @@ func MeServicesCancel(c *gin.Context) {
 	var b struct {
 		Key string `json:"key"`
 	}
-	if c.ShouldBindJSON(&b) != nil || !measureKeyRe.MatchString(b.Key) {
+	if c.ShouldBindJSON(&b) != nil || !(measureKeyRe.MatchString(b.Key) || fleetLineKeyRe.MatchString(b.Key)) {
 		fail(c, http.StatusBadRequest, 1400, "key is required")
+		return
+	}
+	if fleetLineKeyRe.MatchString(b.Key) {
+		serviceCancelFleet(c, sub, b.Key)
 		return
 	}
 	var row models.MeasureResult
@@ -406,7 +430,7 @@ func MePatchService(c *gin.Context) {
 		fail(c, http.StatusNotFound, 1404, "no such service")
 		return
 	}
-	if s.Tier != "app" {
+	if !hasLine(s) {
 		fail(c, http.StatusBadRequest, 1400, s.Title+" is a Lumid platform service; its limits are set where it runs")
 		return
 	}
@@ -445,8 +469,8 @@ func MePatchService(c *gin.Context) {
 	serviceCatalogCache.drop()
 	s, _ = serviceByID(s.ID)
 	// More room, or resumed: whoever's turn it is starts now.
-	withServiceLock(s.ID, 2, func() { serviceAdmit(c, s) })
-	ok(c, "", serviceView(s, sub, serviceActiveRows(s.ID)))
+	withServiceLock(s.ID, 2, func() { lineAdmit(c, s) })
+	ok(c, "", serviceView(s, sub, activeRowsFor(s)))
 }
 
 // servicePatch validates a change (pure): the columns to update, or why not.
@@ -508,4 +532,64 @@ func servicePatch(s models.ServiceCatalog, capacity, running, daily, line *int, 
 // escapeLike: s as a literal inside a MySQL LIKE pattern.
 func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// serviceCancelFleet: POST /me/services/cancel for a Fleet GPU line item.
+// Its owner or the operator may cancel it: a waiting one simply ends, a
+// started one is cancelled at the compute service.
+func serviceCancelFleet(c *gin.Context, sub, key string) {
+	row, found := fleetLineRowByKey(key)
+	if !found {
+		fail(c, http.StatusNotFound, 1404, "no such item in a service line")
+		return
+	}
+	s, _ := serviceByID(row.LineService)
+	if row.UserSub != sub && !serviceCanManage(sub, s) {
+		fail(c, http.StatusForbidden, 1403, "only the person who asked for it or the operator can cancel it")
+		return
+	}
+	words, done := fleetLineCancel(c.Request.Context(), &row, sub)
+	if !done {
+		fail(c, http.StatusConflict, 1409, words)
+		return
+	}
+	ok(c, "", gin.H{"key": key, "status": row.Status, "words": words})
+}
+
+// fleetMineItems: `sub`'s jobs in the Fleet GPU lines, as /me/services/mine
+// lists them (study = app; no run id).
+func fleetMineItems(sub, app string) []gin.H {
+	q := common.DB.Where("user_sub = ? AND line_service <> '' AND terminal = ? AND (admitted_at IS NOT NULL OR native_id = line_id)",
+		sub, false)
+	if app != "" {
+		q = q.Where("study = ?", app)
+	}
+	var rows []models.MeFleetJob
+	q.Order("created_at, id").Limit(100).Find(&rows)
+	items := []gin.H{}
+	for _, r := range rows {
+		info := fleetLineInfo(r)
+		if info == nil {
+			continue
+		}
+		key := fleetLineKey(r)
+		a, wf, _ := fleetLineLabels(key)
+		status := "queued"
+		if info.Admitted {
+			status = "running"
+		}
+		e := gin.H{"key": key, "service": info.Service, "title": info.Title, "status": status,
+			"app": a, "workflow": wf, "run_id": "", "line": info,
+			"job_id":     fleetJobID{Site: r.Site, Kind: r.Kind, Native: r.LineID}.String(),
+			"arrived_at": r.CreatedAt.UTC().Format(time.RFC3339)}
+		if !info.Admitted {
+			words := serviceLineWords(*info)
+			if r.LineReason != "" && info.Held != "paused" {
+				words += " · " + r.LineReason
+			}
+			e["words"] = words
+		}
+		items = append(items, e)
+	}
+	return items
 }

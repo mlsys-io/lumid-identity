@@ -99,6 +99,9 @@ func parseFleetJobID(s string) (fleetJobID, bool) {
 		return fleetJobID{}, false
 	}
 	id := fleetJobID{Site: parts[0], Kind: parts[1], Native: parts[2]}
+	if (id.Kind == fleetKindFM || id.Kind == fleetKindLL) && fleetLineNativeRe.MatchString(id.Native) {
+		return id, true // a job in the Fleet GPU line (fleet_line.go)
+	}
 	switch id.Kind {
 	case fleetKindFM:
 		return id, fleetNativeFM.MatchString(id.Native)
@@ -361,49 +364,17 @@ func MeFleetJobRun(c *gin.Context) {
 		return
 	}
 
-	call := fleetCall{method: http.MethodPost, bearer: bearer}
-	base := fleetSiteBase(kind, site)
-	if kind == fleetKindFM {
-		call.contentType = "text/plain"
-		call.body = []byte(b.Workflow)
-		call.url = base + "/api/v1/workflows"
-		if b.DryRun {
-			call.url += "/validate"
-		}
-	} else {
-		// Lumilake requires non-empty inputs keyed by the workflow's declared
-		// inputs (422 "inputs is required" otherwise), and a workflow carries
-		// defaults in its own top-level `inputs:` block — which is what the
-		// SDK's optimize_workflow falls back to as well. A caller's inputs win.
-		inputs := fleetInputsFor(b.Inputs, b.Workflow)
-		// Fleet workers are offline: a `fetch:https://…` row is fetched here
-		// and the step gets the text (me_fleet_fetch.go).
-		inputs, err = fleetResolveFetches(c.Request.Context(), inputs, b.DryRun)
-		if err != nil {
-			fail(c, http.StatusUnprocessableEntity, 1422, err.Error())
+	if !b.DryRun {
+		// A GPU job at a site with a line waits its turn there (fleet_line.go).
+		if svc, lined := fleetLineFor(site, format, b); lined {
+			fleetLineEnqueue(c, sub, svc, b, site, format, kind)
 			return
 		}
-		item := map[string]any{"workflow": b.Workflow, "inputs": inputs}
-		if !b.DryRun {
-			loc := b.OutputLocation
-			if loc == nil {
-				loc = map[string]any{"type": "s3", "prefix": fleetRunOutputPrefix(sub, time.Now(), fleetNonce())}
-			}
-			item["output_location"] = loc
-		}
-		req := map[string]any{"data": []any{item}}
-		if b.Hardware != nil {
-			// REQUEST level, never inside data[]: the server accepts it there
-			// and silently ignores it (see optimize_workflow in the SDK).
-			req["hardware"] = b.Hardware
-		}
-		call.body, _ = json.Marshal(req)
-		call.contentType = "application/json"
-		call.headers = map[string]string{"Workflow-Format": "yaml"}
-		call.url = base + "/api/v1/jobs"
-		if b.DryRun {
-			call.url += "/preview"
-		}
+	}
+	call, perr, pcode := fleetPrepareCall(c.Request.Context(), sub, b, site, kind, bearer)
+	if perr != "" {
+		fail(c, pcode, 1400+pcode%100, perr)
+		return
 	}
 	body, code := fleetDo(c.Request.Context(), call)
 	if code < 200 || code >= 300 {
@@ -450,6 +421,56 @@ func MeFleetJobRun(c *gin.Context) {
 	c.JSON(http.StatusAccepted, gin.H{"ret_code": 0, "message": "", "data": fleetJobView(row)})
 }
 
+// fleetPrepareCall builds the submit (or dry-run) request for a fleet job, as
+// MeFleetJobRun sends it and as the Fleet GPU line sends it when the job's
+// turn comes. A refusal is (call, words, http status).
+func fleetPrepareCall(ctx context.Context, sub string, b fleetRunBody, site, kind, bearer string) (fleetCall, string, int) {
+	call := fleetCall{method: http.MethodPost, bearer: bearer}
+	base := fleetSiteBase(kind, site)
+	if kind == fleetKindFM {
+		call.contentType = "text/plain"
+		call.body = []byte(b.Workflow)
+		call.url = base + "/api/v1/workflows"
+		if b.DryRun {
+			call.url += "/validate"
+		}
+	} else {
+		// Lumilake requires non-empty inputs keyed by the workflow's declared
+		// inputs (422 "inputs is required" otherwise), and a workflow carries
+		// defaults in its own top-level `inputs:` block — which is what the
+		// SDK's optimize_workflow falls back to as well. A caller's inputs win.
+		inputs := fleetInputsFor(b.Inputs, b.Workflow)
+		// Fleet workers are offline: a `fetch:https://…` row is fetched here
+		// and the step gets the text (me_fleet_fetch.go).
+		inputs, err := fleetResolveFetches(ctx, inputs, b.DryRun)
+		if err != nil {
+			return fleetCall{}, err.Error(), http.StatusUnprocessableEntity
+		}
+		item := map[string]any{"workflow": b.Workflow, "inputs": inputs}
+		if !b.DryRun {
+			loc := b.OutputLocation
+			if loc == nil {
+				loc = map[string]any{"type": "s3", "prefix": fleetRunOutputPrefix(sub, time.Now(), fleetNonce())}
+			}
+			item["output_location"] = loc
+		}
+		req := map[string]any{"data": []any{item}}
+		if b.Hardware != nil {
+			// REQUEST level, never inside data[]: the server accepts it there
+			// and silently ignores it (see optimize_workflow in the SDK).
+			req["hardware"] = b.Hardware
+		}
+		call.body, _ = json.Marshal(req)
+		call.contentType = "application/json"
+		call.headers = map[string]string{"Workflow-Format": "yaml"}
+		call.url = base + "/api/v1/jobs"
+		if b.DryRun {
+			call.url += "/preview"
+		}
+	}
+	return call, "", 0
+}
+
 // fleetClip bounds a string to a column size, with no ellipsis appended.
 // fleetOutputPrefix is a Lumilake job's default output location for one user.
 // The deployed server accepts only s3/db outputs, and authorizes an S3 prefix by
@@ -493,6 +514,7 @@ func fleetJobView(r models.MeFleetJob) gin.H {
 	if r.Study != "" || r.Experiment != "" {
 		out["labels"] = gin.H{"study": r.Study, "experiment": r.Experiment}
 	}
+	fleetLineWaitingView(out, r)
 	return out
 }
 
@@ -563,7 +585,7 @@ func fleetRefreshRows(ctx context.Context, sub string, rows []models.MeFleetJob)
 	now := time.Now()
 	var idx []int
 	for i := range rows {
-		if !rows[i].Terminal && now.Sub(rows[i].UpdatedAt) >= fleetListRefreshAfter {
+		if !rows[i].Terminal && !fleetUnsubmitted(rows[i]) && now.Sub(rows[i].UpdatedAt) >= fleetListRefreshAfter {
 			idx = append(idx, i)
 			if len(idx) == fleetListRefreshMax {
 				break
@@ -635,7 +657,19 @@ func fleetOwnedJob(c *gin.Context) (fleetJobID, *models.MeFleetJob, bool) {
 		return fleetJobID{}, nil, false
 	}
 	var row models.MeFleetJob
-	err := common.DB.Where("site = ? AND kind = ? AND native_id = ?", id.Site, id.Kind, id.Native).
+	var err error
+	if fleetLineNativeRe.MatchString(id.Native) {
+		// The provisional id of a job in the Fleet GPU line; once it starts,
+		// the same id reaches the started job.
+		err = common.DB.Where("site = ? AND kind = ? AND line_id = ?", id.Site, id.Kind, id.Native).First(&row).Error
+		if err == nil && row.UserSub == sub {
+			id.Native = row.NativeID
+			return id, &row, true
+		}
+		fail(c, http.StatusNotFound, 1404, "no such job for this user")
+		return fleetJobID{}, nil, false
+	}
+	err = common.DB.Where("site = ? AND kind = ? AND native_id = ?", id.Site, id.Kind, id.Native).
 		First(&row).Error
 	if err == nil && row.UserSub == sub {
 		return id, &row, true
@@ -653,6 +687,21 @@ func fleetOwnedJob(c *gin.Context) (fleetJobID, *models.MeFleetJob, bool) {
 func MeFleetJobGet(c *gin.Context) {
 	id, row, owned := fleetOwnedJob(c)
 	if !owned {
+		return
+	}
+	if row != nil && fleetUnsubmitted(*row) {
+		// In the Fleet GPU line: nothing upstream to read yet.
+		if c.DefaultQuery("view", "status") == "status" {
+			ok(c, "", fleetJobView(*row))
+			return
+		}
+		why := "it hasn't started yet"
+		if info := fleetLineInfo(*row); info != nil {
+			why += ": " + serviceLineWords(*info)
+		} else if row.LineReason != "" {
+			why = "it never started: " + row.LineReason
+		}
+		fail(c, http.StatusConflict, 1409, why)
 		return
 	}
 	sub, _ := currentUserID(c)
@@ -856,6 +905,10 @@ func fleetStatusView(c *gin.Context, id fleetJobID, row *models.MeFleetJob, bear
 	}
 	if row != nil {
 		out["format"] = row.Format
+		if row.LineID != "" {
+			// Started from the Fleet GPU line: the id it was given while it waited.
+			out["line_id"] = fleetJobID{Site: row.Site, Kind: row.Kind, Native: row.LineID}.String()
+		}
 		if row.Status != status || row.Terminal != terminal {
 			common.DB.Model(row).Updates(map[string]any{"status": status, "terminal": terminal})
 		}
@@ -1144,6 +1197,16 @@ func MeFleetJobCancel(c *gin.Context) {
 		return
 	}
 	sub, _ := currentUserID(c)
+	if row != nil && fleetUnsubmitted(*row) {
+		words, done := fleetLineCancel(c.Request.Context(), row, sub)
+		if !done {
+			fail(c, http.StatusConflict, 1409, words)
+			return
+		}
+		ok(c, "", gin.H{"id": fleetJobID{Site: row.Site, Kind: row.Kind, Native: row.LineID}.String(),
+			"cancelled": true, "words": words})
+		return
+	}
 	bearer, err := fleetWriteBearer(sub, id.Kind)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, 1503, err.Error())

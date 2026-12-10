@@ -22,10 +22,10 @@ func MeServicesQueue(c *gin.Context) {
 	}
 	items := []gin.H{}
 	for _, s := range serviceCatalog() {
-		if s.Tier != "app" {
+		if !hasLine(s) {
 			continue
 		}
-		rows := serviceActiveRows(s.ID)
+		rows := activeRowsFor(s)
 		if len(rows) == 0 {
 			continue
 		}

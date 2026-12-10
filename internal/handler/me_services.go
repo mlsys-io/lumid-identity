@@ -265,7 +265,13 @@ func MeServicesMine(c *gin.Context) {
 			"app": a, "workflow": wf, "run_id": rid, "line": line,
 			"arrived_at": row.ClaimedAt.UTC().Format(time.RFC3339)}
 		if !line.Admitted {
-			e["words"] = serviceLineWords(*line)
+			// The same words a measure read gives: the line, then why it is
+			// held, e.g. "#2 in line · waiting for your earlier backtest".
+			words := serviceLineWords(*line)
+			if row.HeldReason != "" && line.Held != "paused" {
+				words += " · " + row.HeldReason
+			}
+			e["words"] = words
 		}
 		items = append(items, e)
 	}

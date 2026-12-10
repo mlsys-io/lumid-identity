@@ -199,6 +199,17 @@ func TestSandboxLinePassesOverAPersonAtTheirOwnLimit(t *testing.T) {
 	if b1["status"] != "running" || f.posts != 2 {
 		t.Fatalf("B behind A's held item = %v (submits %d)", b1, f.posts)
 	}
+	// A's own list says why A2 waits (the in-app place in line reads it).
+	_, mine := measureCall(t, "GET", "/api/v1/me/services/mine", "", a)
+	held := ""
+	for _, it := range mine["items"].([]any) {
+		if m := it.(map[string]any); m["key"] == a2["key"] {
+			held, _ = m["words"].(string)
+		}
+	}
+	if !strings.Contains(held, "1 of 1 in use") {
+		t.Fatalf("A2's words in /me/services/mine = %q, want the held reason", held)
+	}
 	f.state = "DONE"
 	measureCall(t, "GET", "/api/v1/me/measure/"+a1["key"].(string), "", a)
 	f.state = "PENDING"

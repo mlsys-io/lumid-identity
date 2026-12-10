@@ -418,7 +418,7 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 	if v, has := e["setup"]; has && v != nil {
 		st := asMap(v)
 		if st == nil {
-			return m, fmt.Errorf("module %s: setup is a mapping of its inputs' default values", id)
+			return m, fmt.Errorf("module %s: setup is a mapping of the service's inputs", id)
 		}
 		m.Setup = st
 	}
@@ -531,11 +531,11 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 func parseExecutorModule(e map[string]any, m appModule) (appModule, error) {
 	id := m.ID
 	if !isOfferableExecutor(m.Executor) {
-		return m, fmt.Errorf("module %s: executor %q is not one Lumid runs (%s)", id, m.Executor,
-			strings.Join(offerableExecutors, ", "))
+		return m, fmt.Errorf("module %s: executor is one of %s, not %q", id,
+			strings.Join(offerableExecutors, ", "), m.Executor)
 	}
 	if m.Image != "" || m.Run != "" {
-		return m, fmt.Errorf("module %s: an executor service has no image or run (%s runs it)", id, m.Executor)
+		return m, fmt.Errorf("module %s: a service on an executor has no image or run (lum.id runs %s)", id, m.Executor)
 	}
 	base := measureRegistry[m.Executor]
 	if raw, has := e["inputs"]; has && raw != nil {

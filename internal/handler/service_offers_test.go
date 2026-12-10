@@ -21,7 +21,7 @@ func TestExecutorModuleEntries(t *testing.T) {
 		t.Fatalf("parsed = %+v %v", m, err)
 	}
 	for words, e := range map[string]map[string]any{
-		"not one Lumid runs":       {"id": "x", "executor": "rm-rf"},
+		"executor is one of":       {"id": "x", "executor": "rm-rf"},
 		"no image or run":          {"id": "x", "executor": "lqt-backtest", "image": "a@sha256:" + strings.Repeat("0", 64)},
 		"setup.colour is not":      {"id": "x", "executor": "lqt-backtest", "setup": map[string]any{"colour": 1}},
 		"takes no input":           {"id": "x", "executor": "mlsys-sandbox", "inputs": map[string]any{"prompt": "?"}},

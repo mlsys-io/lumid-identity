@@ -118,6 +118,15 @@ func serviceView(s models.ServiceCatalog, sub string, rows []models.MeasureResul
 	}
 	item["owner_app"] = s.OwnerApp
 	item["executor"] = s.Executor
+	// The names its measurements go by (an old instrument name, a public
+	// module "<owner>/<alias>"), so a client can match a service it shows.
+	aliases := []string{}
+	for _, a := range strings.Split(s.Aliases, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			aliases = append(aliases, a)
+		}
+	}
+	item["aliases"] = aliases
 	item["capacity"], item["busy"], item["waiting"] = s.Capacity, busy, waiting
 	item["paused"] = s.Paused
 	if s.Paused && s.PausedReason != "" {

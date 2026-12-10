@@ -192,6 +192,22 @@ func TestComposeCycleDetailWithEvents(t *testing.T) {
 		t.Errorf("empty disk steps not filled: %#v", got["steps"])
 	}
 
+	// Kept with Keep: the dir holds only promoted.json. The mark stays, and the
+	// steps that ran are added from the events (both step shapes).
+	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []cycleStep{{StepID: "promoted", OK: true}}}, true, "", jobs, evs)
+	if s, _ := got["steps"].([]any); len(s) != 3 || stepIDOf(s[0]) != "promoted" || stepIDOf(s[1]) != "observe" {
+		t.Errorf("a kept run lost its steps: %#v", got["steps"])
+	}
+	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []any{map[string]any{"step_id": "discarded"}}}, true, "", jobs, evs)
+	if s, _ := got["steps"].([]any); len(s) != 3 || got["steps_source"] != "run_store" {
+		t.Errorf("a discarded run lost its steps: %#v", got["steps"])
+	}
+	// A mark beside real steps: untouched.
+	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []cycleStep{{StepID: "promoted"}, {StepID: "engine_command"}}}, true, "", jobs, evs)
+	if s, ok := got["steps"].([]cycleStep); !ok || len(s) != 2 {
+		t.Errorf("real steps beside a mark were changed: %#v", got["steps"])
+	}
+
 	// Scheduler said "no such dir" but the store recorded the run: served.
 	got = composeCycleDetail("app", "loop", "ts", nil, false, "", jobs, evs)
 	if got == nil || got["source"] != "run_store" {

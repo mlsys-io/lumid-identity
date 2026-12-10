@@ -55,10 +55,11 @@ var (
 	fleetLineKeyRe    = regexp.MustCompile(`^fleet-[0-9a-f]{32}$`)
 )
 
-// hasLine: a service whose work waits in a line (the app services and the
-// Fleet GPU lines). The other platform services keep their own systems.
+// hasLine: a service whose work waits in a line (the app services, the Fleet
+// GPU lines and the GPU sandbox lines). The other platform services keep
+// their own systems.
 func hasLine(s models.ServiceCatalog) bool {
-	return s.Tier == "app" || s.Executor == fleetLineExecutor
+	return s.Tier == "app" || s.Executor == fleetLineExecutor || s.Executor == sandboxLineExecutor
 }
 
 func isFleetLine(s models.ServiceCatalog) bool { return s.Executor == fleetLineExecutor }
@@ -220,6 +221,9 @@ func fleetLineAsMeasure(s models.ServiceCatalog) []models.MeasureResult {
 func activeRowsFor(s models.ServiceCatalog) []models.MeasureResult {
 	if isFleetLine(s) {
 		return fleetLineAsMeasure(s)
+	}
+	if isSandboxLine(s) {
+		return sandboxLineAsMeasure(s)
 	}
 	return serviceActiveRows(s.ID)
 }

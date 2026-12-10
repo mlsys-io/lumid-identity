@@ -106,6 +106,15 @@ var serviceSeeds = []models.ServiceCatalog{
 	{ID: "fleet-gpu.home", Tier: "platform", Title: "Fleet GPUs · home", Executor: fleetLineExecutor,
 		About:        "GPU jobs at the home site (FlowMesh and Lumilake). Your running quota first, then first come, first served.",
 		DefaultSetup: `{}`, Capacity: 5, PerUserRunning: 2, PerUserLine: 10},
+	// GPU sandboxes (Phase 5 step 2): whole-GPU sandboxes at office and home,
+	// asked for by sandbox-control (sandbox_line.go). The capacity is a ceiling
+	// the operator may lower; the site's free cards decide too.
+	{ID: "sandbox-gpu.office", Tier: "platform", Title: "GPU sandboxes · office", Executor: sandboxLineExecutor,
+		About:        "Whole-GPU sandboxes at the office site. Your running quota first, then first come, first served; keep the create open to keep your place.",
+		DefaultSetup: `{}`, Capacity: 16, PerUserRunning: 2, PerUserLine: 2},
+	{ID: "sandbox-gpu.home", Tier: "platform", Title: "GPU sandboxes · home", Executor: sandboxLineExecutor,
+		About:        "Whole-GPU sandboxes at the home site. Your running quota first, then first come, first served; keep the create open to keep your place.",
+		DefaultSetup: `{}`, Capacity: 8, PerUserRunning: 2, PerUserLine: 2},
 	{ID: "fleet", Tier: "platform", Title: "Fleet", Executor: "fleet",
 		About: "GPU and CPU jobs and GPU sandboxes at the office, home and NUS sites. Its own queue per site."},
 	{ID: "data-warehouse", Tier: "platform", Title: "Data Warehouse", Executor: "data",
@@ -402,8 +411,8 @@ func lineRowsOf(rows []models.MeasureResult) []lineRow {
 // serviceMedianSeconds: how long the service's recent measurements took once
 // admitted (the last serviceETASamples that succeeded).
 func serviceMedianSeconds(id string) *float64 {
-	if strings.HasPrefix(id, fleetLineIDPrefix) {
-		return nil // a fleet job's duration is its own; no estimate is honest
+	if strings.HasPrefix(id, fleetLineIDPrefix) || strings.HasPrefix(id, sandboxLineIDPrefix) {
+		return nil // a fleet job's or a sandbox's duration is its own; no estimate is honest
 	}
 	var rows []models.MeasureResult
 	common.DB.Select("admitted_at, settled_at").
@@ -784,6 +793,9 @@ func lineAdmit(c *gin.Context, s models.ServiceCatalog) {
 	if isFleetLine(s) {
 		fleetLineAdmit(c.Request.Context(), s)
 		return
+	}
+	if isSandboxLine(s) {
+		return // its creates are admitted when they ask again
 	}
 	serviceAdmit(c, s)
 }

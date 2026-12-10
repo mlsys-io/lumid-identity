@@ -41,6 +41,9 @@ func serviceLineWords(l lineInfo) string {
 		if strings.HasPrefix(l.Service, fleetLineIDPrefix) {
 			return fmt.Sprintf("waiting for your earlier GPU job to finish (#%d in line for %s)", l.Position, l.Title)
 		}
+		if strings.HasPrefix(l.Service, sandboxLineIDPrefix) {
+			return fmt.Sprintf("waiting until one of your GPU sandboxes is deleted (#%d in line for %s)", l.Position, l.Title)
+		}
 		return fmt.Sprintf("waiting for your earlier %s run to finish (#%d in line)", l.Title, l.Position)
 	}
 	w := fmt.Sprintf("#%d in line for %s", l.Position, l.Title)
@@ -141,7 +144,11 @@ func serviceView(s models.ServiceCatalog, sub string, rows []models.MeasureResul
 		}
 	}
 	item["aliases"] = aliases
-	item["capacity"], item["busy"], item["waiting"] = s.Capacity, busy, waiting
+	capacity := s.Capacity
+	if isSandboxLine(s) {
+		capacity = sandboxSupply(s).Capacity // no more than the site's GPUs
+	}
+	item["capacity"], item["busy"], item["waiting"] = capacity, busy, waiting
 	item["paused"] = s.Paused
 	if s.Paused && s.PausedReason != "" {
 		item["paused_reason"] = s.PausedReason
@@ -193,6 +200,9 @@ func MeServices(c *gin.Context) {
 func requestLabels(sub, key string) (app, workflow, runID string) {
 	if fleetLineKeyRe.MatchString(key) {
 		return fleetLineLabels(key)
+	}
+	if sandboxLineKeyRe.MatchString(key) {
+		return sandboxLineLabels(sub, key)
 	}
 	var r models.MeasureRequest
 	if common.DB.Where("user_sub = ? AND mkey = ?", sub, key).Order("id DESC").First(&r).Error == nil {
@@ -323,6 +333,9 @@ func MeServicesMine(c *gin.Context) {
 	}
 	if runID == "" {
 		items = append(items, fleetMineItems(sub, app)...)
+		if app == "" {
+			items = append(items, sandboxMineItems(sub)...)
+		}
 	}
 	ok(c, "", gin.H{"items": items})
 }
@@ -337,8 +350,13 @@ func MeServicesCancel(c *gin.Context) {
 	var b struct {
 		Key string `json:"key"`
 	}
-	if c.ShouldBindJSON(&b) != nil || !(measureKeyRe.MatchString(b.Key) || fleetLineKeyRe.MatchString(b.Key)) {
+	if c.ShouldBindJSON(&b) != nil ||
+		!(measureKeyRe.MatchString(b.Key) || fleetLineKeyRe.MatchString(b.Key) || sandboxLineKeyRe.MatchString(b.Key)) {
 		fail(c, http.StatusBadRequest, 1400, "key is required")
+		return
+	}
+	if sandboxLineKeyRe.MatchString(b.Key) {
+		serviceCancelSandbox(c, sub, b.Key)
 		return
 	}
 	if fleetLineKeyRe.MatchString(b.Key) {

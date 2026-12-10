@@ -33,6 +33,8 @@ var AllTables = []interface{}{
 	&MeAppRun{},
 	&MeComputeJobClaim{},
 	&MeFleetJob{},
+	&SandboxLineTicket{},
+	&SandboxLineSite{},
 	&MeasureResult{},
 	&MeasureRequest{},
 	&ServiceCatalog{},

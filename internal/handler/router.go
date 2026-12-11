@@ -296,6 +296,9 @@ func Register(r *gin.Engine) {
 			me.GET("/services", MeServices)
 			me.GET("/services/detail", MeServiceDetail)
 			me.GET("/services/mine", MeServicesMine)
+			// A run's measurements and their job logs: the run page, during and after the run (2026-12-11).
+			me.GET("/runs/measurements", MeRunMeasurements)
+			me.GET("/runs/measurements/logs", MeRunMeasurementLogs)
 			me.GET("/services/queue", MeServicesQueue)
 			me.GET("/marketplace/services", MeMarketplaceServices)
 			me.POST("/services/cancel", MeServicesCancel)

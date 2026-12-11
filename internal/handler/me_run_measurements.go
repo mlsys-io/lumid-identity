@@ -1,0 +1,232 @@
+package handler
+
+// A run's measurements, and the log of one (2026-12-11, operator on the run page: "is there a way to view
+// running details (during and after the run)" → "it must be as detailed as possible. see what
+// logs/results/resource usage can be shown").
+//
+//	GET /me/runs/measurements?run_id=scheduled:<app>:<workflow>:<ts>
+//	GET /me/runs/measurements?app=&workflow=&ts=<ts>      (a run still in flight)
+//	GET /me/runs/measurements/logs?key=<measurement>&limit=
+//
+// Every measurement a run asked for carries the run's id (LumidOS sets LUMID_RUN_ID =
+// scheduled:<app>:<workflow>:<cycle dir>), so this is the one live view of a running run's service
+// steps: each appears as it is asked for, then admitted, then settled, with what it used.
+//
+// A run pressed in Studio is listed (identity's in-flight row) under the moment it was pressed, a
+// second or two before the scheduler names its cycle dir — so the in-flight form takes the pressed
+// ts and answers the run of that workflow whose own ts is the nearest at or after it (within
+// runMatchWindow).
+//
+// The log is the measurement's FlowMesh job log, read with the executor's credential (the job runs
+// as the service's owner), for anyone who asked for that measurement. Entries are cut down to
+// time, level, source and message: no owner or node ids.
+
+import (
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"lumid_identity/internal/common"
+	"lumid_identity/models"
+
+	"github.com/gin-gonic/gin"
+)
+
+// runMatchWindow: how far after the pressed moment a run's own ts may be.
+const runMatchWindow = 10 * time.Minute
+
+// runTS parses a cycle dir id ("20261211T074643Z").
+func runTS(ts string) (time.Time, bool) {
+	t, err := time.Parse("20060102T150405Z", ts)
+	return t, err == nil
+}
+
+// nearestRunID: among run ids of one workflow, the one whose ts is the nearest at or after `pressed`
+// (within runMatchWindow); "" when none.
+func nearestRunID(runIDs []string, pressed time.Time) string {
+	best, bestAt := "", time.Time{}
+	for _, id := range runIDs {
+		parts := strings.SplitN(id, ":", 4)
+		if len(parts) != 4 {
+			continue
+		}
+		at, valid := runTS(parts[3])
+		if !valid || at.Before(pressed) || at.Sub(pressed) > runMatchWindow {
+			continue
+		}
+		if best == "" || at.Before(bestAt) {
+			best, bestAt = id, at
+		}
+	}
+	return best
+}
+
+// runLogKeep: the fields of a FlowMesh log event a run page shows.
+var runLogKeep = []string{"ts", "level", "logger", "message", "stream", "type", "task_id", "source"}
+
+// trimRunLog cuts FlowMesh's {entries:[{cursor, event:{…}}], next_cursor, prev_cursor} (or the
+// archived form of it) down to [{cursor, ts, level, logger, message, …}], in the order given
+// (oldest first, as FlowMesh and the archive both answer).
+func trimRunLog(raw any) []gin.H {
+	var m map[string]any
+	if b, err := json.Marshal(raw); err == nil {
+		_ = json.Unmarshal(b, &m)
+	}
+	entries, _ := m["entries"].([]any)
+	out := make([]gin.H, 0, len(entries))
+	for _, e := range entries {
+		em, _ := e.(map[string]any)
+		ev, _ := em["event"].(map[string]any)
+		if ev == nil {
+			continue
+		}
+		row := gin.H{"cursor": em["cursor"]}
+		for _, k := range runLogKeep {
+			if v, found := ev[k]; found && v != nil && v != "" {
+				row[k] = v
+			}
+		}
+		out = append(out, row)
+	}
+	return out
+}
+
+func timeOrNil(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// measurementRow: one of a run's measurements, in the run page's terms.
+func measurementRow(req models.MeasureRequest, row models.MeasureResult) gin.H {
+	e := gin.H{"key": row.Key, "instrument": row.Instrument, "version": row.Version, "service": row.Service,
+		"status": row.Status, "outcome": req.Outcome, "asked_at": req.CreatedAt.UTC().Format(time.RFC3339),
+		"admitted_at": timeOrNil(row.AdmittedAt), "settled_at": timeOrNil(row.SettledAt),
+		"gpu_s": row.GPUS, "cpu_s": row.CPUS, "gpu_type": row.GPUType, "metered": row.Metered,
+		"cost_usd": row.CostUSD, "tokens_in": row.TokensIn, "tokens_out": row.TokensOut}
+	if row.Error != "" {
+		e["error"] = row.Error
+	}
+	if s, found := serviceByID(row.Service); found {
+		e["title"] = s.Title
+	}
+	if line := serviceLineFor(&row); line != nil && !line.Admitted {
+		words := serviceLineWords(*line)
+		if row.HeldReason != "" && line.Held != "paused" {
+			words += " · " + row.HeldReason
+		}
+		e["words"] = words
+	}
+	if id, valid := parseFleetJobID(row.ExecutorRef); valid {
+		e["job_site"] = id.Site
+		e["has_log"] = id.Kind == fleetKindFM
+	}
+	return e
+}
+
+// MeRunMeasurements: GET /me/runs/measurements — a run's measurements, oldest first.
+func MeRunMeasurements(c *gin.Context) {
+	sub, authed := currentUserID(c)
+	if !authed {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	runID := strings.TrimSpace(c.Query("run_id"))
+	if runID == "" {
+		app, wf, ts := c.Query("app"), c.Query("workflow"), c.Query("ts")
+		pressed, valid := runTS(ts)
+		if !slugRe.MatchString(app) || !slugRe.MatchString(wf) || !valid {
+			fail(c, http.StatusBadRequest, 1400, "give run_id, or app, workflow and ts")
+			return
+		}
+		runID = "scheduled:" + app + ":" + wf + ":" + ts
+		var n int64
+		common.DB.Model(&models.MeasureRequest{}).Where("user_sub = ? AND run_id = ?", sub, runID).Count(&n)
+		if n == 0 {
+			var ids []string
+			common.DB.Model(&models.MeasureRequest{}).Distinct("run_id").
+				Where("user_sub = ? AND run_id LIKE ? AND created_at >= ?", sub,
+					"scheduled:"+escapeLike(app)+":"+escapeLike(wf)+":%", pressed.Add(-time.Minute)).
+				Limit(50).Pluck("run_id", &ids)
+			if near := nearestRunID(ids, pressed); near != "" {
+				runID = near
+			}
+		}
+	} else if _, _, valid := runOf(runID); !valid {
+		fail(c, http.StatusBadRequest, 1400, "run_id must be scheduled:<app>:<workflow>:<ts>")
+		return
+	}
+	var reqs []models.MeasureRequest
+	common.DB.Where("user_sub = ? AND run_id = ?", sub, runID).Order("id").Limit(200).Find(&reqs)
+	items := []gin.H{}
+	seen := map[string]bool{}
+	for _, r := range reqs {
+		if seen[r.Key] {
+			continue
+		}
+		seen[r.Key] = true
+		var row models.MeasureResult
+		if common.DB.First(&row, "mkey = ?", r.Key).Error != nil {
+			continue
+		}
+		items = append(items, measurementRow(r, row))
+	}
+	ok(c, "", gin.H{"run_id": runID, "items": items})
+}
+
+// MeRunMeasurementLogs: GET /me/runs/measurements/logs?key=&limit= — the FlowMesh job log of a
+// measurement the caller asked for.
+func MeRunMeasurementLogs(c *gin.Context) {
+	sub, authed := currentUserID(c)
+	if !authed {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	key := strings.TrimSpace(c.Query("key"))
+	var n int64
+	common.DB.Model(&models.MeasureRequest{}).Where("user_sub = ? AND mkey = ?", sub, key).Count(&n)
+	if key == "" || n == 0 {
+		fail(c, http.StatusNotFound, 1404, "no such measurement of yours")
+		return
+	}
+	var row models.MeasureResult
+	if common.DB.First(&row, "mkey = ?", key).Error != nil {
+		fail(c, http.StatusNotFound, 1404, "no such measurement of yours")
+		return
+	}
+	id, valid := parseFleetJobID(row.ExecutorRef)
+	if !valid || id.Kind != fleetKindFM {
+		fail(c, http.StatusConflict, 1409, "this measurement has no job log (it was answered without a fleet job)")
+		return
+	}
+	bearer, err := fleetReadBearer(row.ExecutorSub, id.Kind)
+	if err != nil {
+		fail(c, http.StatusServiceUnavailable, 1503, err.Error())
+		return
+	}
+	limit := 300
+	if v, err := strconv.Atoi(c.Query("limit")); err == nil && v > 0 {
+		limit = min(v, 1000)
+	}
+	url := fleetSiteBase(id.Kind, id.Site) + "/api/v1/workflows/" + id.Native + "/logs?limit=" + strconv.Itoa(limit)
+	b, code := fleetDo(c.Request.Context(), fleetCall{method: http.MethodGet, url: url, bearer: bearer})
+	var raw any
+	archived := false
+	if code == http.StatusNotFound {
+		if a, found := fleetArchivedLogs(c, id, bearer, limit); found {
+			raw, archived = map[string]any(a), true
+		}
+	}
+	if raw == nil {
+		if code < 200 || code >= 300 {
+			failUpstream(c, code, b)
+			return
+		}
+		raw = fleetJSON(b)
+	}
+	ok(c, "", gin.H{"key": key, "site": id.Site, "status": row.Status, "archived": archived,
+		"terminal": row.Status != "queued" && row.Status != "running", "entries": trimRunLog(raw)})
+}

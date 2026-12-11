@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 
@@ -40,6 +41,30 @@ func TestCleanProgressSteps(t *testing.T) {
 	}
 	if n := len(cleanProgressSteps(many)); n != runProgressMaxSteps {
 		t.Fatalf("kept %d, want %d", n, runProgressMaxSteps)
+	}
+}
+
+// A running step's progress inside it is kept, cleaned; junk is dropped.
+func TestCleanProgressStepsKeepsStepProgress(t *testing.T) {
+	out := cleanProgressSteps([]map[string]any{
+		{"id": "a", "status": "running", "progress": map[string]any{
+			"done": 12.0, "total": 40.0, "unit": strings.Repeat("u", 50),
+			"text": strings.Repeat("·", 200), "at": 1765440000.5, "secret": "x"}},
+		{"id": "b", "status": "running", "progress": map[string]any{"done": -1.0, "unit": "x"}},
+		{"id": "c", "status": "running", "progress": "12 of 40"},
+	})
+	p, ok := out[0]["progress"].(map[string]any)
+	if !ok || p["done"] != 12.0 || p["total"] != 40.0 || p["at"] != 1765440000.5 || p["secret"] != nil {
+		t.Fatalf("progress = %v", out[0]["progress"])
+	}
+	if len(p["unit"].(string)) != 24 || !utf8.ValidString(p["text"].(string)) || len(p["text"].(string)) > 300 {
+		t.Fatalf("unit/text not clipped cleanly: %q %q", p["unit"], p["text"])
+	}
+	if _, has := out[1]["progress"]; has {
+		t.Fatalf("negative done + bare unit kept: %v", out[1])
+	}
+	if _, has := out[2]["progress"]; has {
+		t.Fatalf("non-object progress kept: %v", out[2])
 	}
 }
 

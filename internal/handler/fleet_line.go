@@ -319,7 +319,7 @@ func fleetLineSubmit(ctx context.Context, row *models.MeFleetJob) bool {
 		fleetLineEnd(row, "failed", "its request could not be read back; run it again")
 		return false
 	}
-	bearer, err := fleetWriteBearer(row.UserSub, req.Kind)
+	bearer, err := fleetSubmitBearer(row.UserSub, req.Kind, len(req.Body.LumidBinding) > 0)
 	if err != nil {
 		fleetLineEnd(row, "failed", "could not act for its owner: "+err.Error())
 		return false

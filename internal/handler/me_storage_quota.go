@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	storageQuotaMinGB = 1
-	storageQuotaMaxGB = 10000
+	// 0.001 GB ≈ 1 MiB: low enough to cap a test account under its real use.
+	storageQuotaMinGB = 0.001
+	storageQuotaMaxGB = 10000.0
 	bytesPerGB        = int64(1) << 30 // the default is 20 × 1024 MiB: GB here are GiB
 )
 
@@ -113,7 +114,7 @@ func AdminStorageQuotaPatch(c *gin.Context) {
 		}
 	}
 	if gb != 0 && (gb < storageQuotaMinGB || gb > storageQuotaMaxGB) {
-		fail(c, http.StatusBadRequest, 1400, fmt.Sprintf("gb must be %d to %d (or null / 0 for the default)",
+		fail(c, http.StatusBadRequest, 1400, fmt.Sprintf("gb must be %g to %g (or null / 0 for the default)",
 			storageQuotaMinGB, storageQuotaMaxGB))
 		return
 	}

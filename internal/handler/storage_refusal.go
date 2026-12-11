@@ -52,13 +52,22 @@ func storageVerdict(used, quota int64, measured bool, asOf time.Time, now time.T
 	if age >= storageFreshFor || used < quota {
 		return false, ""
 	}
-	return true, "Not started: your apps use " + storageGB(used) + " of " + storageGB(quota) + " GB (measured " +
+	return true, "Not started: your apps use " + storageOf(used, quota) + " (measured " +
 		storageAgo(age) + "). Empty trash or remove old runs in an app's Manage."
 }
 
-// storageGB: bytes as GB with one decimal, "20" rather than "20.0".
-func storageGB(b int64) string {
-	s := strconv.FormatFloat(float64(b)/float64(bytesPerGB), 'f', 1, 64)
+// storageOf: "21.3 of 20 GB"; in MB when the quota is under 1 GB ("7.2 of 7 MB").
+func storageOf(used, quota int64) string {
+	unit, name := bytesPerGB, "GB"
+	if quota < bytesPerGB {
+		unit, name = int64(1)<<20, "MB"
+	}
+	return storageIn(used, unit) + " of " + storageIn(quota, unit) + " " + name
+}
+
+// storageIn: bytes in a unit with one decimal, "20" rather than "20.0".
+func storageIn(b, unit int64) string {
+	s := strconv.FormatFloat(float64(b)/float64(unit), 'f', 1, 64)
 	return strings.TrimSuffix(s, ".0")
 }
 

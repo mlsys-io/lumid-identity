@@ -316,8 +316,13 @@ type fleetRunBody struct {
 	// App keys the default output prefix (fleet-jobs/<sub>/<app>/…) and the row.
 	App string `json:"app"`
 	// LumidJob: the lum.id/data hub job this fleet job runs for, when the hub
-	// sends it (services batch 2). Kept on the row and echoed, never sent upstream.
+	// sends it (services batch 2). Kept on the row and echoed.
 	LumidJob string `json:"lumid_job"`
+	// LumidBinding: the runtime's own `lumid_job` binding object, which scopes
+	// the job's data reads to that hub job. Accepted only from a hub (it holds
+	// the bridge secret, fleet_bind.go); then sent upstream as `lumid_job`,
+	// with a credential carrying the bind scope.
+	LumidBinding json.RawMessage `json:"lumid_binding,omitempty"`
 }
 
 // MeFleetJobRun — POST /me/fleet/jobs.
@@ -360,6 +365,10 @@ func MeFleetJobRun(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid lumid_job "+strconv.Quote(b.LumidJob))
 		return
 	}
+	if words, code := fleetBindingFromHub(c, &b); words != "" {
+		fail(c, code, 1400+code%100, words)
+		return
+	}
 	format := strings.ToLower(strings.TrimSpace(b.Format))
 	if format == "" || format == "auto" {
 		format = detectFleetFormat(b.Workflow)
@@ -375,7 +384,7 @@ func MeFleetJobRun(c *gin.Context) {
 		return
 	}
 	kind := fleetKindOf(format)
-	bearer, err := fleetWriteBearer(sub, kind)
+	bearer, err := fleetSubmitBearer(sub, kind, len(b.LumidBinding) > 0)
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, 1503, err.Error())
 		return
@@ -450,6 +459,12 @@ func fleetPrepareCall(ctx context.Context, sub string, b fleetRunBody, site, kin
 	if kind == fleetKindFM {
 		call.contentType = "text/plain"
 		call.body = []byte(b.Workflow)
+		if len(b.LumidBinding) > 0 && !b.DryRun {
+			// FlowMesh's JSON submit carries the binding beside the YAML,
+			// exactly as a hub's direct submit does.
+			call.contentType = "application/json"
+			call.body, _ = json.Marshal(map[string]any{"yaml": b.Workflow, "lumid_job": b.LumidBinding})
+		}
 		call.url = base + "/api/v1/workflows"
 		if b.DryRun {
 			call.url += "/validate"
@@ -479,6 +494,9 @@ func fleetPrepareCall(ctx context.Context, sub string, b fleetRunBody, site, kin
 			// REQUEST level, never inside data[]: the server accepts it there
 			// and silently ignores it (see optimize_workflow in the SDK).
 			req["hardware"] = b.Hardware
+		}
+		if len(b.LumidBinding) > 0 && !b.DryRun {
+			req["lumid_job"] = b.LumidBinding
 		}
 		call.body, _ = json.Marshal(req)
 		call.contentType = "application/json"

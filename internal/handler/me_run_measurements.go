@@ -145,12 +145,14 @@ func MeRunMeasurements(c *gin.Context) {
 		runID = "scheduled:" + app + ":" + wf + ":" + ts
 		var n int64
 		common.DB.Model(&models.MeasureRequest{}).Where("user_sub = ? AND run_id = ?", sub, runID).Count(&n)
-		if n == 0 {
+		if n == 0 && runProgressOf(c.Request.Context(), sub, runID) == nil {
 			var ids []string
 			common.DB.Model(&models.MeasureRequest{}).Distinct("run_id").
 				Where("user_sub = ? AND run_id LIKE ? AND created_at >= ?", sub,
 					"scheduled:"+escapeLike(app)+":"+escapeLike(wf)+":%", pressed.Add(-time.Minute)).
 				Limit(50).Pluck("run_id", &ids)
+			// A run the runner reports steps for is found even before it asks for a measurement.
+			ids = append(ids, runProgressRunIDs(c.Request.Context(), sub, app, wf)...)
 			if near := nearestRunID(ids, pressed); near != "" {
 				runID = near
 			}
@@ -174,7 +176,14 @@ func MeRunMeasurements(c *gin.Context) {
 		}
 		items = append(items, measurementRow(r, row))
 	}
-	ok(c, "", gin.H{"run_id": runID, "items": items})
+	out := gin.H{"run_id": runID, "items": items}
+	// The run's steps as they go (LumidOS pushes them; see run_progress.go).
+	if p := runProgressOf(c.Request.Context(), sub, runID); p != nil {
+		out["steps"] = p["steps"]
+		out["current"] = p["current"]
+		out["steps_at"] = p["at"]
+	}
+	ok(c, "", out)
 }
 
 // MeRunMeasurementLogs: GET /me/runs/measurements/logs?key=&limit= — the FlowMesh job log of a

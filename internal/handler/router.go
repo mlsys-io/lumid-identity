@@ -687,6 +687,8 @@ func Register(r *gin.Engine) {
 			// here so the Studio trajectory/experiments surfaces (which can't
 			// read the scheduler PVC) can reconstruct run history. App-agnostic.
 			runInternal.POST("/app-runs", InternalAppRunRecord)
+			// A run's steps as they go (LumidOS run_progress.py); the newest snapshot per run, in Redis.
+			runInternal.POST("/app-run-progress", InternalAppRunProgress)
 			// Experiment state, same reason as app-runs: the ledger is on the
 			// scheduler volume and identity mounts none.
 			runInternal.POST("/app-experiments", InternalAppExperimentRecord)

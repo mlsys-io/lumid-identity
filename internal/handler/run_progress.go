@@ -15,9 +15,11 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"lumid_identity/internal/common"
 
@@ -73,6 +75,9 @@ func cleanProgressSteps(in []map[string]any) []map[string]any {
 				row[k] = clipStr(v, 300)
 			}
 		}
+		if p := cleanStepProgress(s["progress"]); p != nil {
+			row["progress"] = p
+		}
 		if m, ok := s["metrics"].(map[string]any); ok {
 			nums := map[string]any{}
 			for k, v := range m {
@@ -89,9 +94,42 @@ func cleanProgressSteps(in []map[string]any) []map[string]any {
 	return out
 }
 
+// cleanStepProgress keeps a running step's progress inside it ({done, total,
+// unit, text, at}): non-negative numbers, a unit of at most 24 chars, a text of
+// at most 300. Nil when nothing usable is left.
+func cleanStepProgress(v any) map[string]any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	out := map[string]any{}
+	if f, ok := m["done"].(float64); ok && f >= 0 && !math.IsInf(f, 0) {
+		out["done"] = f
+	}
+	if f, ok := m["total"].(float64); ok && f > 0 && !math.IsInf(f, 0) {
+		out["total"] = f
+	}
+	if u, ok := m["unit"].(string); ok && u != "" && len(out) > 0 {
+		out["unit"] = clipStr(u, 24)
+	}
+	if t, ok := m["text"].(string); ok && t != "" {
+		out["text"] = clipStr(t, 300)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	if f, ok := m["at"].(float64); ok && f > 0 {
+		out["at"] = f
+	}
+	return out
+}
+
 func clipStr(s string, n int) string {
 	if len(s) <= n {
 		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) { // never cut a "·" in half
+		n--
 	}
 	return s[:n]
 }

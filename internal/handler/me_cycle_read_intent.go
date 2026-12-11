@@ -111,6 +111,11 @@ func cycleFilesViaScheduler(ctx context.Context, userID, app, loop, ts string, t
 	res := cycleReadResult{files: cycleFiles{}}
 	res.running, _ = data["running"].(bool)
 	res.resolvedTs, _ = data["resolved_ts"].(string)
+	if !acceptResolvedCycle(ts, res.resolvedTs, res.running, func() bool {
+		return runStoreHasRun(userID, app, loop, ts)
+	}) {
+		return cycleReadResult{}, errCycleNotOnScheduler
+	}
 	if fm, ok := data["files"].(map[string]any); ok {
 		for name, v := range fm {
 			if s, ok := v.(string); ok && safeSeg(name) {
@@ -182,6 +187,39 @@ func cycleDetailResolved(ctx context.Context, userID, app, loop, ts string) (dat
 		}
 	}
 	return nil, false, unavailableReason(resolveAppDir(userID, app), "per-step cycle detail")
+}
+
+// acceptResolvedCycle: may the scheduler's dir `resolved` answer for the run
+// id `ts`? The picker maps an id with no dir of its own to the newest dir that
+// started up to 6 h before it. That is right for a run-store id (stamped when
+// the run REPORTS, at its end) and for a moment inside a run still going, but
+// for any other id it served the latest run's files under an id that names no
+// run. So a different dir is accepted only when it is still running or the id
+// is in the caller's run store; otherwise the id is not found.
+func acceptResolvedCycle(ts, resolved string, running bool, inRunStore func() bool) bool {
+	if resolved == "" || resolved == ts || running {
+		return true
+	}
+	return inRunStore()
+}
+
+// runStoreHasRun: the caller's run store has a run of app/loop that reported
+// at ts.
+func runStoreHasRun(userID, app, loop, ts string) bool {
+	if common.DB == nil {
+		return false
+	}
+	t, err := time.Parse("20060102T150405Z", ts)
+	if err != nil {
+		return false
+	}
+	var n int64
+	if common.DB.Model(&models.MeAppRun{}).
+		Where("user_sub = ? AND app IN ? AND `loop` = ? AND run_ts = ?", userID, appAliases(app), loop, t.Unix()).
+		Limit(1).Count(&n).Error != nil {
+		return false
+	}
+	return n > 0
 }
 
 // cycleStartHint is when the run named by a run-store id STARTED, as unix

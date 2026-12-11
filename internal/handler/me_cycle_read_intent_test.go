@@ -234,3 +234,38 @@ func TestCycleDetailSendsTheRunStartAndSurfacesTheDir(t *testing.T) {
 		t.Fatalf("start_hint = %v, want run_ts - duration_s", p["start_hint"])
 	}
 }
+
+func TestAcceptResolvedCycleOnlyForTheRunItNames(t *testing.T) {
+	yes := func() bool { return true }
+	no := func() bool { return false }
+	for _, c := range []struct {
+		name     string
+		resolved string
+		running  bool
+		inStore  func() bool
+		want     bool
+	}{
+		{"exact dir", "20260928T094237Z", false, no, true},
+		{"no resolved_ts (older scheduler)", "", false, no, true},
+		{"run-store id names that run", "20260928T094205Z", false, yes, true},
+		{"a moment inside a run still going", "20260928T094205Z", true, no, true},
+		{"unknown id: the latest finished run", "20260928T094205Z", false, no, false},
+	} {
+		if got := acceptResolvedCycle("20260928T094237Z", c.resolved, c.running, c.inStore); got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// An id no run reported at must not come back as the newest run before it.
+func TestCycleDetailUnknownIdIsNotFound(t *testing.T) {
+	db := setupStaleReadsDB(t)
+	resetCycleReadCache()
+	installFor(t, db, "user-U", "u-app")
+	fakePicker(t, db, "user-U", cycleReadAction, "done", cycleReadEnvelope(t, map[string]any{
+		"ok": true, "exists": true, "resolved_ts": "20260928T094205Z",
+		"files": map[string]any{"cycle.json": `{"ok": true}`}}))
+	if d, found, why := cycleDetailResolved(context.Background(), "user-U", "u-app", "harvest", "20260928T120000Z"); found || why != "" {
+		t.Fatalf("found=%v why=%q detail=%v", found, why, d)
+	}
+}

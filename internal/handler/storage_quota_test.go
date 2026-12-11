@@ -52,6 +52,10 @@ func TestStorageVerdict(t *testing.T) {
 	if _, w := storageVerdict(quota, quota, true, now.Add(-17*time.Minute), now); !strings.Contains(w, "20 of 20 GB (measured 17 min ago)") {
 		t.Errorf("minutes words = %q", w)
 	}
+	// A quota under 1 GB (a capped test account) is said in MB.
+	if _, w := storageVerdict(7542120, 7516192, true, now.Add(-time.Hour), now); !strings.Contains(w, "use 7.2 of 7.2 MB (measured 1 h ago)") {
+		t.Errorf("MB words = %q", w)
+	}
 	if _, w := storageVerdict(quota, quota, true, now.Add(-10*time.Second), now); !strings.Contains(w, "(measured just now)") {
 		t.Errorf("just-now words = %q", w)
 	}
@@ -153,7 +157,7 @@ func TestStorageQuotaPerPerson(t *testing.T) {
 	}
 
 	for name, body := range map[string]string{
-		"too small":  `{"email":"` + email + `","gb":0.5}`,
+		"too small":  `{"email":"` + email + `","gb":0.0005}`,
 		"too big":    `{"email":"` + email + `","gb":10001}`,
 		"negative":   `{"email":"` + email + `","gb":-3}`,
 		"not number": `{"email":"` + email + `","gb":"lots"}`,
@@ -162,6 +166,11 @@ func TestStorageQuotaPerPerson(t *testing.T) {
 		if code, _, _ := e.call(t, "PATCH", "/api/v1/admin/storage-quota", body, e.adminTok); code != 400 {
 			t.Errorf("%s = %d, want 400", name, code)
 		}
+	}
+	// A test account can be capped under 1 GB (0.001 GB ≈ 1 MiB is the floor).
+	if code, got, _ := e.call(t, "PATCH", "/api/v1/admin/storage-quota", `{"email":"`+email+`","gb":0.007}`, e.adminTok); code != 200 ||
+		got["quota_bytes"] != float64(7516192) {
+		t.Errorf("small quota = %d %v", code, got)
 	}
 	if code, _, _ := e.call(t, "PATCH", "/api/v1/admin/storage-quota", `{"email":"nobody-here@example.com","gb":5}`, e.adminTok); code != 404 {
 		t.Errorf("unknown person = %d", code)

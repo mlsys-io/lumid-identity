@@ -29,8 +29,8 @@ func TestSocUsageUpsertAndSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseTestDBOnCleanup(t, db)
-	db.Migrator().DropTable(&models.SocKeyUsage{})
-	if err := db.AutoMigrate(&models.SocKeyUsage{}, &models.TokenLifetime{}); err != nil {
+	db.Migrator().DropTable(&models.SocKeyUsage{}, &models.SocUsageError{})
+	if err := db.AutoMigrate(&models.SocKeyUsage{}, &models.SocUsageError{}, &models.TokenLifetime{}); err != nil {
 		t.Fatal(err)
 	}
 	common.DB = db
@@ -44,6 +44,7 @@ func TestSocUsageUpsertAndSummary(t *testing.T) {
 		b, _ := json.Marshal(map[string]interface{}{"rows": []map[string]interface{}{{
 			"key_id": 5, "model": "deepseek-v4.1-flash", "minute": minute,
 			"requests": 2, "streams": 2, "in_tokens": 100, "out_tokens": out, "gen_ms": gen, "ttft_ms": 400,
+			"errors": 3, "error_reasons": map[string]int{"HTTP 503: public model dispatch queue is full": 2, "HTTP 429: Per-API key queue is full.": 1},
 		}}})
 		w := httptest.NewRecorder()
 		r.ServeHTTP(w, httptest.NewRequest("POST", "/u", bytes.NewReader(b)))
@@ -74,6 +75,11 @@ func TestSocUsageUpsertAndSummary(t *testing.T) {
 	s := resp.Data.Summary[0]
 	if s.StreamTPS != 60 || s.AggOutTPS != 4 || s.AvgTTFTMs != 200 {
 		t.Fatalf("tps math: %+v", s)
+	}
+	// Two replicas' reasons for the same (model, minute) sum, most frequent first.
+	want := []socErrorReason{{"HTTP 503: public model dispatch queue is full", 4}, {"HTTP 429: Per-API key queue is full.", 2}}
+	if s.Errors != 6 || len(s.ErrorReasons) != 2 || s.ErrorReasons[0] != want[0] || s.ErrorReasons[1] != want[1] {
+		t.Fatalf("error reasons: errors=%d %+v", s.Errors, s.ErrorReasons)
 	}
 	if len(resp.Data.Today) != 1 || resp.Data.Today[0].OutTokens != 1200 {
 		t.Fatalf("today: %+v", resp.Data.Today)

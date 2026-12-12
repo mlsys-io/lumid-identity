@@ -165,6 +165,8 @@ func MeRunMeasurements(c *gin.Context) {
 	common.DB.Where("user_sub = ? AND run_id = ?", sub, runID).Order("id").Limit(200).Find(&reqs)
 	items := []gin.H{}
 	seen := map[string]bool{}
+	admin := isAdminRole(currentUserRole(c))
+	placed := 0 // at most a few FlowMesh reads per call
 	for _, r := range reqs {
 		if seen[r.Key] {
 			continue
@@ -174,7 +176,14 @@ func MeRunMeasurements(c *gin.Context) {
 		if common.DB.First(&row, "mkey = ?", r.Key).Error != nil {
 			continue
 		}
-		items = append(items, measurementRow(r, row))
+		e := measurementRow(r, row)
+		if placed < 3 {
+			if p := runningPlacement(c, row, admin); p != nil {
+				e["placement"] = p
+				placed++
+			}
+		}
+		items = append(items, e)
 	}
 	out := gin.H{"run_id": runID, "items": items}
 	// The run's steps as they go (LumidOS pushes them; see run_progress.go).

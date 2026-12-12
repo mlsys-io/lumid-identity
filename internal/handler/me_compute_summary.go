@@ -202,43 +202,53 @@ func computeFederatorURL() string {
 	return computeFederatorDefault
 }
 
-// fetchComputeSummary does the one upstream read: resolve the principal,
-// mint its read-only bridge bearer, list the federated workers, aggregate.
-func fetchComputeSummary(ctx context.Context) (ComputeSummary, error) {
+// fetchFleetWorkersBody does the one upstream read: resolve the principal, mint
+// its read-only bridge bearer, list the federated workers. Shared with the run
+// placement (me_run_placement.go), which keeps its own narrow decode.
+func fetchFleetWorkersBody(ctx context.Context) ([]byte, error) {
 	email := strings.TrimSpace(os.Getenv(computeSummaryAsEnv))
 	if email == "" {
 		email = computeSummaryAsDefault
 	}
 	u, err := computeSummaryUser(email)
 	if err != nil || u.ID == "" {
-		return ComputeSummary{}, fmt.Errorf("compute summary principal %q not found", email)
+		return nil, fmt.Errorf("compute summary principal %q not found", email)
 	}
 	if u.Status == "suspended" {
-		return ComputeSummary{}, fmt.Errorf("compute summary principal %q is suspended", email)
+		return nil, fmt.Errorf("compute summary principal %q is suspended", email)
 	}
 	bearer, _, _, err := common.IssueBridgeJWT(u.ID, u.Email, u.Role, "flowmesh", computeSummaryScopes, 2*time.Minute)
 	if err != nil {
-		return ComputeSummary{}, fmt.Errorf("mint flowmesh bearer: %w", err)
+		return nil, fmt.Errorf("mint flowmesh bearer: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, computeUpstreamTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, computeFederatorURL()+"/api/v1/workers?shape=full", nil)
 	if err != nil {
-		return ComputeSummary{}, err
+		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Accept", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return ComputeSummary{}, fmt.Errorf("federator unreachable: %w", err)
+		return nil, fmt.Errorf("federator unreachable: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, computeMaxBody))
 	if err != nil {
-		return ComputeSummary{}, fmt.Errorf("federator read: %w", err)
+		return nil, fmt.Errorf("federator read: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return ComputeSummary{}, fmt.Errorf("federator HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("federator HTTP %d", resp.StatusCode)
+	}
+	return body, nil
+}
+
+// fetchComputeSummary lists the federated workers and aggregates them.
+func fetchComputeSummary(ctx context.Context) (ComputeSummary, error) {
+	body, err := fetchFleetWorkersBody(ctx)
+	if err != nil {
+		return ComputeSummary{}, err
 	}
 	// ?shape=full is {items, sites}. A bare array means the path fell through
 	// to a non-federated passthrough (one host only); counts are still counts,

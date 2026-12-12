@@ -1061,6 +1061,8 @@ type fleetTask struct {
 	Name   string
 	Status string
 	Error  string
+	// The FlowMesh worker it was given (me_run_placement reads it; never sent on as is).
+	Worker string
 }
 
 // fleetErrorMax bounds a step's failure text: a traceback is useful, a
@@ -1083,6 +1085,7 @@ func fleetTaskListing(c *gin.Context, base, workflowID, bearer string) map[strin
 		Status    string  `json:"status"`
 		Error     *string `json:"error"`
 		LastError *string `json:"last_error"`
+		Worker    *string `json:"assigned_worker"`
 		Task      struct {
 			Metadata struct {
 				Name string `json:"name"`
@@ -1107,7 +1110,11 @@ func fleetTaskListing(c *gin.Context, base, workflowID, bearer string) map[strin
 		if len(msg) > fleetErrorMax {
 			msg = msg[:fleetErrorMax] + "…"
 		}
-		out[t.TaskID] = fleetTask{Name: name, Status: t.Status, Error: msg}
+		worker := ""
+		if t.Worker != nil {
+			worker = *t.Worker
+		}
+		out[t.TaskID] = fleetTask{Name: name, Status: t.Status, Error: msg, Worker: worker}
 	}
 	return out
 }

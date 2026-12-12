@@ -1,8 +1,12 @@
 package handler
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/gin-gonic/gin"
 
 	"lumid_identity/models"
 )
@@ -50,5 +54,18 @@ func TestAFinishedRunReplacesItsInFlightRow(t *testing.T) {
 func TestLikePrefixEscapesWildcards(t *testing.T) {
 	if got := likePrefix(`my_app:w%1:`); got != `my\_app:w\%1:%` {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// The rail's Running box asks this; without a bearer it is refused, never an
+// empty list that would read as "nothing running".
+func TestRunsInFlightNeedsAUser(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest("GET", "/api/v1/me/runs/in-flight?app=a", nil)
+	MeRunsInFlight(c)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("code %d", w.Code)
 	}
 }

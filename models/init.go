@@ -68,6 +68,7 @@ var AllTables = []interface{}{
 	&ClaudePoolMember{},
 	&SocAPIKey{},
 	&SocKeyUsage{},
+	&SocUsageError{},
 	&ModelUsageMinute{},
 	&TokenLifetime{},
 	&RunCredential{},

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,9 @@ func InternalSocKeyUsage(c *gin.Context) {
 			GenMs     int64  `json:"gen_ms"`
 			TTFTMs    int64  `json:"ttft_ms"`
 			Estimated int    `json:"estimated"`
+			// Failed requests by cause (claude-proxy socErrReason); absent from
+			// older proxies.
+			ErrorReasons map[string]int `json:"error_reasons"`
 		} `json:"rows"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
@@ -48,9 +52,18 @@ func InternalSocKeyUsage(c *gin.Context) {
 		return
 	}
 	rows := make([]models.SocKeyUsage, 0, len(body.Rows))
+	// One (model, minute, reason) row per cause; key ids are not kept for errors.
+	errAgg := map[models.SocUsageError]int{}
 	for _, r := range body.Rows {
 		if r.Model == "" || r.Minute <= 0 || len(r.Model) > 64 {
 			continue
+		}
+		for reason, n := range r.ErrorReasons {
+			if n <= 0 {
+				continue
+			}
+			reason = clipReason(reason)
+			errAgg[models.SocUsageError{Model: r.Model, Minute: time.Unix(r.Minute/60*60, 0).UTC(), Reason: reason}] += n
 		}
 		rows = append(rows, models.SocKeyUsage{
 			KeyID: r.KeyID, Model: r.Model, Minute: time.Unix(r.Minute/60*60, 0).UTC(),
@@ -78,6 +91,16 @@ func InternalSocKeyUsage(c *gin.Context) {
 		}}).Create(&rows).Error; err != nil {
 			return err
 		}
+		if len(errAgg) > 0 {
+			errRows := make([]models.SocUsageError, 0, len(errAgg))
+			for k, n := range errAgg {
+				k.Count = n
+				errRows = append(errRows, k)
+			}
+			if err := tx.Clauses(clause.OnConflict{DoUpdates: clause.Set{add("count")}}).Create(&errRows).Error; err != nil {
+				return err
+			}
+		}
 		return addLifetime(tx, deltas)
 	})
 	if err != nil {
@@ -87,6 +110,7 @@ func InternalSocKeyUsage(c *gin.Context) {
 	if time.Since(socUsageLastPrune) > time.Hour {
 		socUsageLastPrune = time.Now()
 		common.DB.Where("minute < ?", time.Now().Add(-socUsageRetention)).Delete(&models.SocKeyUsage{})
+		common.DB.Where("minute < ?", time.Now().Add(-socUsageRetention)).Delete(&models.SocUsageError{})
 	}
 	ok(c, "ok", gin.H{"stored": len(rows)})
 }
@@ -113,6 +137,26 @@ type socUsageSummary struct {
 	StreamTPS    float64 `json:"stream_tps"`  // output tokens / generation seconds (per-stream decode)
 	AvgTTFTMs    float64 `json:"avg_ttft_ms"`
 	WindowMinute int     `json:"window_minutes"`
+	// ErrorReasons breaks Errors down by cause over the same window, most
+	// frequent first. Empty for errors recorded by proxies that predate it.
+	ErrorReasons []socErrorReason `json:"error_reasons,omitempty"`
+}
+
+type socErrorReason struct {
+	Reason string `json:"reason"`
+	Count  int    `json:"count"`
+}
+
+// clipReason bounds a reason to the column width (160) on a rune boundary.
+func clipReason(r string) string {
+	r = strings.TrimSpace(r)
+	if r == "" {
+		return "unknown"
+	}
+	if rs := []rune(r); len(rs) > 160 {
+		r = string(rs[:159]) + "…"
+	}
+	return r
 }
 
 type socKeyToday struct {
@@ -148,6 +192,7 @@ func AdminSocKeysUsage(c *gin.Context) {
 	}
 
 	summary := summarizeUsage(series, now)
+	attachErrorReasons(summary, now)
 
 	var today []socKeyToday
 	common.DB.Model(&models.SocKeyUsage{}).
@@ -236,6 +281,42 @@ func fetchSocRelayExits(url string) []socRelayExit {
 
 // summarizeUsage: per-model tiles over the last 5 complete minutes (the current
 // minute is still being filled by the proxies' 60 s flush, so it is excluded).
+// attachErrorReasons fills summary[i].ErrorReasons from soc_usage_errors over
+// the summary's window (the last 5 complete minutes, as in summarizeUsage).
+// Best effort: a failed query leaves the counts without a breakdown.
+func attachErrorReasons(summary []socUsageSummary, now time.Time) {
+	if len(summary) == 0 {
+		return
+	}
+	winEnd := now.Truncate(time.Minute)
+	winStart := winEnd.Add(-5 * time.Minute)
+	var rows []struct {
+		Model  string
+		Reason string
+		Count  int
+	}
+	if err := common.DB.Model(&models.SocUsageError{}).
+		Select("model, reason, SUM(count) count").
+		Where("minute >= ? AND minute < ?", winStart, winEnd).
+		Group("model, reason").Scan(&rows).Error; err != nil {
+		return
+	}
+	by := map[string][]socErrorReason{}
+	for _, r := range rows {
+		by[r.Model] = append(by[r.Model], socErrorReason{Reason: r.Reason, Count: r.Count})
+	}
+	for i := range summary {
+		rs := by[summary[i].Model]
+		sort.Slice(rs, func(a, b int) bool {
+			if rs[a].Count != rs[b].Count {
+				return rs[a].Count > rs[b].Count
+			}
+			return rs[a].Reason < rs[b].Reason
+		})
+		summary[i].ErrorReasons = rs
+	}
+}
+
 func summarizeUsage(series []socUsagePoint, now time.Time) []socUsageSummary {
 	// Summary over the last 5 complete-ish minutes (the current minute is
 	// still being filled by the proxies' 60s flush, so it is excluded).

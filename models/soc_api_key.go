@@ -49,6 +49,17 @@ type SocKeyUsage struct {
 	Estimated int       `json:"estimated"`
 }
 
+// SocUsageError — why SoC relay requests failed, per (model, minute, reason),
+// summed across claude-proxy replicas on upsert. Reason is the proxy's short
+// label ("HTTP 503: public model dispatch queue is full"). Backs the hover on
+// the "N err" figure of the lum.id/code SoC throughput table.
+type SocUsageError struct {
+	Model  string    `gorm:"type:varchar(64);primaryKey"  json:"model"`
+	Minute time.Time `gorm:"primaryKey;index"             json:"minute"`
+	Reason string    `gorm:"type:varchar(160);primaryKey" json:"reason"`
+	Count  int       `json:"count"`
+}
+
 // ModelUsageMinute — per-minute serving metrics per (source, model), summed
 // across claude-proxy replicas. source "claude" = the Anthropic account pool
 // (lum.id/code Throughput). SoC traffic keeps its own per-key table above.

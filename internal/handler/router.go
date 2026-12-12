@@ -298,6 +298,8 @@ func Register(r *gin.Engine) {
 			me.GET("/services/mine", MeServicesMine)
 			// A run's measurements and their job logs: the run page, during and after the run (2026-12-11).
 			me.GET("/runs/measurements", MeRunMeasurements)
+			// Pressed runs not finished yet: the chat rail's Running box (the feed has a run only at its end).
+			me.GET("/runs/in-flight", MeRunsInFlight)
 			me.GET("/runs/measurements/logs", MeRunMeasurementLogs)
 			me.GET("/services/queue", MeServicesQueue)
 			me.GET("/marketplace/services", MeMarketplaceServices)

@@ -13,8 +13,11 @@ package handler
 
 import (
 	"encoding/json"
+	"net/http"
 	"strings"
 	"time"
+
+	"github.com/gin-gonic/gin"
 
 	"lumid_identity/internal/common"
 	"lumid_identity/models"
@@ -139,4 +142,28 @@ func inFlightWorkflows(userSub string, now time.Time) map[string]bool {
 		}
 	}
 	return out
+}
+
+// MeRunsInFlight — GET /api/v1/me/runs/in-flight[?app=] (2026-12-12).
+//
+// Operator: "the running job box not appearing" after pressing Run. /me/runs
+// (and its stream) list a run only once the run store has it, at the END; a
+// run that takes seconds was never "running" there, and a long one only showed
+// on its workflow's own Runs list (/me/cycles?loop=, which adds these rows).
+// The chat rail's Running box polls this instead: the caller's pressed runs
+// still queued or running, one cheap query, no cycle scan.
+func MeRunsInFlight(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	rows := inFlightCycleRows(userID, strings.TrimSpace(c.Query("app")), "", nil, time.Now())
+	if rows == nil {
+		rows = []cycleListItem{}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ret_code": 0, "message": "ok",
+		"data": gin.H{"runs": rows, "count": len(rows)},
+	})
 }

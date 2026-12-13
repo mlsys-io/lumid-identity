@@ -226,7 +226,7 @@ func lqtMeasureAdvance(c *gin.Context, row *models.MeasureResult) {
 		_, unpinned := lqtMaterial(row)["once"]
 		scope, reusable := lqtShareScope(out, !unpinned, lqtHarness(), row.ExecutorSub)
 		res, _ := canonicalJSON(map[string]any{"value": out})
-		now := time.Now()
+		now := lqtSettledAt(out, measureStartedAt(row), time.Now())
 		row.Status, row.Result, row.Error, row.SettledAt = "succeeded", res, "", &now
 		row.ShareScope, row.NoReuse = scope, !reusable
 		common.DB.Model(row).Updates(map[string]any{"status": "succeeded", "result": res, "error": "",
@@ -238,6 +238,18 @@ func lqtMeasureAdvance(c *gin.Context, row *models.MeasureResult) {
 		}
 		measureSettle(row, "failed", "", msg)
 	}
+}
+
+// lqtSettledAt: when the worker settled the claim (its own settled_at), so "ran" is the backtest's
+// time, not the time until identity next read it; `now` when the claim doesn't say or says something
+// outside [started, now].
+func lqtSettledAt(claim map[string]any, started, now time.Time) time.Time {
+	s, _ := claim["settled_at"].(string)
+	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s))
+	if err != nil || t.After(now) || (!started.IsZero() && t.Before(started)) {
+		return now
+	}
+	return t
 }
 
 // lqtShareScope applies the receipt rules (see the file comment).

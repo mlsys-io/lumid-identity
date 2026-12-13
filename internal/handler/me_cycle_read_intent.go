@@ -34,6 +34,13 @@ import (
 
 const cycleReadAction = "cycle_read"
 
+// cycleReadTimeout: how long a run's page waits for the scheduler before it answers from the run store (the
+// fallback every caller already has — composeCycleDetail's `unavailable`). It was the generic 20 s, so while the
+// scheduler was busy every run page took 20 s to say what the run store knew at once (2026-12-13). An answer that
+// comes later is not lost: the row stays queued and the next open takes it (readIntentPending). A var so tests can
+// tighten it.
+var cycleReadTimeout = 4 * time.Second
+
 // A FINISHED cycle's files do not change, and the pages that draw run history
 // (GoalTrend, LearningVelocity, CompareRuns) fetch one detail per run. The
 // generic read-intent cache holds 15 s; a finished cycle is kept longer so a
@@ -101,7 +108,7 @@ func cycleFilesViaScheduler(ctx context.Context, userID, app, loop, ts string, t
 	if hint, ok := cycleStartHint(userID, app, loop, ts); ok {
 		payload["start_hint"] = hint
 	}
-	data, err := runReadIntent(ctx, userID, cycleReadAction, payload, readIntentDefaultTimeout)
+	data, err := runReadIntent(ctx, userID, cycleReadAction, payload, cycleReadTimeout)
 	if err != nil {
 		return cycleReadResult{}, err
 	}

@@ -451,6 +451,17 @@ func ClassifyProvider(model string) LlmProvider {
 	if m == "deepseek-v4.1-flash" || m == "deepseek-v4-flash" {
 		return ProviderOnPrem
 	}
+	// The BARE -1017 id is what the NUS SoC backend answers as (lumid-llm tier 0
+	// via claude-proxy-soc; claude-proxy's billedModel records the served id), and
+	// before that what the office GX10 pairs serving the same 1017 weights
+	// answered as. Neither is bought. OpenRouter's overflow copy always carries the
+	// provider prefix, "deepseek/deepseek-v4.1-flash-1017", and still falls to the
+	// catch-all below. Filing the bare id as OpenRouter showed ~$368/week of
+	// OpenRouter spend on lum.id/code (2026-12-13) while lumid-llm vetoed every
+	// actual overflow that day.
+	if m == "deepseek-v4.1-flash-1017" {
+		return ProviderOnPrem
+	}
 	// THAT DAY ARRIVED 2026-08-27 and all three edits moved together, as the
 	// note this replaces required. glm-5.3-flash now has a real on-prem backend
 	// (glm-5.3-flash=http://100.117.154.126:4005 in LUMID_LLM_BACKENDS — our own

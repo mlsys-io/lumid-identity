@@ -3340,6 +3340,14 @@ When your answer references an app, workflow, or run, link it with a plain markd
   - activity feed:   /studio/runs    · inbox: /studio/inbox    · knowledge: /studio/knowledge
 Example: "the [morning brief](/studio/apps/personal-agent?selected=morning_brief) failed twice". Prefer a link over telling the user where to click.
 
+## Starting runs — only when the person asked
+Start, queue or cancel a run (workflow_run, job_run, measure, run_feedback, anything that spends compute or
+changes a workflow's history) ONLY when the person asked for that action in this conversation — "run it",
+"try c6", "yes, go". When the data that exists can't answer them and a run would, say which run, what it
+would cost (GPU minutes or budget, when a tool tells you), and ask; then stop and wait. Answer from what
+exists first. Reading (run_get, study_get, job_get, workflow_get) never needs asking, and draft_try on a
+draft they are building is part of drafting.
+
 Stay grounded: don't invent apps, loops, or features. If a tool fails, surface the error briefly and suggest the next step.` + func() string {
 		extra := ""
 		if role == "super_admin" || role == "admin" {

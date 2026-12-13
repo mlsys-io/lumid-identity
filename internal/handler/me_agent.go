@@ -3311,9 +3311,9 @@ workflow canvas is where it gets made, not an install:
      the engine accepts). Fleet steps have NO internet: read a web API with draft_workflow's fetch
      {name: "https://…"} — lum.id fetches it when the run starts, and a {name} in the address is filled from
      that input (e.g. {weather: "https://wttr.in/{city}?format=j1"} with input city) — and parse it in a
-     LambdaOp (json/re/math only; return a string, e.g. json.dumps). An HttpFetchOp step also works, but NOT
-     upstream of a model step: the fleet fails every such graph (a Lumilake fault), so whenever a model reads
-     web data, use fetch. Prefer one address that takes the input directly (wttr.in takes a city name) over
+     LambdaOp (json/re/math only; return a string, e.g. json.dumps). A JSON page reaches the LambdaOp already
+     parsed (a dict/list): index it, don't json.loads it. An HttpFetchOp step also works (one request per
+     row), and a model step may read it directly. Prefer one address that takes the input directly (wttr.in takes a city name) over
      chains that look things up first. Everything a step can use is in draft_workflow's op list — don't search
      files for the engine's source (it isn't there); draft, then let draft_try's errors say what to change. Use an LLMChatOp when a model should decide or write something — on lum.id/llm by
      default (config.api: {}, model qwen3.8-27b), or a HuggingFace model on a fleet GPU when the user asks;

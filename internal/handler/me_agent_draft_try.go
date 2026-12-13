@@ -151,20 +151,14 @@ func toolDraftTry(c *gin.Context, ctx context.Context, userID string, args map[s
 	if len(workflow) > fleetMaxWorkflowBytes {
 		return map[string]any{"error": "the draft is too large to try"}, false
 	}
-	// The shape Lumilake 500s on (Lumilake#202): a lum.id/llm model step that
-	// reads a web, Python or template step. Run it on the fleet model, as
+	// Lumilake can't render a Python or template step into a lum.id/llm
+	// request body: run such a model step on the fleet model, as
 	// draft_workflow does, and say so.
 	workflow, moved := draftTryFixAPIReads(workflow)
 	workflow, _ = dropPreloadedImports(workflow)
 	workflow = raiseReasoningBudgets(workflow)
-	// The shape the fleet always fails (HTTP 500): a model step downstream of a
-	// web request step. Said before sending, with the way that works.
 	if bad := inlineLambdaProblems(draftTryOps(workflow)); len(bad) > 0 {
 		return map[string]any{"error": "Not sent: " + strings.Join(bad, ", ") + " feeds a model step, so it runs inline on the worker, where try/except and import lines are refused. Remove them (json/re/math are loaded; guard with if/else and .get()) and try again."}, false
-	}
-	if bad := llmDownstreamOfHTTPFetch(draftTryOps(workflow)); len(bad) > 0 {
-		return map[string]any{"error": "Not sent: " + strings.Join(bad, ", ") + " is a model step downstream of a web request step (HttpFetchOp), which the fleet can't run (a Lumilake fault — it fails every time). " +
-			"Replace the web request with a web input: draft_workflow `fetch` {name: \"https://…{city}…\"} — a {name} in the address is filled from that input when the run starts — parse it in a LambdaOp, and give that to the model."}, false
 	}
 	given0, _ := args["inputs"].(map[string]any)
 	key := draftTryKey(workflow, given0)
@@ -379,7 +373,7 @@ func workflowDeclaredInputs(userID, app, loop string) (map[string]bool, bool) {
 }
 
 // draftTryFixAPIReads moves every lum.id/llm (config.api) LLMChatOp that reads a
-// LambdaOp, HttpFetchOp or FormatOp onto the fleet model; returns the new YAML
+// LambdaOp or FormatOp onto the fleet model; returns the new YAML
 // and the moved step ids. Unparseable YAML is returned unchanged.
 func draftTryFixAPIReads(workflow string) (string, []string) {
 	var doc map[string]any
@@ -410,7 +404,7 @@ func draftTryFixAPIReads(workflow string) (string, []string) {
 		reads := false
 		for _, in := range ins {
 			switch kindOf[strings.Split(fmt.Sprint(in), ".")[0]] {
-			case "LambdaOp", "HttpFetchOp", "FormatOp":
+			case "LambdaOp", "FormatOp":
 				reads = true
 			}
 		}

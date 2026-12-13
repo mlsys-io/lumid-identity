@@ -8,17 +8,19 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// The shape Lumilake 500s on is moved to the fleet model before it is sent.
-func TestDraftTryMovesAPIModelStepsThatReadWebOrPython(t *testing.T) {
+// A lum.id/llm model step that reads a Python step is moved to the fleet model;
+// one that reads a web request step stays (Lumilake renders the fetch rows).
+func TestDraftTryMovesAPIModelStepsThatReadPython(t *testing.T) {
 	wf := "inputs:\n  city: [Singapore]\nops:\n- id: weather\n  op: HttpFetchOp\n  inputs: [city]\n  query: city\n  url: https://wttr.in/{query}\n" +
-		"- id: answer\n  op: LLMChatOp\n  inputs: [weather]\n  messages: [{role: user, content: weather}]\n  config: {api: {}, model: qwen3.8-27b}\n" +
-		"- id: other\n  op: LLMChatOp\n  inputs: [city]\n  messages: [{role: user, content: city}]\n  config: {api: {}, model: qwen3.8-27b}\n"
+		"- id: parse\n  op: LambdaOp\n  inputs: [weather]\n  fn_name: f\n  code: 'def f(i): return str(i[0])'\n" +
+		"- id: answer\n  op: LLMChatOp\n  inputs: [parse]\n  messages: [{role: user, content: parse}]\n  config: {api: {}, model: qwen3.8-27b}\n" +
+		"- id: direct\n  op: LLMChatOp\n  inputs: [weather]\n  messages: [{role: user, content: weather}]\n  config: {api: {}, model: qwen3.8-27b}\n"
 	out, moved := draftTryFixAPIReads(wf)
 	if len(moved) != 1 || moved[0] != "answer" {
 		t.Fatalf("moved = %v", moved)
 	}
 	if !strings.Contains(out, draftFleetModel) || strings.Count(out, "api:") != 1 {
-		t.Fatalf("answer should run on the fleet; other stays on lum.id/llm:\n%s", out)
+		t.Fatalf("answer should run on the fleet; direct stays on lum.id/llm:\n%s", out)
 	}
 	if same, none := draftTryFixAPIReads("ops: []\n"); none != nil || same != "ops: []\n" {
 		t.Fatal("nothing to move must leave the draft alone")

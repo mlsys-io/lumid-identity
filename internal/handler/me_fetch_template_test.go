@@ -20,16 +20,21 @@ func TestFleetFillAddressFromInputs(t *testing.T) {
 	}
 }
 
-// The fleet fails any graph with a model step downstream of a web request.
-func TestModelStepDownstreamOfWebRequestIsFlagged(t *testing.T) {
-	ops := []map[string]any{
-		{"id": "geo", "op": "HttpFetchOp", "inputs": []string{"city"}},
-		{"id": "parse", "op": "LambdaOp", "inputs": []string{"geo"}},
-		{"id": "advise", "op": "LLMChatOp", "inputs": []string{"parse"}},
-		{"id": "other", "op": "LLMChatOp", "inputs": []string{"city"}},
-	}
-	if got := llmDownstreamOfHTTPFetch(ops); !reflect.DeepEqual(got, []string{"advise"}) {
-		t.Fatalf("got %v", got)
+// A model step may read a web request step directly (Lumilake v0.1.12, #203).
+func TestModelStepReadingAWebRequestIsNotFlagged(t *testing.T) {
+	res, _ := toolDraftWorkflow(map[string]any{
+		"title":  "Weather brief",
+		"inputs": map[string]any{"city": "Singapore"},
+		"steps": []any{
+			map[string]any{"id": "wx", "op": "HttpFetchOp", "inputs": []any{"city"}, "params": map[string]any{"url": "https://wttr.in/{query}?format=j1", "query": "city"}},
+			map[string]any{"id": "say", "op": "LLMChatOp", "inputs": []any{"wx"}, "params": map[string]any{"messages": []any{map[string]any{"role": "user", "content": "wx"}}}},
+		},
+	})
+	probs, _ := res["problems"].([]string)
+	for _, p := range probs {
+		if strings.Contains(p, "web request") {
+			t.Fatalf("flagged: %v", res["problems"])
+		}
 	}
 }
 

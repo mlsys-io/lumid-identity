@@ -35,12 +35,12 @@ var draftOps = []struct{ op, about string }{
 	// workflows with these ops"): every op with the fields the deployed Lumilake
 	// accepts — each shape below passed the home site's dry run. A field marked
 	// REF names an earlier step id or a workflow input (and must be in inputs).
-	{"LLMChatOp", "Ask a model, once per row. messages: [{role, content}] — a content that is exactly a step/input id is replaced by that step's text per row. config: {model, max_tokens, temperature, top_p, seed, stop: [..], presence_penalty, frequency_penalty}. lum.id/llm models reason before they answer: max_tokens is at least 2048 there (a smaller budget is spent thinking and the answer comes back null). Where it runs: config.api: {} calls lum.id/llm (fast, no GPU; model is a lum.id/llm name: " + draftLLMModels + ") — the default when its messages read only inputs, inline data or other model steps; a model step that reads a LambdaOp, HttpFetchOp or FormatOp must run on a fleet GPU (no api; model a HuggingFace id, e.g. " + draftFleetModel + "). Structured answers: config.output_enforcement: {json_schema: {...} | text_regex: '...', mode: retry, max_attempts: 3}. Optional messages_ref: REF to a MessageOp instead of messages."},
-	{"LambdaOp", "Python. fn_name + code (`def <fn_name>(inputs: tuple) -> str`; return a string — json.dumps a dict). mode: row (default: once per row, inputs = one value per input) | list (once over all rows, inputs = a list per input) | aligned. Optional timeout_s (<=600), memory_mb (128-8192), cache. Only json, re, math, np, pd are available (already loaded — write no import lines); NO internet. A LambdaOp whose output a model step reads runs INLINE: no import lines and no try/except there — guard with if/else and .get() instead."},
-	{"HttpFetchOp", "Call a web API once per row. url with {query} in it (or in params/body), query: REF whose value fills {query}, method: GET|POST, params: {k: v}, body (POST). config: {headers, timeout_sec, retries, fail_open}. Each row's result is JSON text {status_code, json, url, truncated} — parse .json in a LambdaOp. This is how a workflow reads the web (fleet steps have no internet otherwise)."},
+	{"LLMChatOp", "Ask a model, once per row. messages: [{role, content}] — a content that is exactly a step/input id is replaced by that step's text per row. config: {model, max_tokens, temperature, top_p, seed, stop: [..], presence_penalty, frequency_penalty}. lum.id/llm models reason before they answer: max_tokens is at least 2048 there (a smaller budget is spent thinking and the answer comes back null). Where it runs: config.api: {} calls lum.id/llm (fast, no GPU; model is a lum.id/llm name: " + draftLLMModels + ") — the default when its messages read only inputs, inline data or other model steps; a model step that reads a LambdaOp or FormatOp must run on a fleet GPU (one that reads an HttpFetchOp may stay on lum.id/llm) (no api; model a HuggingFace id, e.g. " + draftFleetModel + "). Structured answers: config.output_enforcement: {json_schema: {...} | text_regex: '...', mode: retry, max_attempts: 3}. Optional messages_ref: REF to a MessageOp instead of messages."},
+	{"LambdaOp", "Python. fn_name + code (`def <fn_name>(inputs: tuple) -> str`; return a string — json.dumps a dict). An input that is JSON object/array text (a fetched API, an HttpFetchOp row, a step that returned json.dumps) arrives ALREADY PARSED as a dict/list — index it directly, never json.loads it; plain text and numbers stay strings. mode: row (default: once per row, inputs = one value per input) | list (once over all rows, inputs = a list per input) | aligned. Optional timeout_s (<=600), memory_mb (128-8192), cache. Only json, re, math, np, pd are available (already loaded — write no import lines); NO internet. A LambdaOp whose output a model step reads runs INLINE: no import lines and no try/except there — guard with if/else and .get() instead."},
+	{"HttpFetchOp", "Call a web API once per row. url with {query} in it (or in params/body), query: REF whose value fills {query}, method: GET|POST, params: {k: v}, body (POST). config: {headers, timeout_sec, retries, fail_open}. Each row's result is {status_code, json, url, truncated}; a LambdaOp reading it gets that as a dict (read d['json'], no json.loads). This is how a workflow reads the web (fleet steps have no internet otherwise)."},
 	{"DataRetrievalOp", "Read the lumid-data warehouse. data_spec: {type: lumid, mode: sql, template: 'SELECT … {param}', params: [{label, node: REF, path}], output_format: jsonl} | {type: lumid, mode: s3, template: 'docs/{entity}.json', params} | {type: lumid, mode: agent, description: 'the data you want, in words', max_steps}. Use data_catalog for real table names."},
 	{"FormatOp", "Fill a text template once per row: template with {name} placeholders, format_kwargs: {name: REF}."},
-	{"DataOp", "Rows written into the workflow: data, a list of strings (a JSON object goes in as its JSON text)."},
+	{"DataOp", "Rows written into the workflow: data, a list of strings (a JSON object goes in as its JSON text, and a LambdaOp reading it gets the dict back)."},
 	{"MessageOp", "A fixed list of chat messages another model step reads via messages_ref: messages: [{role, content}]."},
 	{"ClassificationOp", "Pick the best label per row (fleet GPU). query: REF (the text), candidates: REF (a row that is a JSON list of labels), config: {model: a HuggingFace id, e.g. BAAI/bge-small-en-v1.5}."},
 	{"LLMCompletionOp", "Plain text completion (fleet GPU). prompt: REF to a step/input giving ONE prompt string per row (not a FormatOp), config: {model: a HuggingFace id, max_tokens}."},
@@ -409,7 +409,7 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		var feeds []string
 		if in, ok := o["inputs"].([]string); ok {
 			for _, r := range in {
-				if opOf[r] == "LambdaOp" || opOf[r] == "HttpFetchOp" || opOf[r] == "FormatOp" {
+				if opOf[r] == "LambdaOp" || opOf[r] == "FormatOp" {
 					feeds = append(feeds, r)
 				}
 			}
@@ -455,12 +455,6 @@ func toolDraftWorkflow(args map[string]any) (map[string]any, bool) {
 		}
 	}
 
-	// Lumilake fails (HTTP 500, every time) on any graph where a model step has a
-	// web request step upstream — even through a Python step (measured
-	// 2026-12-01; Lumilake#202). Say so, with the way that works.
-	for _, id := range llmDownstreamOfHTTPFetch(ops) {
-		problems = append(problems, fmt.Sprintf("step %s is a model step downstream of a web request step (HttpFetchOp) — the fleet can't run that (Lumilake fault). Fetch the page with `fetch` instead: {name: \"https://…{city}…\"}; a {name} in the address is filled from that input when the run starts. Then parse it in a LambdaOp and give that to the model.", id))
-	}
 	for _, o := range ops {
 		raiseReasoningBudget(o)
 	}
@@ -733,49 +727,6 @@ func containsString(xs []string, x string) bool {
 		}
 	}
 	return false
-}
-
-// llmDownstreamOfHTTPFetch: model steps with an HttpFetchOp anywhere upstream.
-func llmDownstreamOfHTTPFetch(ops []map[string]any) []string {
-	kind := map[string]string{}
-	ins := map[string][]string{}
-	for _, o := range ops {
-		id := fmt.Sprint(o["id"])
-		kind[id] = fmt.Sprint(o["op"])
-		switch v := o["inputs"].(type) {
-		case []string:
-			ins[id] = v
-		case []any:
-			for _, x := range v {
-				ins[id] = append(ins[id], fmt.Sprint(x))
-			}
-		}
-	}
-	var hasFetchUp func(id string, seen map[string]bool) bool
-	hasFetchUp = func(id string, seen map[string]bool) bool {
-		for _, in := range ins[id] {
-			in = strings.Split(in, ".")[0]
-			if seen[in] {
-				continue
-			}
-			seen[in] = true
-			if kind[in] == "HttpFetchOp" || hasFetchUp(in, seen) {
-				return true
-			}
-		}
-		return false
-	}
-	var out []string
-	for _, o := range ops {
-		id := fmt.Sprint(o["id"])
-		switch kind[id] {
-		case "LLMChatOp", "LLMCompletionOp", "LLMVisionOp", "ClassificationOp", "EmbeddingOp":
-			if hasFetchUp(id, map[string]bool{}) {
-				out = append(out, id)
-			}
-		}
-	}
-	return out
 }
 
 var inlineForbiddenRe = regexp.MustCompile(`(?m)^\s*(try\s*:|except\b|import\s|from\s+\S+\s+import\s)|\bException\b`)

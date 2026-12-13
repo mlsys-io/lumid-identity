@@ -17,7 +17,7 @@ func umbrellaArgs() map[string]any {
 		"app":   "my-serving-lab",
 		"steps": []any{
 			map[string]any{"id": "weather", "op": "LambdaOp", "inputs": []any{"forecast"}, "note": "read today's forecast",
-				"params": map[string]any{"fn_name": "fetch", "code": "def fetch(inputs):\n    import json\n    d = json.loads(inputs[0])\n    return json.dumps({'rain': max(d['daily']['precipitation_probability_max'])})\n"}},
+				"params": map[string]any{"fn_name": "fetch", "code": "def fetch(inputs):\n    import json\n    d = inputs[0]\n    return json.dumps({'rain': max(d['daily']['precipitation_probability_max'])})\n"}},
 			map[string]any{"id": "decide", "op": "LLMChatOp", "inputs": []any{"weather"},
 				"params": map[string]any{"messages": []any{map[string]any{"role": "user", "content": "Given weather, answer yes or no: do I need an umbrella today?"}}}},
 		},
@@ -210,9 +210,9 @@ func TestDraftWorkflowOpCatalogChecks(t *testing.T) {
 			if in, _ := o["inputs"].([]any); len(in) != 1 || in[0] != "city" {
 				t.Fatalf("geo inputs: %v", o["inputs"])
 			}
-		case "say": // reads a Web request step → a fleet GPU, not lum.id/llm
+		case "say": // reads a Web request step directly → stays on lum.id/llm
 			cfg, _ := o["config"].(map[string]any)
-			if cfg["model"] != draftFleetModel || cfg["api"] != nil {
+			if cfg["model"] != draftDefaultModel || cfg["api"] == nil {
 				t.Fatalf("say config: %v", cfg)
 			}
 		case "find":

@@ -466,3 +466,65 @@ func TestRunArmObservations_TopLevelAndPerResult(t *testing.T) {
 		t.Fatalf("substring match must not count: %+v", got)
 	}
 }
+
+// A read the scheduler hasn't answered stays queued; the next ask waits on that row instead of queuing another, and
+// takes its answer once it comes (2026-12-13: a busy scheduler made every run page queue a fresh cycle_read).
+func TestUnansweredReadIsWaitedOnNotQueuedAgain(t *testing.T) {
+	db := setupStaleReadsDB(t)
+	readIntentDefaultTimeout = 120 * time.Millisecond
+	payload := map[string]any{"app": "w-app", "path": "x"}
+
+	if _, err := runReadIntent(context.Background(), "user-W", "app_file_read", payload, 0); !errors.Is(err, errReadIntentTimeout) {
+		t.Fatalf("first ask: want a timeout, got %v", err)
+	}
+	if _, err := runReadIntent(context.Background(), "user-W", "app_file_read", payload, 0); !errors.Is(err, errReadIntentTimeout) {
+		t.Fatalf("second ask: want a timeout, got %v", err)
+	}
+	if n := countIntents(db, "app_file_read"); n != 1 {
+		t.Fatalf("queued %d rows for one read, want 1", n)
+	}
+
+	// The scheduler answers the queued row; the next ask takes it, and the row is gone.
+	fakePicker(t, db, "user-W", "app_file_read", "done", `{"ok":true,"action":"app_file_read","data":{"ok":true,"content":"hi"}}`)
+	readIntentDefaultTimeout = 2 * time.Second
+	data, err := runReadIntent(context.Background(), "user-W", "app_file_read", payload, 0)
+	if err != nil || data["content"] != "hi" {
+		t.Fatalf("third ask: data=%v err=%v", data, err)
+	}
+	if n := countIntents(db, "app_file_read"); n != 0 {
+		t.Fatalf("%d rows left after the answer, want 0", n)
+	}
+
+	// Another read (another payload) is its own row.
+	readIntentDefaultTimeout = 120 * time.Millisecond
+	_, _ = runReadIntent(context.Background(), "user-W", "app_file_read", map[string]any{"app": "w-app", "path": "y"}, 0)
+	if n := countIntents(db, "app_file_read"); n != 1 {
+		t.Fatalf("other read: %d rows, want 1", n)
+	}
+}
+
+// A kept row that was swept (or is too old to wait on) is queued afresh.
+func TestSweptOrStaleReadIsQueuedAgain(t *testing.T) {
+	db := setupStaleReadsDB(t)
+	readIntentDefaultTimeout = 120 * time.Millisecond
+	payload := map[string]any{"app": "s-app", "path": "x"}
+	_, _ = runReadIntent(context.Background(), "user-S", "app_file_read", payload, 0)
+	db.Where("action = ?", "app_file_read").Delete(&models.MeAppIntent{}) // swept
+
+	fakePicker(t, db, "user-S", "app_file_read", "done", `{"ok":true,"action":"app_file_read","data":{"ok":true,"content":"again"}}`)
+	readIntentDefaultTimeout = 2 * time.Second
+	data, err := runReadIntent(context.Background(), "user-S", "app_file_read", payload, 0)
+	if err != nil || data["content"] != "again" {
+		t.Fatalf("after a sweep: data=%v err=%v", data, err)
+	}
+
+	prev := readIntentPendingFor
+	readIntentPendingFor = 0
+	t.Cleanup(func() { readIntentPendingFor = prev })
+	readIntentDefaultTimeout = 120 * time.Millisecond
+	_, _ = runReadIntent(context.Background(), "user-S", "app_file_read", map[string]any{"app": "s-app", "path": "z"}, 0)
+	_, _ = runReadIntent(context.Background(), "user-S", "app_file_read", map[string]any{"app": "s-app", "path": "z"}, 0)
+	if n := countIntents(db, "app_file_read"); n != 2 {
+		t.Fatalf("too old to wait on: %d rows, want 2 (a new one queued)", n)
+	}
+}

@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"lumid_identity/internal/common"
 	"lumid_identity/models"
@@ -57,6 +58,8 @@ const (
 var (
 	readIntentDefaultTimeout = 20 * time.Second
 	readIntentPollEvery      = 250 * time.Millisecond
+	// How long an unanswered read row is waited on again before a new one is queued (see readIntentPending).
+	readIntentPendingFor = 5 * time.Minute
 )
 
 // errReadIntentTimeout: the scheduler did not answer within the timeout.
@@ -78,10 +81,20 @@ type readIntentCall struct {
 	err  error
 }
 
+// readIntentPending: a read the scheduler had not answered when its caller gave up. The row stays queued, and the
+// next ask for the same read waits on THAT row instead of queuing another (2026-12-13: while the scheduler was busy,
+// every open of a run page queued a fresh cycle_read behind the last, so none was ever answered in time and each
+// open waited the full 20 s).
+type pendingRead struct {
+	id string
+	at time.Time
+}
+
 var (
 	readIntentMu        sync.Mutex
 	readIntentCache     = map[string]readIntentCacheEntry{}
 	readIntentInflight  = map[string]*readIntentCall{}
+	readIntentPending   = map[string]pendingRead{}
 	readIntentLastSweep time.Time
 )
 
@@ -89,6 +102,7 @@ var (
 func resetReadIntentCache() {
 	readIntentMu.Lock()
 	readIntentCache = map[string]readIntentCacheEntry{}
+	readIntentPending = map[string]pendingRead{}
 	readIntentMu.Unlock()
 }
 
@@ -148,7 +162,7 @@ func runReadIntent(ctx context.Context, userSub, action string, payload map[stri
 	if sweep {
 		sweepReadIntents()
 	}
-	call.data, call.err = doReadIntent(ctx, userSub, action, payload, timeout)
+	call.data, call.err = doReadIntent(ctx, key, userSub, action, payload, timeout)
 
 	readIntentMu.Lock()
 	delete(readIntentInflight, key)
@@ -163,11 +177,39 @@ func runReadIntent(ctx context.Context, userSub, action string, payload map[stri
 	return copyMap(call.data), nil
 }
 
-func doReadIntent(ctx context.Context, userSub, action string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
-	p := copyMap(payload) // insertIntent mutates (strips "bearer")
-	id, err := insertIntent(action, userSub, p)
-	if err != nil {
-		return nil, err
+// takePendingRead returns the queued, unanswered row of the same read and when it was queued, if it is recent
+// enough to wait on.
+func takePendingRead(key string) (pendingRead, bool) {
+	readIntentMu.Lock()
+	defer readIntentMu.Unlock()
+	p, ok := readIntentPending[key]
+	if !ok {
+		return pendingRead{}, false
+	}
+	delete(readIntentPending, key)
+	if time.Since(p.at) > readIntentPendingFor {
+		return pendingRead{}, false // left for the sweep
+	}
+	return p, true
+}
+
+func doReadIntent(ctx context.Context, key, userSub, action string, payload map[string]any, timeout time.Duration) (map[string]any, error) {
+	queue := func() (pendingRead, error) {
+		id, err := insertIntent(action, userSub, copyMap(payload)) // copy: insertIntent strips "bearer"
+		return pendingRead{id: id, at: time.Now()}, err
+	}
+	row, reused := takePendingRead(key)
+	if !reused {
+		var err error
+		if row, err = queue(); err != nil {
+			return nil, err
+		}
+	}
+	// Still unanswered when we give up: the next ask for this read waits on this row.
+	keep := func() {
+		readIntentMu.Lock()
+		readIntentPending[key] = row
+		readIntentMu.Unlock()
 	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
@@ -176,21 +218,30 @@ func doReadIntent(ctx context.Context, userSub, action string, payload map[strin
 	for {
 		select {
 		case <-ctx.Done():
+			keep()
 			return nil, ctx.Err()
 		case <-deadline.C:
+			keep()
 			return nil, errReadIntentTimeout
 		case <-tick.C:
 		}
-		var row models.MeAppIntent
-		if err := common.DB.Select("id", "status", "result").Where("id = ?", id).
-			Take(&row).Error; err != nil {
+		var got models.MeAppIntent
+		if err := common.DB.Select("id", "status", "result").Where("id = ?", row.id).
+			Take(&got).Error; err != nil {
+			if reused && errors.Is(err, gorm.ErrRecordNotFound) {
+				// The row we meant to wait on is gone (swept): queue the read afresh.
+				reused = false
+				if row, err = queue(); err != nil {
+					return nil, err
+				}
+			}
 			continue // transient; the deadline bounds this
 		}
-		if row.Status != "done" && row.Status != "failed" {
+		if got.Status != "done" && got.Status != "failed" {
 			continue
 		}
-		common.DB.Where("id = ?", id).Delete(&models.MeAppIntent{})
-		return readIntentData(row.Status, row.Result)
+		common.DB.Where("id = ?", row.id).Delete(&models.MeAppIntent{})
+		return readIntentData(got.Status, got.Result)
 	}
 }
 

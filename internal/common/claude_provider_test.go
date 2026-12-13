@@ -20,6 +20,11 @@ func TestClassifyProvider(t *testing.T) {
 		// On-prem self-hosted.
 		{"deepseek-v4-flash", ProviderOnPrem},
 		{"deepseek-v4-flash[1m]", ProviderOnPrem},
+		{"deepseek-v4.1-flash", ProviderOnPrem},
+		// SoC / local 1017 weights answer with the BARE id; OpenRouter's copy
+		// carries the provider prefix.
+		{"deepseek-v4.1-flash-1017", ProviderOnPrem},
+		{"deepseek/deepseek-v4.1-flash-1017", ProviderOpenRouter},
 		// OpenRouter / metered pay-per-use.
 		{"kimi-k3", ProviderOpenRouter},
 		{"z-ai/glm-5.2", ProviderOpenRouter},

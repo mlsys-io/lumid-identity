@@ -100,6 +100,67 @@ func timeOrNil(t *time.Time) any {
 	return t.UTC().Format(time.RFC3339)
 }
 
+// measurementWhere: where a measurement ran, in words, for every executor (2026-12-13, operator on a
+// Quant Lab Backtest row showing only dashes: "why no those metrics?"). A fleet job names its site; the
+// other executors are one known place each.
+func measurementWhere(row models.MeasureResult) string {
+	if id, valid := parseFleetJobID(row.ExecutorRef); valid {
+		if id.Kind == fleetKindFM {
+			return "GPU fleet · " + id.Site
+		}
+		return "Lumilake · " + id.Site
+	}
+	switch row.Executor {
+	case "lqt":
+		return "LQT backtest worker · cloud"
+	case "llm":
+		if m := strings.TrimPrefix(row.ExecutorRef, "llm:"); m != "" && m != row.ExecutorRef {
+			return "LLM pool · " + m
+		}
+		return "LLM pool"
+	}
+	return ""
+}
+
+// measurementFree: an executor that charges nothing and runs on no GPU (the backtest worker replays
+// tape on CPU). Its cost is a real 0, not "unknown".
+func measurementFree(row models.MeasureResult) bool { return row.Executor == "lqt" }
+
+// secondsBetween: whole-ms seconds from a to b, or nil when either is unknown or b is before a.
+func secondsBetween(a, b *time.Time) any {
+	if a == nil || b == nil || b.Before(*a) {
+		return nil
+	}
+	return float64(b.Sub(*a).Milliseconds()) / 1000
+}
+
+// measurementTimes: when it was asked, started and ended, and how long it waited and ran. A REUSED
+// measurement (served from an earlier identical one, or joined to one already running) did not run
+// for this request: it keeps the original run's started/ended, ran_s and place, says reused, and
+// says when it was measured (measured_at), so the page can say "reused · ran 9 s at 16:57".
+func measurementTimes(e gin.H, req models.MeasureRequest, row models.MeasureResult) {
+	asked := req.CreatedAt
+	started := row.AdmittedAt
+	if started == nil && row.Status != "queued" && !row.ClaimedAt.IsZero() {
+		c := row.ClaimedAt
+		started = &c
+	}
+	e["started_at"] = timeOrNil(started)
+	e["ran_s"] = secondsBetween(started, row.SettledAt)
+	reused := row.ChargedRequestID != 0 && req.ID != row.ChargedRequestID &&
+		(req.Outcome == "cached" || req.Outcome == "joined")
+	if !reused && req.Outcome == "cached" {
+		reused = true // a cached answer with no charged request on record is still not this request's run
+	}
+	e["reused"] = reused
+	if reused {
+		e["measured_at"] = timeOrNil(row.SettledAt)
+		e["waited_s"] = 0.0
+		return
+	}
+	e["waited_s"] = secondsBetween(&asked, started)
+}
+
 // measurementRow: one of a run's measurements, in the run page's terms.
 func measurementRow(req models.MeasureRequest, row models.MeasureResult) gin.H {
 	e := gin.H{"key": row.Key, "instrument": row.Instrument, "version": row.Version, "service": row.Service,
@@ -109,6 +170,27 @@ func measurementRow(req models.MeasureRequest, row models.MeasureResult) gin.H {
 		"cost_usd": row.CostUSD, "tokens_in": row.TokensIn, "tokens_out": row.TokensOut}
 	if row.Error != "" {
 		e["error"] = row.Error
+	}
+	measurementTimes(e, req, row)
+	if w := measurementWhere(row); w != "" {
+		e["where"] = w
+	}
+	if measurementFree(row) {
+		if row.CostUSD == nil {
+			e["cost_usd"] = 0.0
+		}
+		if row.GPUS == nil {
+			e["gpu_s"] = 0.0
+		}
+	}
+	if reused, _ := e["reused"].(bool); reused {
+		// The run that measured it paid; this request reused it and costs nothing.
+		if c, isNum := e["cost_usd"].(*float64); isNum && c != nil {
+			e["saved_usd"] = *c
+		} else if c, isNum := e["cost_usd"].(float64); isNum {
+			e["saved_usd"] = c
+		}
+		e["cost_usd"] = 0.0
 	}
 	if s, found := serviceByID(row.Service); found {
 		e["title"] = s.Title

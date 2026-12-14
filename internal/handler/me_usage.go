@@ -272,6 +272,9 @@ func measureRecordUsage(c *gin.Context, row *models.MeasureResult, base, native,
 // usageBlock: what a response tells the requester this measurement used.
 // A reused answer used nothing and says what it saved. nil when unmetered.
 func usageBlock(row *models.MeasureResult, reused bool) gin.H {
+	if row.Executor == appCommandExecutor {
+		return appCommandUsageBlock(row, reused)
+	}
 	if row.CostUSD != nil {
 		return llmUsageBlock(row, reused)
 	}
@@ -497,6 +500,7 @@ func usageSpent(sub, app, workflow string, t time.Time) spent {
 		ReqID      uint      `gorm:"column:req_id"`
 		Workflow   string    `gorm:"column:workflow"`
 		Instrument string    `gorm:"column:instrument"`
+		Executor   string    `gorm:"column:executor"`
 		Charged    uint      `gorm:"column:charged"`
 		Outcome    string    `gorm:"column:outcome"`
 		Status     string    `gorm:"column:status"`
@@ -510,7 +514,7 @@ func usageSpent(sub, app, workflow string, t time.Time) spent {
 		InLine     bool      `gorm:"column:in_line"` // waiting in a service's line: holds nothing yet
 	}
 	q := common.DB.Table("measure_requests AS q").
-		Select("q.id AS req_id, q.workflow, r.instrument, r.charged_request_id AS charged, q.outcome, r.status, r.gpu_s AS gpu_s, "+
+		Select("q.id AS req_id, q.workflow, r.instrument, r.executor, r.charged_request_id AS charged, q.outcome, r.status, r.gpu_s AS gpu_s, "+
 			"r.cpu_s AS cpu_s, r.gpu_type, r.cost_usd AS cost_usd, r.tokens_in AS tokens_in, r.tokens_out AS tokens_out, q.created_at, "+
 			"(r.service <> '' AND r.admitted_at IS NULL AND r.status = 'queued') AS in_line").
 		Joins("JOIN measure_results AS r ON r.mkey = q.mkey").
@@ -557,6 +561,11 @@ func usageSpent(sub, app, workflow string, t time.Time) spent {
 			continue
 		}
 		s.Runs++
+		if r.Executor == appCommandExecutor {
+			// Its cost is its model calls', which are the caller's own pooled-llm
+			// requests (run_id cmd:<key>) and are counted there; never twice.
+			continue
+		}
 		if r.GPUS == nil && r.CPUS == nil && r.CostUSD == nil {
 			s.Unmetered++
 			continue

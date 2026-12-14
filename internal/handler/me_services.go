@@ -436,6 +436,9 @@ func serviceCancelUpstream(c *gin.Context, row *models.MeasureResult) string {
 	if row.Executor == "lqt" {
 		return "the backtest had started; it finishes on its own and its result is not used"
 	}
+	if row.Executor == appCommandExecutor {
+		return appCommandCancel(row)
+	}
 	id, valid := parseFleetJobID(row.ExecutorRef)
 	if !valid {
 		return "its job could not be read"

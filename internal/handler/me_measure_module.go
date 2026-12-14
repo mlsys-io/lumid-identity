@@ -31,6 +31,8 @@ package handler
 // the same computation reached by two names is measured once.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,6 +114,15 @@ type appModule struct {
 	// supply; the owner's or operator's live edits win over a republish.
 	Setup  map[string]any
 	Supply *moduleSupply
+	// Command: an app-command service (round 12, C6): a path in the app's own
+	// bundle (`commands/evaluate.py`, optionally `:fn` or ` fn`) that the home
+	// scheduler runs from the OFFERING app's install, as the caller. Only an
+	// app an admin published may offer one (me_measure_command.go). Empty for
+	// an image module or an executor offer.
+	Command string
+	// AppVersion: the declaring spec's `version:` (or a hash of the spec when it
+	// has none). An app-command result is keyed on it.
+	AppVersion string
 	// Notes: what the platform changed (a clamped limit), in words.
 	Notes []string
 }
@@ -155,6 +166,24 @@ func parseModuleSupply(id string, v any) (*moduleSupply, error) {
 			if out.Capacity, err = num("capacity", x, 0, 64); err != nil {
 				return nil, err
 			}
+		// The C6 spelling (round 12): `running` is the line's capacity, and the
+		// per-person limits sit at the top level.
+		case "running":
+			if out.Capacity, err = num("running", x, 0, 64); err != nil {
+				return nil, err
+			}
+		case "per_person_running":
+			if out.Running, err = num("per_person_running", x, 1, 64); err != nil {
+				return nil, err
+			}
+		case "per_person_day":
+			if out.Daily, err = num("per_person_day", x, 0, 10000); err != nil {
+				return nil, err
+			}
+		case "per_person_line":
+			if out.Line, err = num("per_person_line", x, 0, 1000); err != nil {
+				return nil, err
+			}
 		case "per_user":
 			pu := asMap(x)
 			if pu == nil {
@@ -176,7 +205,8 @@ func parseModuleSupply(id string, v any) (*moduleSupply, error) {
 				}
 			}
 		default:
-			return nil, fmt.Errorf("module %s: supply.%s is not part of a supply (capacity, per_user)", id, k)
+			return nil, fmt.Errorf("module %s: supply.%s is not part of a supply (capacity or running, "+
+				"per_person_running, per_person_day, per_person_line, or per_user: {running, daily, line})", id, k)
 		}
 	}
 	return out, nil
@@ -407,7 +437,7 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 	m := appModule{ID: id, Title: specStr(e["title"]), About: specStr(e["about"]),
 		Image: strings.TrimSpace(specStr(e["image"])), Run: strings.TrimSpace(specStr(e["run"])),
 		Share: strings.TrimSpace(specStr(e["share"])), Inputs: map[string]string{},
-		Executor: strings.TrimSpace(specStr(e["executor"]))}
+		Executor: strings.TrimSpace(specStr(e["executor"])), Command: strings.TrimSpace(specStr(e["command"]))}
 	if v, has := e["supply"]; has && v != nil {
 		sup, err := parseModuleSupply(id, v)
 		if err != nil {
@@ -421,6 +451,9 @@ func parseModuleEntry(e map[string]any) (appModule, error) {
 			return m, fmt.Errorf("module %s: setup is a mapping of the service's inputs", id)
 		}
 		m.Setup = st
+	}
+	if _, has := e["command"]; has || m.Executor == appCommandExecutor {
+		return parseCommandModule(e, m)
 	}
 	if m.Executor != "" {
 		return parseExecutorModule(e, m)
@@ -806,6 +839,7 @@ func specModules(specYAML []byte) ([]appModule, map[string]string) {
 		return nil, bad
 	}
 	var out []appModule
+	version := specAppVersion(doc, specYAML)
 	for i, e := range specModuleEntries(doc) {
 		m, err := parseModuleEntry(e)
 		if err != nil {
@@ -816,9 +850,20 @@ func specModules(specYAML []byte) ([]appModule, map[string]string) {
 			bad[k] = err.Error()
 			continue
 		}
+		m.AppVersion = version
 		out = append(out, m)
 	}
 	return out, bad
+}
+
+// specAppVersion: the spec's `version:`, else "spec-" + the first 12 hex of the
+// spec's sha256 (any edit is then a new version).
+func specAppVersion(doc map[string]any, specYAML []byte) string {
+	if v := strings.TrimSpace(specStr(doc["version"])); v != "" && len(v) <= 64 && !strings.ContainsAny(v, "\n\r") {
+		return v
+	}
+	h := sha256.Sum256(specYAML)
+	return "spec-" + hex.EncodeToString(h[:])[:12]
 }
 
 // moduleSpecSource reads the spec a module is declared in: the caller's own
@@ -1112,7 +1157,17 @@ func moduleListItem(name string, m appModule) gin.H {
 		"run": m.Run, "versions": []string{m.digest()},
 		"limits": gin.H{"cpu": m.Limits.CPU, "memory": m.Limits.memory(), "timeout_s": m.Limits.TimeoutS,
 			"gpu": false, "network": "none", "max_output": "1 MiB", "max_inputs": "256 KiB"}}
-	if m.Executor != "" {
+	if m.Command != "" {
+		// An app-command service: the offering app's own code, run by the home
+		// scheduler as the caller. No image; its one limit is the wall clock.
+		item["kind"], item["executor"], item["command"] = "service", appCommandExecutor, m.Command
+		for _, k := range []string{"image", "digest", "run"} {
+			delete(item, k)
+		}
+		item["versions"] = []string{m.AppVersion}
+		item["limits"] = gin.H{"timeout_s": m.Limits.TimeoutS, "gpu": false, "max_inputs": "256 KiB",
+			"max_output": "1 MiB (items up to 16 MiB)"}
+	} else if m.Executor != "" {
 		// Offered on a built-in executor: Lumid runs it, so no image or limits.
 		base := measureRegistry[m.Executor]
 		item["kind"], item["executor"], item["share"] = "service", m.Executor, base.Share

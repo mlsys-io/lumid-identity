@@ -11,6 +11,8 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"log"
 	"math/rand"
 	"net/http"
@@ -58,6 +60,9 @@ const (
 	// 3 is enough to ride out genuine picker crashes (pod eviction, rollout,
 	// node drain) while capping a self-inflicted loop at three blast radii.
 	maxClaimAttempts = 3
+	// intentResultMax: the largest result body kept, below the MEDIUMTEXT
+	// result column's 16 MiB.
+	intentResultMax = 15 << 20
 )
 
 // insertIntent enqueues an intent and returns its id. `payload` may carry a
@@ -67,6 +72,12 @@ const (
 // PRIVATE repos can clone (this is why plain /me/apps installs of a private
 // repo used to 404 even before the queue was broken).
 func insertIntent(action, userSub string, payload map[string]any) (string, error) {
+	return insertIntentTx(common.DB, action, userSub, payload)
+}
+
+// insertIntentTx is insertIntent inside the caller's transaction (db), so an
+// intent and what points at it are committed together.
+func insertIntentTx(db *gorm.DB, action, userSub string, payload map[string]any) (string, error) {
 	if payload == nil {
 		payload = map[string]any{}
 	}
@@ -89,7 +100,7 @@ func insertIntent(action, userSub string, payload map[string]any) (string, error
 		Bearer:  bearer,
 		Status:  "pending",
 	}
-	if err := common.DB.Create(&row).Error; err != nil {
+	if err := db.Create(&row).Error; err != nil {
 		return "", err
 	}
 	return row.ID, nil
@@ -130,6 +141,8 @@ func InternalMeIntentsClaim(c *gin.Context) {
 	common.DB.Model(&models.MeAppIntent{}).
 		Where("status = ? AND claimed_at < ?", "claimed", stale).
 		Updates(map[string]any{"status": "pending", "claimed_at": nil})
+	// A command service cancelled before the scheduler took it never starts.
+	sweepCancelledServiceCommands()
 
 	var claimed []claimedIntent
 	err := common.DB.Transaction(func(tx *gorm.DB) error {
@@ -181,6 +194,12 @@ func InternalMeIntentsClaim(c *gin.Context) {
 			// login JWT in `bearer` is not — see lqt_strategy_pat.go. Merged here,
 			// never persisted, exactly like `bearer`.
 			attachLQTStrategyPAT(rows[i].Action, rows[i].UserSub, p)
+			// A command service runs as its CALLER: their bearer is minted now,
+			// at claim time, for this one run (me_measure_command.go). Merged
+			// here, never persisted.
+			if rows[i].Action == serviceCommandAction {
+				attachServiceCommandBearer(rows[i].UserSub, p)
+			}
 			claimed = append(claimed, claimedIntent{
 				IntentID: rows[i].ID,
 				Action:   rows[i].Action,
@@ -316,6 +335,13 @@ func InternalMeIntentAlive(c *gin.Context) {
 		fail(c, http.StatusConflict, 1409, "intent is not claimed")
 		return
 	}
+	// A service_command whose measurement was cancelled, timed out or settled
+	// is told to stop (LumidOS polls this every couple of minutes and kills the
+	// command on cancel: true); its bearer can spend nothing more either way.
+	if stop, why := commandCancelled(id); stop {
+		ok_(c, "alive", gin.H{"intent_id": id, "cancel": true, "why": why})
+		return
+	}
 	ok_(c, "alive", gin.H{"intent_id": id})
 }
 
@@ -329,11 +355,6 @@ func InternalMeIntentResult(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid intent id")
 		return
 	}
-	var result map[string]any
-	if err := c.ShouldBindJSON(&result); err != nil {
-		fail(c, http.StatusBadRequest, 1400, "invalid result body")
-		return
-	}
 	// A run credential may report only the Run-now intent it was minted for,
 	// and only for its own user (the user predicate is added to the UPDATE).
 	cred := runCredentialOf(c)
@@ -341,13 +362,56 @@ func InternalMeIntentResult(c *gin.Context) {
 		fail(c, http.StatusForbidden, 1403, "run credential is bound to another intent")
 		return
 	}
+	// The result column is MEDIUMTEXT (16 MiB) and prod runs strict mode, so a
+	// bigger result would be a failed UPDATE nobody reads. Over the cap it is
+	// recorded as a failure in words (and a command's measurement fails with
+	// the same words) instead.
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, intentResultMax+1))
+	if err != nil {
+		fail(c, http.StatusBadRequest, 1400, "invalid result body")
+		return
+	}
+	var result map[string]any
+	if len(raw) <= intentResultMax {
+		if err := json.Unmarshal(raw, &result); err != nil {
+			fail(c, http.StatusBadRequest, 1400, "invalid result body")
+			return
+		}
+	}
 	rb, _ := json.Marshal(result)
+	if len(raw) > intentResultMax || len(rb) > intentResultMax {
+		n := int64(len(raw))
+		if len(raw) > intentResultMax {
+			rest, _ := io.Copy(io.Discard, c.Request.Body)
+			n += rest
+		}
+		if len(rb) > len(raw) {
+			n = int64(len(rb))
+		}
+		why := fmt.Sprintf("the results were too large to keep: %.1f MB (at most %d MB are kept)",
+			float64(n)/(1<<20), intentResultMax>>20)
+		rb, _ = json.Marshal(map[string]any{"ok": false, "error": why})
+		q := common.DB.Model(&models.MeAppIntent{}).Where("id = ?", id)
+		if cred != nil {
+			q = q.Where("user_sub = ?", cred.UserID)
+		}
+		if res := q.Updates(map[string]any{"status": "failed", "result": string(rb), "completed_at": time.Now()}); res.Error == nil &&
+			res.RowsAffected > 0 {
+			var action string
+			common.DB.Model(&models.MeAppIntent{}).Where("id = ?", id).Pluck("action", &action)
+			if action == serviceCommandAction {
+				appCommandSettleIntent(id, rb)
+			}
+		}
+		fail(c, http.StatusRequestEntityTooLarge, 1413, why)
+		return
+	}
 	status := "failed"
 	if ok, _ := installResultOK(rb); ok {
 		status = "done"
 	}
 	var rowsAffected int64
-	err := retryTxConflict("[me-intents] intent result "+id, func() error {
+	err = retryTxConflict("[me-intents] intent result "+id, func() error {
 		q := common.DB.Model(&models.MeAppIntent{}).Where("id = ?", id)
 		if cred != nil {
 			q = q.Where("user_sub = ?", cred.UserID)
@@ -364,6 +428,12 @@ func InternalMeIntentResult(c *gin.Context) {
 	if rowsAffected == 0 {
 		fail(c, http.StatusNotFound, 1404, "intent not found")
 		return
+	}
+	// A command service's result settles its measurement (me_measure_command.go).
+	var action string
+	common.DB.Model(&models.MeAppIntent{}).Where("id = ?", id).Pluck("action", &action)
+	if action == serviceCommandAction {
+		appCommandSettleIntent(id, rb)
 	}
 	ok_(c, "recorded", gin.H{"intent_id": id, "status": status})
 }

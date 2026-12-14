@@ -26,3 +26,17 @@ func TestAppDataFilesAreOwnerWritable(t *testing.T) {
 		}
 	}
 }
+
+// Round 12: an app's agent files save with the spec, for any owner (text, not code); odd paths are refused.
+func TestAgentFilesAreOwnerWritable(t *testing.T) {
+	for _, p := range []string{"agents/analyst/prompt.md", "agents/analyst/cards/numbers.md", "agents/analyst/versions/fix-1/cards/structure.md", "agents/analyst/versions/v2/prompt.md"} {
+		if !workflowDefFileRe.MatchString(p) || !appFileIntentPathOK(p) || !appFileIntentOpOK(p, "write") || !appFileIntentOpOK(p, "delete") || appFileIsCode(p) {
+			t.Errorf("%s: should save with the spec, for any owner", p)
+		}
+	}
+	for _, p := range []string{"agents/../x.md", "agents/a/versions/../prompt.md", "agents/a/cards/x.py", "agents/a/history/v1/prompt.md", "agents/a/b/prompt.md", "agents/a.b/prompt.md"} {
+		if workflowDefFileRe.MatchString(p) || appFileIntentPathOK(p) {
+			t.Errorf("%s: must be refused", p)
+		}
+	}
+}

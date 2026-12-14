@@ -29,14 +29,18 @@ import (
 //   - An offer that stops being offered is left as it is (said in notes).
 
 type appOffer struct {
-	ID       string            `json:"id"`
-	Title    string            `json:"title"`
-	About    string            `json:"about"`
-	Executor string            `json:"executor"`
-	Inputs   map[string]string `json:"inputs"`
-	Setup    map[string]any    `json:"setup"`
-	Supply   map[string]any    `json:"supply"`
-	Public   bool              `json:"public"`
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	About    string `json:"about"`
+	Executor string `json:"executor"`
+	// Command: an app-command service (round 12): the path of the command in
+	// the app's bundle. Only an admin publisher may offer one; it gets its own
+	// line "<app>.<id>" on the executor app-command.
+	Command string            `json:"command"`
+	Inputs  map[string]string `json:"inputs"`
+	Setup   map[string]any    `json:"setup"`
+	Supply  map[string]any    `json:"supply"`
+	Public  bool              `json:"public"`
 }
 
 type appOffersBody struct {
@@ -86,7 +90,29 @@ func offerRow(sub, app string, o appOffer, admin bool, rows []models.ServiceCata
 		title = o.ID
 	}
 	words = map[string]any{"title": trimTo(title, 120), "about": trimTo(o.About, 1024), "owner_sub": sub, "owner_app": app}
-	if o.Executor != "" {
+	if o.Executor == appCommandExecutor && o.Command == "" {
+		o.Command = o.ID // the command of the module's own name
+	}
+	if o.Command != "" {
+		if o.Executor != "" && o.Executor != appCommandExecutor {
+			return "", nil, nil, fmt.Sprintf("%s: a command service runs on %s, not %s", name, appCommandExecutor,
+				o.Executor)
+		}
+		if !admin {
+			return "", nil, nil, fmt.Sprintf("%s: only apps Lumid publishes (an admin's) may offer a command "+
+				"service; it was not registered", name)
+		}
+		if len(o.Inputs) == 0 {
+			return "", nil, nil, fmt.Sprintf("%s: a command service declares its inputs (inputs: {name: what it "+
+				"is}); only those names are passed to the command, so it was not registered", name)
+		}
+		id = name
+		words["executor"], words["tier"], words["aliases"] = appCommandExecutor, "app", name
+		if o.Supply == nil {
+			// A new line starts small: two at a time, one per person.
+			o.Supply = map[string]any{"capacity": 2, "per_user": map[string]any{"running": 1}}
+		}
+	} else if o.Executor != "" {
 		if !isOfferableExecutor(o.Executor) {
 			return "", nil, nil, fmt.Sprintf("%s: %q is not an executor Lumid runs", name, o.Executor)
 		}
@@ -161,8 +187,15 @@ func registerOffers(db *gorm.DB, sub, app string, offers []appOffer, admin bool)
 		offered[id] = true
 		var cur models.ServiceCatalog
 		if db.First(&cur, "id = ?", id).Error != nil {
+			executor, aliases := "module", id
+			if e, has := words["executor"].(string); has && e != "" {
+				executor = e
+			}
+			if a, has := words["aliases"].(string); has && a != "" {
+				aliases = a
+			}
 			row := models.ServiceCatalog{ID: id, Tier: "app", Title: words["title"].(string),
-				About: words["about"].(string), Executor: "module", Aliases: id, OwnerSub: sub, OwnerApp: app,
+				About: words["about"].(string), Executor: executor, Aliases: aliases, OwnerSub: sub, OwnerApp: app,
 				Capacity: 1, PerUserRunning: 1, DefaultSetup: "{}"}
 			if err := db.Create(&row).Error; err != nil {
 				return res, err

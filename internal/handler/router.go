@@ -298,6 +298,14 @@ func Register(r *gin.Engine) {
 			me.GET("/services/mine", MeServicesMine)
 			// A run's measurements and their job logs: the run page, during and after the run (2026-12-11).
 			me.GET("/runs/measurements", MeRunMeasurements)
+			// A run's items, patterns and judge (C3), and two runs compared item by item (C4); round 12.
+			me.GET("/runs/items", MeRunItems)
+			me.GET("/apps/:app/compare", MeAppCompare)
+			// New-app templates declared by the apps an admin published (round 12).
+			me.GET("/app-templates", MeAppTemplates)
+			// Keep a version: its changes become the app's own (round 12; base_sha required).
+			me.POST("/apps/:app/versions/keep", MeVersionKeep)
+			me.POST("/apps/:app/agents/:agent/keep", MeAgentKeep)
 			// Pressed runs not finished yet: the chat rail's Running box (the feed has a run only at its end).
 			me.GET("/runs/in-flight", MeRunsInFlight)
 			me.GET("/runs/measurements/logs", MeRunMeasurementLogs)
@@ -737,6 +745,8 @@ func Register(r *gin.Engine) {
 			// very tools that had just created it.
 			internal.POST("/app-spec", InternalAppSpecRecord)
 			internal.POST("/app-offers", InternalAppOffers)
+			// A running service_command's progress ("14 of 36 questions"), best effort (round 12).
+			internal.POST("/service-commands/progress", InternalServiceCommandProgress)
 			// Claude Code quota reporter — each account's cron/stop-hook
 			// POSTs here; no user session, only X-Bridge-Secret.
 			internal.POST("/claude-quota/report", InternalClaudeQuotaReport)

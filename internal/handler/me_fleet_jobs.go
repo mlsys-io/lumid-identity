@@ -1063,6 +1063,8 @@ type fleetTask struct {
 	Error  string
 	// The FlowMesh worker it was given (me_run_placement reads it; never sent on as is).
 	Worker string
+	// FinishedTS: when it finished (epoch seconds), 0 when not yet or unknown.
+	FinishedTS float64
 }
 
 // fleetErrorMax bounds a step's failure text: a traceback is useful, a
@@ -1081,11 +1083,12 @@ func fleetTaskListing(c *gin.Context, base, workflowID, bearer string) map[strin
 		return out
 	}
 	var tasks []struct {
-		TaskID    string  `json:"task_id"`
-		Status    string  `json:"status"`
-		Error     *string `json:"error"`
-		LastError *string `json:"last_error"`
-		Worker    *string `json:"assigned_worker"`
+		TaskID    string   `json:"task_id"`
+		Status    string   `json:"status"`
+		Error     *string  `json:"error"`
+		LastError *string  `json:"last_error"`
+		Worker    *string  `json:"assigned_worker"`
+		Finished  *float64 `json:"finished_ts"`
 		Task      struct {
 			Metadata struct {
 				Name string `json:"name"`
@@ -1114,7 +1117,11 @@ func fleetTaskListing(c *gin.Context, base, workflowID, bearer string) map[strin
 		if t.Worker != nil {
 			worker = *t.Worker
 		}
-		out[t.TaskID] = fleetTask{Name: name, Status: t.Status, Error: msg, Worker: worker}
+		finished := 0.0
+		if t.Finished != nil {
+			finished = *t.Finished
+		}
+		out[t.TaskID] = fleetTask{Name: name, Status: t.Status, Error: msg, Worker: worker, FinishedTS: finished}
 	}
 	return out
 }

@@ -344,7 +344,11 @@ func MeUpdateAppConfig(c *gin.Context) {
 // data/sets/<name>.(json|jsonl|csv): an app's own data file (Studio "Add data",
 // 2026-11-30) — saved with the spec entry that points at it. Its own folder, so
 // an upload can never overwrite a runtime file under data/.
-var workflowDefFileRe = regexp.MustCompile(`^(workflows/[A-Za-z0-9._-]+\.ya?ml|notes/[A-Za-z0-9._-]+\.md|commands/[A-Za-z0-9_]+\.py|data/sets/[A-Za-z0-9._-]+\.(json|jsonl|csv))$`)
+// agents/<id>/…: an app's agent (spec `agents:`, Round 12) — its prompt, its cards and a version's own copies.
+// Folder names are ids (no dots, so never ".."). Mirrors the LumidOS picker's rule.
+var workflowDefFileRe = regexp.MustCompile(`^(workflows/[A-Za-z0-9._-]+\.ya?ml|notes/[A-Za-z0-9._-]+\.md|commands/[A-Za-z0-9_]+\.py|data/sets/[A-Za-z0-9._-]+\.(json|jsonl|csv)|` + agentFilePattern + `)$`)
+
+const agentFilePattern = `agents/[A-Za-z0-9_-]+/(prompt\.md|cards/[A-Za-z0-9._-]+\.md|versions/[A-Za-z0-9_-]+/(prompt\.md|cards/[A-Za-z0-9._-]+\.md))`
 
 // MeAppFile — GET /me/apps/:app/files?path=<rel>
 //

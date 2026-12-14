@@ -87,3 +87,17 @@ type MeasureRequest struct {
 }
 
 func (MeasureRequest) TableName() string { return "measure_requests" }
+
+// MeasureItems holds a measurement's C3 items when they are too large to stay
+// inline in its result (round 12, 2026-12-14): an app-command service's
+// outputs.items over 1 MiB (at most 16 MiB) are kept here, and the result's
+// value says items_file instead. One row per measurement; a re-run replaces it.
+type MeasureItems struct {
+	Key       string    `gorm:"column:mkey;primaryKey;size:64" json:"key"`
+	Items     string    `gorm:"column:items;type:longtext" json:"-"` // a JSON array of items
+	Count     int       `gorm:"column:item_count;not null;default:0" json:"count"`
+	Bytes     int       `gorm:"column:bytes;not null;default:0" json:"bytes"`
+	CreatedAt time.Time `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+}
+
+func (MeasureItems) TableName() string { return "measure_items" }

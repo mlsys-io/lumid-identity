@@ -40,6 +40,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -68,9 +69,10 @@ type publicModule struct {
 // publicApp is what the index remembers of one published app: its head, so
 // an unchanged app is not re-fetched, and its public modules.
 type publicApp struct {
-	head    string
-	title   string
-	modules []appModule // public and valid only
+	head      string
+	title     string
+	modules   []appModule   // public and valid only
+	templates []appTemplate // its New-app templates (app_templates.go), when valid
 }
 
 type publicModuleIndex struct {
@@ -179,6 +181,19 @@ func publicAppModules(spec []byte) []appModule {
 	return out
 }
 
+// publicAppTemplates: a spec's templates, or none when its block is invalid.
+func publicAppTemplates(spec []byte) []appTemplate {
+	var doc map[string]any
+	if yaml.Unmarshal(spec, &doc) != nil || doc == nil {
+		return nil
+	}
+	ts, err := specTemplates(doc)
+	if err != nil {
+		return nil
+	}
+	return ts
+}
+
 // refresh rebuilds the index once. On a listing failure nothing changes but
 // the error; an app whose spec cannot be read keeps its previous entry.
 func (ix *publicModuleIndex) refresh(ctx context.Context) {
@@ -227,7 +242,8 @@ func (ix *publicModuleIndex) refresh(ctx context.Context) {
 				}
 				return
 			}
-			apps[key] = publicApp{head: r.Head, title: r.Title, modules: publicAppModules(spec)}
+			apps[key] = publicApp{head: r.Head, title: r.Title, modules: publicAppModules(spec),
+				templates: publicAppTemplates(spec)}
 		}(r, key)
 	}
 	wg.Wait()

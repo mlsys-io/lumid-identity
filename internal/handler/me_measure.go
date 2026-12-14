@@ -78,6 +78,8 @@ type measurePlan struct {
 	workflow    string // FlowMesh graph to submit
 	site        string
 	name        string
+	// command: an app-command service's job (me_measure_command.go).
+	command *commandJob
 }
 
 type measureInstrument struct {
@@ -452,7 +454,7 @@ type measureBody struct {
 // me_measure_public_modules.go), minus the apps the caller's own installs
 // shadow.
 func MeMeasureInstruments(c *gin.Context) {
-	sub, authed := currentUserID(c)
+	sub, authed := measureCaller(c)
 	if !authed {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
@@ -512,7 +514,7 @@ func MeMeasureInstruments(c *gin.Context) {
 
 // MeMeasure: POST /me/measure.
 func MeMeasure(c *gin.Context) {
-	sub, authed := currentUserID(c)
+	sub, authed := measureCaller(c)
 	if !authed {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
@@ -522,7 +524,29 @@ func MeMeasure(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid body: "+err.Error())
 		return
 	}
+	// A command service's own bearer (me_measure_command.go): its calls are
+	// the caller's, labelled with the caller's app, workflow and the command's
+	// run id whatever the body says, so they are charged and budgeted as the
+	// caller's and summed into the command's cost. It may not start another
+	// command service (no chains of commands running as someone else).
+	fromCommand := commandBearerClaims(c)
+	if fromCommand != nil {
+		b.App, b.Workflow, b.RunID = fromCommand.App, fromCommand.Loop, fromCommand.RunID
+	}
 	inst, known := measureRegistry[b.Instrument]
+	if !known {
+		if off, refusal, isCommand := commandOfferFor(sub, b.Instrument); isCommand {
+			if refusal != nil {
+				fail(c, refusal.code, 1000+refusal.code, refusal.why)
+				return
+			}
+			if fromCommand != nil {
+				fail(c, http.StatusForbidden, 1403, "a command service cannot start another command service")
+				return
+			}
+			inst, known = commandInstrument(off), true
+		}
+	}
 	if !known {
 		// An app compute module: "<app>.<module>" (the caller's own install)
 		// or "<owner>/<app>.<module>" (a public one). Refusals in words —
@@ -532,6 +556,12 @@ func MeMeasure(c *gin.Context) {
 		// are the old name's.
 		mod, _, isModule, refusal := resolveModule(sub, b.Instrument, b.App)
 		switch {
+		case isModule && refusal == nil && mod.Command != "":
+			// A command module no offer registered: it runs only once its app is
+			// published by an admin (its line is the offer).
+			fail(c, http.StatusForbidden, 1403, b.Instrument+" runs a command; it can be measured only once an "+
+				"admin publishes its app, which registers it as a service")
+			return
 		case isModule && refusal == nil && mod.Executor != "":
 			// The app offers it on a built-in executor: one line per executor.
 			inst, known = measureRegistry[mod.Executor]
@@ -576,6 +606,11 @@ func MeMeasure(c *gin.Context) {
 	key := measureKey(inst.keyName(), plan.version, plan.keyed())
 	labels := models.MeasureRequest{UserSub: sub, Key: key, App: fleetClip(b.App, 128),
 		Workflow: fleetClip(b.Workflow, 128), RunID: fleetClip(b.RunID, 200)}
+	if plan.command != nil {
+		job := *plan.command
+		job.CallerApp, job.CallerWorkflow, job.CallerRunID = labels.App, labels.Workflow, labels.RunID
+		plan.command = &job
+	}
 
 	var row models.MeasureResult
 	found := common.DB.First(&row, "mkey = ?", key).Error == nil
@@ -744,6 +779,11 @@ func MeMeasure(c *gin.Context) {
 		_, _, err = lqtMeasureSubmit(&row, sub)
 	} else if inst.executor == "llm" {
 		err = llmMeasureSubmit(&row, plan, sub, labels.App)
+	} else if inst.executor == appCommandExecutor {
+		now := time.Now()
+		row.AdmittedAt = &now // no line: it starts now
+		common.DB.Model(&row).Update("admitted_at", now)
+		err = appCommandSubmit(&row, plan)
 	} else {
 		err = measureSubmit(c, &row, plan, sub, b.App)
 	}
@@ -764,7 +804,7 @@ func MeMeasure(c *gin.Context) {
 
 // MeMeasureGet: GET /me/measure/:key — the same object, advanced.
 func MeMeasureGet(c *gin.Context) {
-	sub, authed := currentUserID(c)
+	sub, authed := measureCaller(c)
 	if !authed {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
@@ -884,6 +924,10 @@ func measureAdvance(c *gin.Context, row *models.MeasureResult) {
 		llmAdvance(row)
 		return
 	}
+	if row.Executor == appCommandExecutor {
+		appCommandAdvance(row)
+		return
+	}
 	if row.ExecutorRef == "" {
 		if time.Since(measureStartedAt(row)) > measureClaimStale {
 			measureSettle(row, "failed", "", "the submission did not complete; asking again retries it")
@@ -997,6 +1041,10 @@ func measureRespond(c *gin.Context, code int, row *models.MeasureResult, sub str
 			if strings.HasSuffix(ref, row.Version) {
 				label = tag
 			}
+		}
+	} else if row.Executor == appCommandExecutor {
+		if i := strings.LastIndex(row.Version, "@"); i >= 0 {
+			label = row.Version[i+1:]
 		}
 	} else if row.Instrument == "mlsys-simulator" {
 		for ref, tag := range mlsysImages() {

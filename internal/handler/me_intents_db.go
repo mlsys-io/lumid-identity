@@ -130,6 +130,8 @@ func InternalMeIntentsClaim(c *gin.Context) {
 	common.DB.Model(&models.MeAppIntent{}).
 		Where("status = ? AND claimed_at < ?", "claimed", stale).
 		Updates(map[string]any{"status": "pending", "claimed_at": nil})
+	// A command service cancelled before the scheduler took it never starts.
+	sweepCancelledServiceCommands()
 
 	var claimed []claimedIntent
 	err := common.DB.Transaction(func(tx *gorm.DB) error {
@@ -181,6 +183,12 @@ func InternalMeIntentsClaim(c *gin.Context) {
 			// login JWT in `bearer` is not — see lqt_strategy_pat.go. Merged here,
 			// never persisted, exactly like `bearer`.
 			attachLQTStrategyPAT(rows[i].Action, rows[i].UserSub, p)
+			// A command service runs as its CALLER: their bearer is minted now,
+			// at claim time, for this one run (me_measure_command.go). Merged
+			// here, never persisted.
+			if rows[i].Action == serviceCommandAction {
+				attachServiceCommandBearer(rows[i].UserSub, p)
+			}
 			claimed = append(claimed, claimedIntent{
 				IntentID: rows[i].ID,
 				Action:   rows[i].Action,
@@ -364,6 +372,12 @@ func InternalMeIntentResult(c *gin.Context) {
 	if rowsAffected == 0 {
 		fail(c, http.StatusNotFound, 1404, "intent not found")
 		return
+	}
+	// A command service's result settles its measurement (me_measure_command.go).
+	var action string
+	common.DB.Model(&models.MeAppIntent{}).Where("id = ?", id).Pluck("action", &action)
+	if action == serviceCommandAction {
+		appCommandSettleIntent(id, rb)
 	}
 	ok_(c, "recorded", gin.H{"intent_id": id, "status": status})
 }

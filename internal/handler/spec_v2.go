@@ -893,6 +893,13 @@ func specV2ChainError(doc map[string]any) error {
 	if err := specModulesError(doc); err != nil {
 		problems = append(problems, err)
 	}
+	// Round 12 (C1): agents and New-app templates (LumidOS's spec check says the same).
+	if err := specAgentsError(doc); err != nil {
+		problems = append(problems, err)
+	}
+	if err := specTemplatesError(doc); err != nil {
+		problems = append(problems, err)
+	}
 	for _, key := range []string{"workflows", "loops"} {
 		for _, w := range asList(doc[key]) {
 			wm := asMap(w)

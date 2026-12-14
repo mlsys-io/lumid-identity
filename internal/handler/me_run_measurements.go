@@ -118,6 +118,9 @@ func measurementWhere(row models.MeasureResult) string {
 			return "LLM pool · " + m
 		}
 		return "LLM pool"
+	case appCommandExecutor:
+		app, _ := splitOfferID(row.Instrument)
+		return "Command service · " + app + " (home scheduler, model calls on the LLM line)"
 	}
 	return ""
 }
@@ -194,6 +197,13 @@ func measurementRow(req models.MeasureRequest, row models.MeasureResult) gin.H {
 	}
 	if s, found := serviceByID(row.Service); found {
 		e["title"] = s.Title
+	}
+	if row.Executor == appCommandExecutor && (row.Status == "queued" || row.Status == "running") &&
+		row.AdmittedAt != nil {
+		// While it runs: the model calls it has made as the caller so far.
+		u := commandInnerUsage(&row)
+		e["progress"] = gin.H{"llm_calls": u.Calls, "llm_running": u.Running, "llm_reused": u.Reused,
+			"cost_usd": u.CostUSD, "tokens_in": u.TokensIn, "tokens_out": u.TokensOut}
 	}
 	if line := serviceLineFor(&row); line != nil && !line.Admitted {
 		words := serviceLineWords(*line)

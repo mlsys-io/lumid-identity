@@ -489,11 +489,26 @@ type queuedPlan struct {
 	Name     string `json:"name,omitempty"`
 	App      string `json:"app,omitempty"`      // the requesting app (labels the fleet job)
 	Workflow string `json:"workflow,omitempty"` // the requesting workflow (a GPU precheck reads it)
+	// Command: an app-command service's job, queued for the scheduler on admission.
+	Command *commandJob `json:"command,omitempty"`
 }
 
 func encodeQueuedPlan(p measurePlan, app, workflow string) string {
-	s, _ := canonicalJSON(queuedPlan{Graph: p.workflow, Site: p.site, Name: p.name, App: app, Workflow: workflow})
+	s, _ := canonicalJSON(queuedPlan{Graph: p.workflow, Site: p.site, Name: p.name, App: app, Workflow: workflow,
+		Command: p.command})
 	return s
+}
+
+// lineInstrument: the instrument a waiting row is admitted with — the registry's,
+// or, for a command service (not in the registry), just its precheck.
+func lineInstrument(row *models.MeasureResult) (measureInstrument, bool) {
+	if inst, known := measureRegistry[row.Instrument]; known {
+		return inst, true
+	}
+	if row.Executor == appCommandExecutor {
+		return measureInstrument{Name: row.Instrument, precheck: appCommandPrecheck}, true
+	}
+	return measureInstrument{}, false
 }
 
 // bgGin: a gin context carrying only a context — the fleet helpers read
@@ -560,8 +575,8 @@ func serviceAdmit(c *gin.Context, s models.ServiceCatalog) {
 		row := byKey[key]
 		var qp queuedPlan
 		_ = json.Unmarshal([]byte(row.QueuedPlan), &qp)
-		plan := measurePlan{workflow: qp.Graph, site: qp.Site, name: qp.Name, material: lqtMaterial(row)}
-		inst, known := measureRegistry[row.Instrument]
+		plan := measurePlan{workflow: qp.Graph, site: qp.Site, name: qp.Name, material: lqtMaterial(row), command: qp.Command}
+		inst, known := lineInstrument(row)
 		if known && inst.userWait != nil {
 			if why := inst.userWait(row.ExecutorSub, qp.App, qp.Workflow); why != "" {
 				serviceHold(row, why)
@@ -614,8 +629,8 @@ func serviceAdmit(c *gin.Context, s models.ServiceCatalog) {
 func serviceAdmitDirect(c *gin.Context, row *models.MeasureResult) {
 	var qp queuedPlan
 	_ = json.Unmarshal([]byte(row.QueuedPlan), &qp)
-	plan := measurePlan{workflow: qp.Graph, site: qp.Site, name: qp.Name, material: lqtMaterial(row)}
-	if inst, ok := measureRegistry[row.Instrument]; ok && inst.precheck != nil {
+	plan := measurePlan{workflow: qp.Graph, site: qp.Site, name: qp.Name, material: lqtMaterial(row), command: qp.Command}
+	if inst, ok := lineInstrument(row); ok && inst.precheck != nil {
 		if why, wait := inst.precheck(c, row.ExecutorSub, plan, qp.App, qp.Workflow); why != "" {
 			if !wait {
 				measureSettle(row, "not_measured", "", why)
@@ -662,6 +677,8 @@ func serviceSubmit(c *gin.Context, row *models.MeasureResult, plan measurePlan, 
 		_, _, err = lqtMeasureSubmit(row, row.ExecutorSub)
 	case "llm":
 		err = errUnmanagedLLM
+	case appCommandExecutor:
+		err = appCommandSubmit(row, plan)
 	default:
 		err = measureSubmit(c, row, plan, row.ExecutorSub, app)
 	}

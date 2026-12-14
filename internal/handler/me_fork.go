@@ -329,12 +329,24 @@ func MeAppNew(c *gin.Context) {
 		Name    string `json:"name"`
 		Title   string `json:"title"`
 		Summary string `json:"summary"`
+		newAppTemplateBody
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		fail(c, http.StatusBadRequest, 1400, "invalid body")
 		return
 	}
+	// Starting from a template (app_templates.go): checked before anything is
+	// queued, so a wrong pick is refused in words.
+	fromTemplate, code, why := templateIntentFields(body.newAppTemplateBody)
+	if why != "" {
+		fail(c, code, 1000+code, why)
+		return
+	}
 	name := strings.TrimSpace(body.Name)
+	if name == "" && fromTemplate != nil && strings.TrimSpace(body.Title) != "" {
+		// One form: the name follows from the title.
+		name = newAppNameFrom(userID, strings.TrimSpace(body.Title))
+	}
 	if !newAppNameRe.MatchString(name) {
 		fail(c, http.StatusBadRequest, 1400, "the name is 3–64 lowercase letters, digits and hyphens, starting with a letter")
 		return
@@ -348,10 +360,16 @@ func MeAppNew(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "the title is at most 120 characters and the summary 500")
 		return
 	}
-	intentID := writeIntentDirect(userID, "new_app", map[string]any{
+	payload := map[string]any{
 		"as": name, "name": name, "title": title, "summary": summary,
 		"kind": "autoresearch", "template": "default",
-	})
+	}
+	// From a published template: template becomes {app, owner, id} (instead of
+	// the starter's name) and fields carries the form's values.
+	for k, v := range fromTemplate {
+		payload[k] = v
+	}
+	intentID := writeIntentDirect(userID, "new_app", payload)
 	if intentID == "" {
 		fail(c, http.StatusInternalServerError, 1500, "queue new app intent")
 		return

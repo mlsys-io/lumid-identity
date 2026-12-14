@@ -43,6 +43,7 @@ var AllTables = []interface{}{
 	&StorageQuota{},
 	&MeasureResult{},
 	&MeasureRequest{},
+	&MeasureItems{},
 	&ServiceCatalog{},
 	&DeprecatedUse{},
 	&MeAppExperiment{},

@@ -165,7 +165,7 @@ func sandboxPrecheck(c *gin.Context, sub string, plan measurePlan, app, workflow
 	// A measurement that never got a GPU (not_measured: no worker picked it up,
 	// refused) used nothing, so it does not count against the day.
 	today := gpuMeasurementsToday(sub)
-	if budget := gpuDailyBudget(sub); today >= int64(budget) {
+	if budget := gpuDailyBudget(sub); today >= int64(budget) && !lineUnlimited(sub) {
 		return fmt.Sprintf("your daily budget of %d GPU measurements is used; it resets over the next 24 hours", budget), false
 	}
 	req, _ := plan.material["gpu"].(map[string]any)
@@ -193,6 +193,9 @@ func sandboxSlotWait(sub, app, workflow string) string {
 		"AND (service = '' OR admitted_at IS NOT NULL)",
 		sub, "mlsys-sandbox", []string{"queued", "running"}).Count(&running)
 	limit := gpuRunningCap(sub)
+	if lineUnlimited(sub) {
+		limit = 1 << 20 // an admin: only the app's own parallel and the free GPUs bound it
+	}
 	if p := appParallel(sub, app, workflow); p > 0 && p < limit {
 		limit = p
 	}

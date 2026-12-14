@@ -307,7 +307,7 @@ func admit(rows []lineRow, s lineSupply) []string {
 		if r.Admitted {
 			continue
 		}
-		if s.PerUserRunning > 0 && running[r.Sub] >= s.PerUserRunning {
+		if s.PerUserRunning > 0 && running[r.Sub] >= s.PerUserRunning && !lineUnlimited(r.Sub) {
 			continue // at their quota: they wait, the next person goes ahead
 		}
 		out = append(out, r.Key)
@@ -372,7 +372,7 @@ func lineView(rows []lineRow, s lineSupply, key string, median *float64) lineInf
 	switch {
 	case s.Paused:
 		info.Held = "paused"
-	case s.PerUserRunning > 0 && running[me.Sub] >= s.PerUserRunning:
+	case s.PerUserRunning > 0 && running[me.Sub] >= s.PerUserRunning && !lineUnlimited(me.Sub):
 		info.Held = "your_quota"
 	}
 	if median != nil && s.Capacity > 0 && !s.Paused {
@@ -455,6 +455,9 @@ func serviceLineFor(row *models.MeasureResult) *lineInfo {
 // serviceQuotaRefusal: the door. A user over their daily quota, or with too
 // many waiting already, is refused in words (nothing is claimed).
 func serviceQuotaRefusal(s models.ServiceCatalog, sub string) string {
+	if lineUnlimited(sub) {
+		return ""
+	}
 	if s.PerUserDaily > 0 {
 		var today int64
 		common.DB.Model(&models.MeasureResult{}).
@@ -827,3 +830,33 @@ func lineAdmit(c *gin.Context, s models.ServiceCatalog) {
 	}
 	serviceAdmit(c, s)
 }
+
+// lineUnlimited: an admin carries no per-person limit on any line, nor on GPU
+// measurements (running cap, daily budget). Operator 2026-12-14: "admin account
+// has no limit". Capacity, pauses and free GPUs still apply. Cached a minute.
+var lineUnlimited = func(sub string) bool {
+	if sub == "" || common.DB == nil {
+		return false
+	}
+	lineAdminMu.Lock()
+	e, ok := lineAdminCache[sub]
+	lineAdminMu.Unlock()
+	if ok && time.Since(e.at) < time.Minute {
+		return e.admin
+	}
+	admin := measureIsAdmin(sub)
+	lineAdminMu.Lock()
+	lineAdminCache[sub] = lineAdminEntry{admin: admin, at: time.Now()}
+	lineAdminMu.Unlock()
+	return admin
+}
+
+type lineAdminEntry struct {
+	admin bool
+	at    time.Time
+}
+
+var (
+	lineAdminMu    sync.Mutex
+	lineAdminCache = map[string]lineAdminEntry{}
+)

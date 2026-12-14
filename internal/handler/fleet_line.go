@@ -162,21 +162,21 @@ func fleetLineNonce() string {
 // fleetLineEnqueue records a GPU job in its site's line and admits whoever's
 // turn it is (often this one, at once). Answers 202 with the job as it stands.
 func fleetLineEnqueue(c *gin.Context, sub string, s models.ServiceCatalog, b fleetRunBody, site, format, kind string) {
-	if s.PerUserDaily > 0 && !lineUnlimited(sub) {
-		if n := serviceUsedToday(s.ID, sub); n >= int64(s.PerUserDaily) {
-			fail(c, http.StatusTooManyRequests, 1429, "you have used today's "+itoaQ(s.PerUserDaily)+" jobs on "+
+	if daily := personLimit(sub, s.PerUserDaily); daily > 0 {
+		if n := serviceUsedToday(s.ID, sub); n >= int64(daily) {
+			fail(c, http.StatusTooManyRequests, 1429, "you have used today's "+itoaQ(daily)+" jobs on "+
 				s.Title+"; the count resets over the next 24 hours")
 			return
 		}
 	}
-	if s.PerUserLine > 0 && !lineUnlimited(sub) {
+	if line := personLimit(sub, s.PerUserLine); line > 0 {
 		var waiting int64
 		common.DB.Model(&models.MeFleetJob{}).
 			Where("line_service = ? AND user_sub = ? AND terminal = ? AND admitted_at IS NULL", s.ID, sub, false).
 			Count(&waiting)
-		if waiting >= int64(s.PerUserLine) {
+		if waiting >= int64(line) {
 			fail(c, http.StatusTooManyRequests, 1429, "you already have "+itoaQ(int(waiting))+" jobs waiting for "+
-				s.Title+" (at most "+itoaQ(s.PerUserLine)+"); a new one can join when one of them starts")
+				s.Title+" (at most "+itoaQ(line)+"); a new one can join when one of them starts")
 			return
 		}
 	}

@@ -307,7 +307,7 @@ func admit(rows []lineRow, s lineSupply) []string {
 		if r.Admitted {
 			continue
 		}
-		if s.PerUserRunning > 0 && running[r.Sub] >= s.PerUserRunning && !lineUnlimited(r.Sub) {
+		if lim := personLimit(r.Sub, s.PerUserRunning); lim > 0 && running[r.Sub] >= lim {
 			continue // at their quota: they wait, the next person goes ahead
 		}
 		out = append(out, r.Key)
@@ -372,7 +372,7 @@ func lineView(rows []lineRow, s lineSupply, key string, median *float64) lineInf
 	switch {
 	case s.Paused:
 		info.Held = "paused"
-	case s.PerUserRunning > 0 && running[me.Sub] >= s.PerUserRunning && !lineUnlimited(me.Sub):
+	case personLimit(me.Sub, s.PerUserRunning) > 0 && running[me.Sub] >= personLimit(me.Sub, s.PerUserRunning):
 		info.Held = "your_quota"
 	}
 	if median != nil && s.Capacity > 0 && !s.Paused {
@@ -455,27 +455,24 @@ func serviceLineFor(row *models.MeasureResult) *lineInfo {
 // serviceQuotaRefusal: the door. A user over their daily quota, or with too
 // many waiting already, is refused in words (nothing is claimed).
 func serviceQuotaRefusal(s models.ServiceCatalog, sub string) string {
-	if lineUnlimited(sub) {
-		return ""
-	}
-	if s.PerUserDaily > 0 {
+	if daily := personLimit(sub, s.PerUserDaily); daily > 0 {
 		var today int64
 		common.DB.Model(&models.MeasureResult{}).
 			Where("service = ? AND executor_sub = ? AND claimed_at > ? AND status <> ? AND cancelled_by = ''",
 				s.ID, sub, time.Now().Add(-24*time.Hour), "not_measured").Count(&today)
-		if today >= int64(s.PerUserDaily) {
-			return "you have used today's " + itoaQ(s.PerUserDaily) + " " + s.Title + " runs; " +
+		if today >= int64(daily) {
+			return "you have used today's " + itoaQ(daily) + " " + s.Title + " runs; " +
 				"identical ones are still answered from stored results, and the count resets over the next 24 hours"
 		}
 	}
-	if s.PerUserLine > 0 {
+	if line := personLimit(sub, s.PerUserLine); line > 0 {
 		var waiting int64
 		common.DB.Model(&models.MeasureResult{}).
 			Where("service = ? AND executor_sub = ? AND status = ? AND admitted_at IS NULL", s.ID, sub, "queued").
 			Count(&waiting)
-		if waiting >= int64(s.PerUserLine) {
+		if waiting >= int64(line) {
 			return "you already have " + itoaQ(int(waiting)) + " " + s.Title + " runs waiting (at most " +
-				itoaQ(s.PerUserLine) + "); new ones can join when one starts"
+				itoaQ(line) + "); new ones can join when one starts"
 		}
 	}
 	return ""
@@ -831,28 +828,50 @@ func lineAdmit(c *gin.Context, s models.ServiceCatalog) {
 	serviceAdmit(c, s)
 }
 
-// lineUnlimited: an admin carries no per-person limit on any line, nor on GPU
-// measurements (running cap, daily budget). Operator 2026-12-14: "admin account
-// has no limit". Capacity, pauses and free GPUs still apply. Cached a minute.
-var lineUnlimited = func(sub string) bool {
+// lineScale: how one person's limits scale, on every line and on measurements
+// (running caps, daily budgets, waiting counts, forced reruns). Operator
+// 2026-12-14: "superadmin has no limit. normal admin has 2x". So super_admin 0
+// (no per-person limit), admin 2, everyone else 1. Capacity, pauses and free
+// GPUs still apply to all. Cached a minute.
+var lineScale = func(sub string) int {
 	if sub == "" || common.DB == nil {
-		return false
+		return 1
 	}
 	lineAdminMu.Lock()
 	e, ok := lineAdminCache[sub]
 	lineAdminMu.Unlock()
 	if ok && time.Since(e.at) < time.Minute {
-		return e.admin
+		return e.scale
 	}
-	admin := measureIsAdmin(sub)
+	_, role := userEmailRole(sub)
+	k := roleLimitScale(role)
 	lineAdminMu.Lock()
-	lineAdminCache[sub] = lineAdminEntry{admin: admin, at: time.Now()}
+	lineAdminCache[sub] = lineAdminEntry{scale: k, at: time.Now()}
 	lineAdminMu.Unlock()
-	return admin
+	return k
+}
+
+func roleLimitScale(role string) int {
+	switch role {
+	case "super_admin":
+		return 0
+	case "admin":
+		return 2
+	}
+	return 1
+}
+
+// personLimit: limit n as it applies to sub. 0 means no limit, either because
+// none is set (n <= 0) or because sub is a super_admin.
+func personLimit(sub string, n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return n * lineScale(sub)
 }
 
 type lineAdminEntry struct {
-	admin bool
+	scale int
 	at    time.Time
 }
 

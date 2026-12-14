@@ -192,7 +192,7 @@ func sandboxSlotWait(sub, app, workflow string) string {
 	common.DB.Model(&models.MeasureResult{}).Where("executor_sub = ? AND instrument = ? AND status IN ? "+
 		"AND (service = '' OR admitted_at IS NOT NULL)",
 		sub, "mlsys-sandbox", []string{"queued", "running"}).Count(&running)
-	limit := measureLimit("MEASURE_GPU_RUNNING_CAP", 2)
+	limit := gpuRunningCap(sub)
 	if p := appParallel(sub, app, workflow); p > 0 && p < limit {
 		limit = p
 	}
@@ -327,8 +327,14 @@ func sandboxQueueTimedOut(c *gin.Context, row *models.MeasureResult, id fleetJob
 // decision 2026-11-28: a research round that has budget left (GPU-minutes) should
 // not stall on the daily RATE for one named account.
 func gpuDailyBudget(sub string) int {
-	def := measureLimit("MEASURE_GPU_DAILY_BUDGET", 12)
-	for _, pair := range strings.Split(os.Getenv("MEASURE_GPU_DAILY_BUDGET_USERS"), ",") {
+	return perUserLimit(sub, "MEASURE_GPU_DAILY_BUDGET", 12)
+}
+
+// perUserLimit: <name>_USERS ("<sub>=<n>,..."; a sub prefix of 8+ characters is
+// enough) for this user, else <name>, else def.
+func perUserLimit(sub, name string, def int) int {
+	def = measureLimit(name, def)
+	for _, pair := range strings.Split(os.Getenv(name+"_USERS"), ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
 		k = strings.TrimSpace(k)
 		if !ok || len(k) < 8 || !strings.HasPrefix(sub, k) {
@@ -339,6 +345,14 @@ func gpuDailyBudget(sub string) int {
 		}
 	}
 	return def
+}
+
+// gpuRunningCap: MEASURE_GPU_RUNNING_CAP (default 2) GPU measurements at once per
+// user, overridable per user with MEASURE_GPU_RUNNING_CAP_USERS in the same
+// "<sub>=<n>" shape as the daily budget. Operator 2026-12-14: lend one account
+// 7 GPUs for a few hours without raising every user's cap.
+func gpuRunningCap(sub string) int {
+	return perUserLimit(sub, "MEASURE_GPU_RUNNING_CAP", 2)
 }
 
 // gpuMeasurementsToday: the user's GPU measurements in the rolling 24 h the daily

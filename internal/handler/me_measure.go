@@ -209,7 +209,10 @@ const mlsysDefaultImages = "v0.1.3=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:3c9
 	"v0.1.5=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:0f9b82477a6fe9f881e81a8c63e6a9a298b4a65d50a5fa32d5ef51f9ca7f78c5," +
 	// v0.1.6: mlab.service.design — one design in, flat metrics + measured_on out (job design);
 	// the image MLSys Research's `simulate` module pins.
-	"v0.1.6=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:3c9bbf55f6d9a69b929d3bfa6b614f9b60afa9c01ca604e5195e207305eedb46"
+	"v0.1.6=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:3c9bbf55f6d9a69b929d3bfa6b614f9b60afa9c01ca604e5195e207305eedb46," +
+	// v0.1.9: design reports capacity under the SLA (#28); mlab.service_gpu prepare/score for a real GPU run as
+	// the mlsys-sandbox `design` job (#29). The image MLSys Research 0.10's `simulate` and `gpu_run` pin.
+	"v0.1.9=ghcr.io/mlsys-io/hello-mlsys-agent@sha256:995af1ec63716c8d19065ce104b0e80f4ee04f2252228cf0122bc82a84ae9a31"
 
 var mlsysJobs = map[string]bool{"evaluate": true, "design": true}
 

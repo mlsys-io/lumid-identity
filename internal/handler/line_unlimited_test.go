@@ -22,3 +22,13 @@ func TestAdmitSkipsQuotaForAdmins(t *testing.T) {
 		}
 	}
 }
+
+// measureQuota answers an admin before it reads anything.
+func TestMeasureQuotaSkipsAdmins(t *testing.T) {
+	prev := lineUnlimited
+	defer func() { lineUnlimited = prev }()
+	lineUnlimited = func(sub string) bool { return sub == "admin" }
+	if why, _ := measureQuota("admin", true, false); why != "" {
+		t.Fatalf("admin refused: %s", why)
+	}
+}

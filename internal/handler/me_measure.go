@@ -857,6 +857,11 @@ func measureVisible(row *models.MeasureResult, sub string) bool {
 // replace the running cap (the daily budget and the forced-rerun limit stay).
 // Rows waiting in a line never count as running.
 func measureQuota(sub string, fresh, managed bool) (string, int) {
+	// An admin has no per-person limit (operator 2026-12-14): not the running cap,
+	// the daily budget, nor the forced-rerun limit.
+	if lineUnlimited(sub) {
+		return "", 0
+	}
 	var running int64
 	common.DB.Model(&models.MeasureResult{}).
 		Where("executor_sub = ? AND status IN ? AND (service = '' OR admitted_at IS NOT NULL)",

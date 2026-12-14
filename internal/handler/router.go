@@ -742,6 +742,8 @@ func Register(r *gin.Engine) {
 			// very tools that had just created it.
 			internal.POST("/app-spec", InternalAppSpecRecord)
 			internal.POST("/app-offers", InternalAppOffers)
+			// A running service_command's progress ("14 of 36 questions"), best effort (round 12).
+			internal.POST("/service-commands/progress", InternalServiceCommandProgress)
 			// Claude Code quota reporter — each account's cron/stop-hook
 			// POSTs here; no user session, only X-Bridge-Secret.
 			internal.POST("/claude-quota/report", InternalClaudeQuotaReport)

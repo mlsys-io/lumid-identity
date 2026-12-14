@@ -22,7 +22,9 @@ package handler
 // time, level, source and message: no owner or node ids.
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -200,10 +202,14 @@ func measurementRow(req models.MeasureRequest, row models.MeasureResult) gin.H {
 	}
 	if row.Executor == appCommandExecutor && (row.Status == "queued" || row.Status == "running") &&
 		row.AdmittedAt != nil {
-		// While it runs: the model calls it has made as the caller so far.
+		// While it runs: the model calls it has made as the caller so far, and
+		// the command's own progress ("14 of 36 questions") when it posts one.
 		u := commandInnerUsage(&row)
-		e["progress"] = gin.H{"llm_calls": u.Calls, "llm_running": u.Running, "llm_reused": u.Reused,
+		e["llm_so_far"] = gin.H{"calls": u.Calls, "running": u.Running, "reused": u.Reused,
 			"cost_usd": u.CostUSD, "tokens_in": u.TokensIn, "tokens_out": u.TokensOut}
+		if p := commandProgressOf(context.Background(), row.Key); p != nil {
+			e["progress"] = p
+		}
 	}
 	if line := serviceLineFor(&row); line != nil && !line.Admitted {
 		words := serviceLineWords(*line)
@@ -280,6 +286,14 @@ func MeRunMeasurements(c *gin.Context) {
 	out := gin.H{"run_id": runID, "items": items}
 	// The run's steps as they go (LumidOS pushes them; see run_progress.go).
 	if p := runProgressOf(c.Request.Context(), sub, runID); p != nil {
+		// A command service's own progress shows on the step that measures with it.
+		live := map[string]map[string]any{}
+		for _, e := range items {
+			if pr, isMap := e["progress"].(map[string]any); isMap {
+				live[fmt.Sprint(e["instrument"])] = pr
+			}
+		}
+		foldCommandProgress(p["steps"], live)
 		out["steps"] = p["steps"]
 		out["current"] = p["current"]
 		out["steps_at"] = p["at"]

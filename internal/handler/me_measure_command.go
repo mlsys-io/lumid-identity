@@ -38,10 +38,12 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
@@ -58,7 +60,7 @@ const (
 	appCommandExecutor    = "app-command"
 	serviceCommandAction  = "service_command"
 	appCommandDefTimeoutS = 1800
-	appCommandMaxTimeoutS = 3600
+	appCommandMaxTimeoutS = 4 * 3600  // LumidOS runs a service_command for at most 4 h
 	appCommandOutputMax   = 1 << 20   // outputs other than items, as for a module
 	appCommandItemsInline = 200 << 10 // items above this (MBB's own cut) are kept in measure_items
 	appCommandItemsMax    = 16 << 20  // and refused above this
@@ -643,9 +645,12 @@ func attachServiceCommandBearer(sub string, p map[string]any) {
 	if common.DB.First(&u, "id = ?", sub).Error != nil {
 		return
 	}
+	// The bearer lives timeout_s + 10 min, timeout_s being the claim's own
+	// (the module's limits.timeout_s, default 1800 s), at most 4 h — what
+	// LumidOS lets a service_command run — so it outlasts the run and no more.
 	timeout := appCommandDefTimeoutS
 	if f, ok := moduleNumber(p["timeout_s"]); ok && f > 0 {
-		timeout = int(f)
+		timeout = min(int(f), appCommandMaxTimeoutS)
 	}
 	app, _ := p["caller_app"].(string)
 	wf, _ := p["caller_workflow"].(string)
@@ -748,4 +753,128 @@ func appCommandUsageBlock(row *models.MeasureResult, reused bool) gin.H {
 	}
 	out["cost_usd"], out["tokens_in"], out["tokens_out"], out["metered"] = cost, tin, tout, "measured"
 	return out
+}
+
+// ── Live progress ────────────────────────────────────────────────────────
+//
+//	POST /internal/service-commands/progress   (X-Bridge-Secret)
+//	     {measurement, intent_id, progress: {done, total, unit, text, at}}
+//
+// LumidOS posts it, best effort, while a service_command runs ("14 of 36
+// questions"). Only the newest is kept, in Redis for runProgressTTL, like a
+// run's step snapshot (run_progress.go). It is read back on the measurement's
+// row in /me/runs/measurements (`progress`) and folded into the caller's live
+// step for that service. A key that is not a claimed, running command is 404
+// or 409; the command must never fail on this.
+
+func commandProgressKey(mkey string) string { return "cmdprog:" + mkey }
+
+type commandProgressBody struct {
+	Measurement string         `json:"measurement"`
+	IntentID    string         `json:"intent_id"`
+	Progress    map[string]any `json:"progress"`
+}
+
+// InternalServiceCommandProgress: POST /internal/service-commands/progress.
+func InternalServiceCommandProgress(c *gin.Context) {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10)
+	var b commandProgressBody
+	if err := c.ShouldBindJSON(&b); err != nil {
+		fail(c, http.StatusBadRequest, 1400, "invalid body")
+		return
+	}
+	if !measureKeyRe.MatchString(b.Measurement) || !meIntentIDRe.MatchString(b.IntentID) {
+		fail(c, http.StatusNotFound, 1404, "no such command measurement")
+		return
+	}
+	var row models.MeasureResult
+	if common.DB.Select("mkey, executor, executor_ref, status").First(&row, "mkey = ?", b.Measurement).Error != nil ||
+		row.Executor != appCommandExecutor || row.ExecutorRef != "intent:"+b.IntentID {
+		fail(c, http.StatusNotFound, 1404, "no such command measurement")
+		return
+	}
+	var status string
+	common.DB.Model(&models.MeAppIntent{}).Where("id = ?", b.IntentID).Pluck("status", &status)
+	if row.Status != "running" || status != "claimed" {
+		fail(c, http.StatusConflict, 1409, "that command is not running (it settled, or was cancelled)")
+		return
+	}
+	p := cleanStepProgress(b.Progress)
+	if p == nil {
+		fail(c, http.StatusBadRequest, 1400, "progress is {done, total, unit, text, at}")
+		return
+	}
+	if _, has := p["at"]; !has {
+		p["at"] = float64(time.Now().Unix())
+	}
+	if common.Redis == nil {
+		ok(c, "", gin.H{"kept": false}) // a nicety: dropped without Redis, never an error
+		return
+	}
+	val, _ := json.Marshal(p)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+	defer cancel()
+	if err := common.Redis.Set(ctx, commandProgressKey(b.Measurement), val, runProgressTTL).Err(); err != nil {
+		ok(c, "", gin.H{"kept": false})
+		return
+	}
+	ok(c, "", gin.H{"kept": true})
+}
+
+// commandProgressOf: a running command's newest progress, nil when none.
+func commandProgressOf(ctx context.Context, mkey string) map[string]any {
+	if common.Redis == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	raw, err := common.Redis.Get(ctx, commandProgressKey(mkey)).Result()
+	if err != nil || raw == "" {
+		return nil
+	}
+	var v map[string]any
+	if json.Unmarshal([]byte(raw), &v) != nil {
+		return nil
+	}
+	return v
+}
+
+// foldCommandProgress puts each running command's progress on the caller's
+// live step that measures with it (by service name, else the step named for
+// it, else the only running step), unless the step's own is newer.
+func foldCommandProgress(steps any, byInstrument map[string]map[string]any) {
+	list, _ := steps.([]any)
+	if len(list) == 0 || len(byInstrument) == 0 {
+		return
+	}
+	var running []map[string]any
+	for _, s := range list {
+		if m, isMap := s.(map[string]any); isMap && m["status"] == "running" {
+			running = append(running, m)
+		}
+	}
+	newer := func(step, p map[string]any) bool {
+		own, _ := step["progress"].(map[string]any)
+		oa, _ := own["at"].(float64)
+		pa, _ := p["at"].(float64)
+		return own == nil || pa >= oa
+	}
+	for inst, p := range byInstrument {
+		var match map[string]any
+		for _, st := range running {
+			svc, _ := st["service"].(string)
+			id, _ := st["id"].(string)
+			if svc != "" && (svc == inst || strings.HasSuffix(svc, "/"+inst) || svc == moduleStageID(inst)) ||
+				id == moduleStageID(inst) {
+				match = st
+				break
+			}
+		}
+		if match == nil && len(running) == 1 && len(byInstrument) == 1 {
+			match = running[0]
+		}
+		if match != nil && newer(match, p) {
+			match["progress"] = p
+		}
+	}
 }

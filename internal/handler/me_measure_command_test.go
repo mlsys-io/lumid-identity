@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -33,7 +34,7 @@ func TestCommandModuleEntries(t *testing.T) {
 	// The C6 spelling of supply, a path command, and executor alone (command = id).
 	m, err = parseModuleEntry(map[string]any{"id": "propose_fix", "command": "commands/propose.py:propose",
 		"supply": map[string]any{"running": 2, "per_person_running": 1, "per_person_day": 20},
-		"limits": map[string]any{"timeout_s": 7200}})
+		"limits": map[string]any{"timeout_s": 20000}})
 	if err != nil || *m.Supply.Capacity != 2 || *m.Supply.Running != 1 || *m.Supply.Daily != 20 ||
 		m.Limits.TimeoutS != appCommandMaxTimeoutS || len(m.Notes) != 1 {
 		t.Fatalf("parsed = %+v %v", m, err)
@@ -279,6 +280,29 @@ templates:
 	}
 }
 
+func TestCommandProgressFoldsIntoItsStep(t *testing.T) {
+	p := map[string]any{"done": 3.0, "total": 8.0, "unit": "questions", "at": 200.0}
+	steps := []any{map[string]any{"id": "prep", "status": "running"},
+		map[string]any{"id": "grade", "status": "running", "service": "owner/mbb-consultant.evaluate"}}
+	foldCommandProgress(steps, map[string]map[string]any{"mbb-consultant.evaluate": p})
+	if steps[1].(map[string]any)["progress"] == nil || steps[0].(map[string]any)["progress"] != nil {
+		t.Fatalf("by service: %v", steps)
+	}
+	// The step named for it; a newer own progress is kept.
+	own := map[string]any{"done": 5.0, "at": 300.0}
+	steps = []any{map[string]any{"id": "evaluate", "status": "running", "progress": own}}
+	foldCommandProgress(steps, map[string]map[string]any{"mbb-consultant.evaluate": p})
+	if steps[0].(map[string]any)["progress"].(map[string]any)["done"] != 5.0 {
+		t.Fatalf("newer own progress replaced: %v", steps)
+	}
+	// The only running step, when nothing names it.
+	steps = []any{map[string]any{"id": "x", "status": "running"}, map[string]any{"id": "y", "status": "done"}}
+	foldCommandProgress(steps, map[string]map[string]any{"mbb-consultant.evaluate": p})
+	if steps[0].(map[string]any)["progress"] == nil {
+		t.Fatalf("only running step: %v", steps)
+	}
+}
+
 func TestItemsJSONLAndSpillLimits(t *testing.T) {
 	list, why := parseItemsJSONL("{\"id\":\"c1/q1\",\"score\":1}\n\n{\"id\":\"c1/q2\",\"score\":0.5}\n")
 	if why != "" || len(list) != 2 {
@@ -348,6 +372,7 @@ func cmdRouter() *gin.Engine {
 	r.GET("/api/v1/me/apps/:app/compare", MeAppCompare)
 	r.POST("/api/v1/internal/me-intents/claim", InternalMeIntentsClaim)
 	r.POST("/api/v1/internal/me-intents/:id/result", InternalMeIntentResult)
+	r.POST("/api/v1/internal/service-commands/progress", InternalServiceCommandProgress)
 	return r
 }
 
@@ -391,6 +416,7 @@ func TestCommandServiceEndToEnd(t *testing.T) {
 	_, ownerTok, callerTok := fleetTestSetup(t)
 	owner, caller := subOf(t, ownerTok), subOf(t, callerTok)
 	measureCleanup(t, owner, caller)
+	withMiniRedis(t)
 	app := fmt.Sprintf("r12cmd%d", time.Now().UnixNano()%1_000_000)
 	cmdTestOffer(t, owner, app, nil, true)
 	pool := &fakePool{model: "claude-sonnet-4-6"}
@@ -432,6 +458,17 @@ func TestCommandServiceEndToEnd(t *testing.T) {
 	if code, _, _ := cmdCall(t, "GET", "/api/v1/me/runs/measurements?run_id="+run, "", bearer); code != http.StatusUnauthorized {
 		t.Fatalf("the command's bearer read the caller's run page: %d", code)
 	}
+	// It lives timeout_s (1800 by default) + 10 min, and never past 4 h + 10 min.
+	exp, _ := time.Parse(time.RFC3339, fmt.Sprint(p["bearer_expires_at"]))
+	if d := time.Until(exp); d < 2390*time.Second || d > 2410*time.Second {
+		t.Fatalf("bearer lives %v, want 40 min", d)
+	}
+	long := map[string]any{"measurement": key, "timeout_s": 99999}
+	attachServiceCommandBearer(caller, long)
+	exp, _ = time.Parse(time.RFC3339, fmt.Sprint(long["bearer_expires_at"]))
+	if d := time.Until(exp); d < 4*time.Hour+9*time.Minute || d > 4*time.Hour+11*time.Minute {
+		t.Fatalf("a long command's bearer lives %v, want 4 h 10 min", d)
+	}
 	var stored models.MeAppIntent
 	common.DB.First(&stored, "id = ?", intentID)
 	if stored.Bearer != "" || strings.Contains(stored.Payload, bearer) {
@@ -460,15 +497,33 @@ func TestCommandServiceEndToEnd(t *testing.T) {
 		!strings.Contains(msg, "cannot start another command service") {
 		t.Fatalf("nested command = %d %s", code, msg)
 	}
-	// While it runs, the run page shows what its model calls cost so far.
+	// The command says how far it is; unknown keys are 404, never an error to it.
+	prog := `{"measurement":"` + key + `","intent_id":"` + intentID + `","progress":{"done":14,"total":36,"unit":"questions"}}`
+	if code, d, msg := cmdCall(t, "POST", "/api/v1/internal/service-commands/progress", prog, ""); code != 200 || d["kept"] != true {
+		t.Fatalf("progress = %d %v %s", code, d, msg)
+	}
+	if code, _, _ := cmdCall(t, "POST", "/api/v1/internal/service-commands/progress",
+		strings.Replace(prog, key, strings.Repeat("0", 64), 1), ""); code != http.StatusNotFound {
+		t.Fatalf("unknown key = %d", code)
+	}
+	// The caller's run is on its evaluate step (LumidOS's step snapshot, #294).
+	snap, _ := json.Marshal(map[string]any{"steps": []any{map[string]any{"id": "agent", "status": "done"},
+		map[string]any{"id": "evaluate", "status": "running", "service": app + ".evaluate"}}, "current": "evaluate"})
+	common.Redis.HSet(context.Background(), runProgressKey(caller, "my-lab", "evaluate"), "20261214T010203Z", string(snap))
+	// While it runs, the run page shows its progress and what its model calls cost so far.
 	_, rm, _ := cmdCall(t, "GET", "/api/v1/me/runs/measurements?run_id="+run, "", callerTok)
 	items, _ := rm["items"].([]any)
 	if len(items) != 1 {
 		t.Fatalf("run measurements = %v", rm)
 	}
 	if e := items[0].(map[string]any); !strings.Contains(fmt.Sprint(e["where"]), "Command service") ||
-		e["progress"].(map[string]any)["llm_calls"] != 1.0 {
+		e["llm_so_far"].(map[string]any)["calls"] != 1.0 || e["progress"].(map[string]any)["done"] != 14.0 {
 		t.Fatalf("running row = %v", e)
+	}
+	steps, _ := rm["steps"].([]any)
+	if len(steps) != 2 || steps[1].(map[string]any)["progress"].(map[string]any)["unit"] != "questions" ||
+		steps[0].(map[string]any)["progress"] != nil {
+		t.Fatalf("steps = %v", rm["steps"])
 	}
 
 	// The scheduler posts the result: the measurement settles with its cost.
@@ -479,6 +534,9 @@ func TestCommandServiceEndToEnd(t *testing.T) {
 		`"judge":{"model":"claude-sonnet-4-6","prompt_sha":"3f9a00112233","panel":1}}}`
 	if code, _, msg := cmdCall(t, "POST", "/api/v1/internal/me-intents/"+intentID+"/result", result, ""); code != 200 {
 		t.Fatalf("result = %d %s", code, msg)
+	}
+	if code, _, _ := cmdCall(t, "POST", "/api/v1/internal/service-commands/progress", prog, ""); code != http.StatusConflict {
+		t.Fatalf("progress after settling = %d", code)
 	}
 	code, got, _ := cmdCall(t, "GET", "/api/v1/me/measure/"+key, "", callerTok)
 	res, _ := got["result"].(map[string]any)

@@ -384,14 +384,15 @@ func TestDetailLedgerPointsBeatStateHistory(t *testing.T) {
 	}
 }
 
-// An oversized state loses its HISTORY, never its numbers: the column is TEXT
-// (64 KiB) and an over-long write would fail whole.
+// An oversized state loses its HISTORY, never its numbers: past
+// expStateMaxBytes (1 MiB) an over-long write would be refused whole.
 func TestStateBridgeDropsHistoryNotStateWhenTooLarge(t *testing.T) {
 	db := setupSeriesDB(t)
 	sub := fmt.Sprintf("hist-%d", time.Now().UnixNano())
 	t.Cleanup(func() { db.Where("user_sub = ?", sub).Delete(&models.MeAppExperiment{}) })
-	pts := make([]map[string]any, 0, 2000)
-	for i := 0; i < 2000; i++ {
+	// ~50 bytes a point: 30,000 points put the history well past 1 MiB.
+	pts := make([]map[string]any, 0, 30000)
+	for i := 0; i < 30000; i++ {
 		pts = append(pts, map[string]any{"ts": "2026-11-01T00:00:00Z", "mean": float64(i), "n": i + 1})
 	}
 	body, _ := json.Marshal(map[string]any{

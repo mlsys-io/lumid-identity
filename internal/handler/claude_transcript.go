@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm/clause"
@@ -273,6 +274,23 @@ func messageText(raw json.RawMessage) string {
 	return ""
 }
 
+// sessionTitleMaxBytes bounds claude_sessions.title (VARCHAR(255) utf8mb4).
+const sessionTitleMaxBytes = 200
+
+// clipUTF8Bytes cuts s to at most n bytes without splitting a UTF-8 rune.
+// A plain s[:n] can end mid-character (CJK is 3 bytes a rune), and strict-mode
+// MySQL then rejects the whole INSERT with Error 1366 "Incorrect string value",
+// so the session row was never stored (measured 2026-12-14: Chinese prompts).
+func clipUTF8Bytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 func firstUserText(messages []json.RawMessage) string {
 	for _, m := range messages {
 		var mm struct {
@@ -280,11 +298,7 @@ func firstUserText(messages []json.RawMessage) string {
 		}
 		_ = json.Unmarshal(m, &mm)
 		if mm.Role == "user" {
-			t := messageText(m)
-			if len(t) > 200 {
-				t = t[:200]
-			}
-			return t
+			return clipUTF8Bytes(messageText(m), sessionTitleMaxBytes)
 		}
 	}
 	return ""

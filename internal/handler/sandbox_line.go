@@ -133,7 +133,7 @@ func sandboxDecide(items []sbxItem, s lineSupply, me string) (bool, string) {
 	if mine == nil || mine.Admitted {
 		return mine != nil, ""
 	}
-	if s.PerUserRunning > 0 && running[mine.Sub] >= s.PerUserRunning {
+	if lim := personLimit(mine.Sub, s.PerUserRunning); lim > 0 && running[mine.Sub] >= lim {
 		return false, "your_quota"
 	}
 	if busy >= s.Capacity {
@@ -146,7 +146,7 @@ func sandboxDecide(items []sbxItem, s lineSupply, me string) (bool, string) {
 		if it.Key == me {
 			break
 		}
-		if it.Admitted || (s.PerUserRunning > 0 && running[it.Sub] >= s.PerUserRunning) {
+		if lim := personLimit(it.Sub, s.PerUserRunning); it.Admitted || (lim > 0 && running[it.Sub] >= lim) {
 			continue
 		}
 		if it.Fits || it.Want == "" || it.Want == mine.Want {
@@ -373,12 +373,12 @@ func sandboxAsk(s models.ServiceCatalog, b sandboxAdmitBody, sub string) gin.H {
 
 	var t models.SandboxLineTicket
 	if common.DB.Where("lkey = ? AND service = ? AND ended = ?", key, s.ID, false).First(&t).Error != nil {
-		if b.Join && s.PerUserLine > 0 {
+		if line := personLimit(sub, s.PerUserLine); b.Join && line > 0 {
 			var n int64
 			common.DB.Model(&models.SandboxLineTicket{}).
 				Where("service = ? AND user_sub = ? AND ended = ? AND admitted_at IS NULL AND last_seen > ?",
 					s.ID, sub, false, now.Add(-sandboxLineAlive)).Count(&n)
-			if int(n) >= s.PerUserLine {
+			if int(n) >= line {
 				return gin.H{"admit": false, "refused": true, "key": key,
 					"words": fmt.Sprintf("you already have %d GPU sandbox(es) waiting for %s; wait for those, or cancel one",
 						n, s.Title)}

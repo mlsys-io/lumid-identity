@@ -168,9 +168,10 @@ func serviceView(s models.ServiceCatalog, sub string, rows []models.MeasureResul
 			item["eta_s"] = int(math.Ceil(float64(waiting+1)/float64(s.Capacity)) * *m)
 		}
 	}
-	you := gin.H{"running": youRunning, "waiting": youWaiting, "running_quota": s.PerUserRunning}
-	if s.PerUserDaily > 0 {
-		you["today"], you["daily_quota"] = serviceUsedToday(s.ID, sub), s.PerUserDaily
+	// Your own quotas: scaled by role (super_admin 0 = no limit, admin 2x).
+	you := gin.H{"running": youRunning, "waiting": youWaiting, "running_quota": personLimit(sub, s.PerUserRunning)}
+	if daily := personLimit(sub, s.PerUserDaily); daily > 0 {
+		you["today"], you["daily_quota"] = serviceUsedToday(s.ID, sub), daily
 	}
 	item["you"] = you
 	item["can_manage"] = serviceCanManage(sub, s)

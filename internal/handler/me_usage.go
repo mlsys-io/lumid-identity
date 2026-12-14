@@ -781,7 +781,8 @@ func MeUsage(c *gin.Context) {
 		// The per-user daily GPU-measurement budget, so a press can say "N of today's 24
 		// left" and block at zero, instead of only learning it from a refusal (the
 		// MLSys student's limit is 24, everyone else's 12; the UI could not know).
-		"limits": gin.H{"gpu_measurements_per_day": gpuDailyBudget(sub),
+		// Scaled by role: 0 = no limit (super_admin), admin 2x.
+		"limits": gin.H{"gpu_measurements_per_day": personLimit(sub, gpuDailyBudget(sub)),
 			"gpu_measurements_today": gpuMeasurementsToday(sub)}}
 	if !since.IsZero() {
 		out["since"] = since.UTC().Format(time.RFC3339)

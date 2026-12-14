@@ -857,16 +857,15 @@ func measureVisible(row *models.MeasureResult, sub string) bool {
 // replace the running cap (the daily budget and the forced-rerun limit stay).
 // Rows waiting in a line never count as running.
 func measureQuota(sub string, fresh, managed bool) (string, int) {
-	// An admin has no per-person limit (operator 2026-12-14): not the running cap,
-	// the daily budget, nor the forced-rerun limit.
-	if lineUnlimited(sub) {
+	// Each limit scales by role (lineScale): super_admin none, admin 2x.
+	if lineScale(sub) == 0 {
 		return "", 0
 	}
 	var running int64
 	common.DB.Model(&models.MeasureResult{}).
 		Where("executor_sub = ? AND status IN ? AND (service = '' OR admitted_at IS NOT NULL)",
 			sub, []string{"queued", "running"}).Count(&running)
-	if cap := measureLimit("MEASURE_RUNNING_CAP", 4); !managed && running >= int64(cap) {
+	if cap := personLimit(sub, measureLimit("MEASURE_RUNNING_CAP", 4)); !managed && running >= int64(cap) {
 		return fmt.Sprintf("%d of your measurements are already running (limit %d); "+
 			"identical measurements are free, new ones wait", running, cap), 30
 	}
@@ -874,7 +873,7 @@ func measureQuota(sub string, fresh, managed bool) (string, int) {
 	common.DB.Model(&models.MeasureRequest{}).
 		Where("user_sub = ? AND outcome IN ? AND created_at > ?", sub, []string{"submitted", "fresh"},
 			time.Now().Add(-24*time.Hour)).Count(&today)
-	if budget := measureLimit("MEASURE_DAILY_BUDGET", 200); today >= int64(budget) {
+	if budget := personLimit(sub, measureLimit("MEASURE_DAILY_BUDGET", 200)); today >= int64(budget) {
 		return fmt.Sprintf("daily budget of %d new measurements used; identical measurements are still free",
 			budget), 3600
 	}
@@ -883,7 +882,7 @@ func measureQuota(sub string, fresh, managed bool) (string, int) {
 		common.DB.Model(&models.MeasureRequest{}).
 			Where("user_sub = ? AND outcome = ? AND created_at > ?", sub, "fresh", time.Now().Add(-time.Hour)).
 			Count(&hour)
-		if limit := measureLimit("MEASURE_FRESH_PER_HOUR", 6); hour >= int64(limit) {
+		if limit := personLimit(sub, measureLimit("MEASURE_FRESH_PER_HOUR", 6)); hour >= int64(limit) {
 			return fmt.Sprintf("at most %d forced reruns an hour", limit), 600
 		}
 	}

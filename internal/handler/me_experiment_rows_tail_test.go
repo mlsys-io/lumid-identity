@@ -317,3 +317,34 @@ func TestBridgeStoresRowsAndAnAbsentKeyKeepsThem(t *testing.T) {
 		t.Fatalf("empty rows did not clear the tail: %d", len(got))
 	}
 }
+
+// Measured 2026-12-14: a Serving Lab state grew past TEXT's 64 KiB even with
+// its history dropped, and every report failed with MySQL 1406. A state well
+// past the old 60,000 cap now stores; one past the cap is refused as 413,
+// and the stored state stays the last one that fit.
+func TestBridgeStoresLargeStateAndRefusesOversize(t *testing.T) {
+	db := setupSeriesDB(t)
+	sub := fmt.Sprintf("bigstate-%d", time.Now().UnixNano())
+	t.Cleanup(func() { db.Where("user_sub = ?", sub).Delete(&models.MeAppExperiment{}) })
+
+	big := strings.Repeat("x", 200_000)
+	postExpBridge(t, map[string]any{"user_sub": sub, "app": "a", "experiment_id": "e",
+		"state": map[string]any{"n_results": 150, "arms": big}})
+	if st := storedExpState(sub, "a", "e"); st["n_results"] != float64(150) || st["arms"] != big {
+		t.Fatalf("200 KB state not stored whole: n=%v", st["n_results"])
+	}
+
+	raw, _ := json.Marshal(map[string]any{"user_sub": sub, "app": "a", "experiment_id": "e",
+		"state": map[string]any{"n_results": 151, "arms": strings.Repeat("y", expStateMaxBytes+1)}})
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/internal/app-experiments", InternalAppExperimentRecord)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/internal/app-experiments", bytes.NewReader(raw)))
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize state: %d %s", w.Code, w.Body.String())
+	}
+	if st := storedExpState(sub, "a", "e"); st["n_results"] != float64(150) {
+		t.Fatalf("oversize report replaced the stored state: n=%v", st["n_results"])
+	}
+}

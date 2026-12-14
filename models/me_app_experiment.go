@@ -28,7 +28,9 @@ type MeAppExperiment struct {
 	App          string `gorm:"column:app;size:128;not null;uniqueIndex:uq_appexp,priority:2"     json:"app"`
 	ExperimentID string `gorm:"column:experiment_id;size:128;not null;uniqueIndex:uq_appexp,priority:3" json:"experiment_id"`
 
-	State    string `gorm:"column:state;type:text"           json:"-"` // state.json, verbatim
+	// MEDIUMTEXT since 2026-12-14: a 2-D Serving Lab grid outgrew TEXT's 64 KiB
+	// even with its history dropped, and every report then failed whole (1406).
+	State    string `gorm:"column:state;type:mediumtext"     json:"-"` // state.json, verbatim
 	NResults int    `gorm:"column:n_results"                 json:"n_results"`
 	// RowsTail — the ledger's newest rows (a JSON array of results.jsonl rows,
 	// compacted by the scheduler, oldest first), served as the detail view's

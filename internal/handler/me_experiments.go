@@ -1571,9 +1571,12 @@ func bridgedRowsTotal(st map[string]any, served int) int {
 //
 // Idempotent on (user_sub, app, experiment_id): each cycle overwrites with the
 // freshly evaluated state, which is what evaluate() already does to state.json.
-// expStateMaxBytes keeps a stored state under the TEXT column's 65,535 bytes
-// with room to spare.
-const expStateMaxBytes = 60_000
+// expStateMaxBytes bounds a stored state. The column is MEDIUMTEXT (16 MiB)
+// since 2026-12-14; it was TEXT (64 KiB) with a 60,000 cap, which a 2-D
+// Serving Lab grid outgrew even with its history dropped, so every report
+// failed with MySQL 1406 and the panel froze on a stale state. 1 MiB is ~16x
+// the largest real state and still bounds the per-cycle rewrite.
+const expStateMaxBytes = 1 << 20
 
 func InternalAppExperimentRecord(c *gin.Context) {
 	var b appExperimentBody
@@ -1594,7 +1597,7 @@ func InternalAppExperimentRecord(c *gin.Context) {
 		if raw, err := json.Marshal(b.State); err == nil {
 			sj = string(raw)
 		}
-		// `state` is a TEXT column (64 KiB). The per-arm history is the only
+		// expStateMaxBytes bounds `state`. The per-arm history is the only
 		// part that grows with arm count; if it would push the row past the
 		// column, drop IT and keep the state — an over-long write fails whole
 		// and the experiment would lose its numbers, not just its curve.
@@ -1610,6 +1613,13 @@ func InternalAppExperimentRecord(c *gin.Context) {
 				if raw, err := json.Marshal(trimmed); err == nil {
 					sj = string(raw)
 				}
+			}
+			// Still over: refuse plainly rather than let MySQL fail the
+			// write as a 500, and keep the last state that did fit.
+			if len(sj) > expStateMaxBytes {
+				fail(c, http.StatusRequestEntityTooLarge, 1413,
+					fmt.Sprintf("experiment state is %d bytes, over the %d-byte limit", len(sj), expStateMaxBytes))
+				return
 			}
 		}
 		if v, ok := b.State["n_results"].(float64); ok {

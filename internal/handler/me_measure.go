@@ -164,13 +164,24 @@ var measureRegistry = map[string]measureInstrument{
 		Name: "mlsys-sandbox",
 		About: "An MLSys design measured for real on ONE GPU (vLLM in the pinned sandbox image) and scored in " +
 			"the pinned tool image. Never reused: every run is a fresh observation. Checks for a free matching " +
-			"GPU first and answers not_measured, with the reason, when it cannot run.",
+			"GPU first and answers not_measured, with the reason, when it cannot run. Job design takes the " +
+			"simulator's design inputs and answers its flat metrics, measured.",
 		Share: "tenant",
 		Inputs: map[string]string{
-			"graph":           "the FlowMesh graph (JSON): one GPU stage on an accepted sandbox image, the rest on accepted mlsys tool images",
+			"graph":           "the FlowMesh graph (JSON): one GPU stage on an accepted sandbox image, the rest on accepted mlsys tool images; a request with a graph is always measured as that graph",
 			"site":            "compute site (default office)",
-			"gpu":             "the GPU stage's requirement ({type, memory}) for the free-GPU check",
+			"gpu":             "the GPU: a card (RTX 5080), a size (24Gi), both (RTX 5090, 32Gi) or any; a graph's GPU stage takes {type, memory}",
 			"queue_timeout_s": "how long the job may wait for a GPU before it is cancelled (default 900)",
+			// job design (mlsys_sandbox_design.go): one design, no graph.
+			"image":     "job design: the pinned hello-mlsys-agent tool image (…@sha256:…) that prepares and scores the run; an accepted version",
+			"job":       "design: one design in, the simulator's flat metrics measured on a real GPU out (leave it out to send a graph)",
+			"task":      "job design: the exercise, 9.1, 9.2 or 9.3 (default 9.2)",
+			"base":      "job design: the template design to start from (default baseline)",
+			"overrides": "job design: a JSON object of decision -> value, e.g. {\"serving.max_concurrency\": 16} (default {})",
+			"workload":  "job design: development, or one of the exercise's holdout workloads (default development)",
+			"profile":   "job design: the exercise profile whose task and limits judge the run, e.g. protocol-v1.21 (default as mlab.jobs)",
+			"seed":      "job design: the design's seed, an integer (default 42)",
+			"capacity":  "job design: true or {\"max_x\": 1..16} also replays the trace at 2x, 4x, … on the same vLLM server and reports capacity_* (default off)",
 		},
 		plan:     mlsysSandboxPlan,
 		versions: func() []string { return sandboxAcceptedTags() },
@@ -957,7 +968,11 @@ func measureAdvance(c *gin.Context, row *models.MeasureResult) {
 		return
 	}
 	status, terminal := fleetStatus(fmt.Sprint(rec["status"]))
-	if !terminal && status == "queued" && row.Instrument == "mlsys-sandbox" && sandboxQueueTimedOut(c, row, id, bearer) {
+	design := sandboxIsDesign(row)
+	if !terminal && design && sandboxDesignWaitTimedOut(c, row, id, bearer, status) {
+		return
+	}
+	if !terminal && !design && status == "queued" && row.Instrument == "mlsys-sandbox" && sandboxQueueTimedOut(c, row, id, bearer) {
 		return
 	}
 	if !terminal {
@@ -971,6 +986,22 @@ func measureAdvance(c *gin.Context, row *models.MeasureResult) {
 	// What it used, failed or not: a GPU that ran and failed was still spent.
 	measureRecordUsage(c, row, base, id.Native, bearer)
 	if status != "succeeded" {
+		if design {
+			// The step that failed says why; a design prepare refused was never
+			// measurable (no GPU was asked for), so it is not_measured.
+			step, msg := fleetFirstFailure(ids, fleetTaskListing(c, base, id.Native, bearer))
+			if msg == "" {
+				if e := rec["error"]; e != nil {
+					msg = fmt.Sprint(e)
+				}
+			}
+			if msg == "" {
+				msg = "the job ended " + status
+			}
+			st, words := sandboxDesignFailure(step, msg, sandboxDesignToolTag(row))
+			measureSettle(row, st, "", words)
+			return
+		}
 		msg := ""
 		if e := rec["error"]; e != nil {
 			msg = fmt.Sprint(e)
@@ -1012,6 +1043,16 @@ func measureAdvance(c *gin.Context, row *models.MeasureResult) {
 				values[n] = value
 			}
 		}
+	}
+	if design {
+		// The run's value is the score stage's flat object, not the first
+		// stage's (prepare's), and not_measured comes back in its words.
+		st, value, why := sandboxDesignSettle(values)
+		if st != "succeeded" {
+			measureSettle(row, st, "", why)
+			return
+		}
+		first, metrics, values = value, nil, map[string]any{"score": value}
 	}
 	if first == nil {
 		measureSettle(row, "failed", "", "the job succeeded but returned no value")

@@ -75,8 +75,19 @@ func sandboxAcceptedTags() []string {
 
 func mlsysSandboxPlan(in map[string]any) (measurePlan, error) {
 	text, _ := in["graph"].(string)
+	// A graph wins: an app-built graph (MLSys Research's sandbox.py) is measured
+	// as before even when the line's default setup fills in job/image for the
+	// design job (mlsys_sandbox_design.go).
+	if text == "" {
+		if job, _ := in["job"].(string); job == "design" {
+			return mlsysSandboxDesignPlan(in)
+		} else if job != "" {
+			return measurePlan{}, fmt.Errorf("job %q is not measured on the sandbox (accepted: design, or a graph)", job)
+		}
+	}
 	if text == "" || len(text) > measureMaxInputBytes {
-		return measurePlan{}, errors.New("graph is required: the FlowMesh graph (JSON) the sandbox runs")
+		return measurePlan{}, errors.New("graph is required: the FlowMesh graph (JSON) the sandbox runs, " +
+			"or job: design with a design (task, base, overrides, workload)")
 	}
 	var g map[string]any
 	dec := json.NewDecoder(strings.NewReader(text))

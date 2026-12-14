@@ -16,8 +16,6 @@ package handler
 // Both reads are the caller's own: a run of someone else's is never found.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -261,65 +259,119 @@ func MeRunItems(c *gin.Context) {
 
 // ── Compare ──────────────────────────────────────────────────────────────
 
-// judgeFingerprint: which rubric graded a run — its outputs' judge.prompt_sha
-// (MBB's rubric fingerprint, which carries its RUBRIC_REV), else the sha in its
-// items' judge labels ("claude-sonnet-4-6 · judge <sha>"), else the labels
-// themselves. "" when it names none. words describe it for a refusal.
-func judgeFingerprint(judge any, items []map[string]any) (fp, words string) {
-	if m, isMap := judge.(map[string]any); isMap && len(m) > 0 {
-		words = strings.TrimSpace(fmt.Sprint(m["model"]))
-		if m["model"] == nil {
-			words = "a judge"
-		}
-		if sha := strings.TrimSpace(fmt.Sprint(m["prompt_sha"])); m["prompt_sha"] != nil && sha != "" {
-			short := sha
-			if len(short) > 8 {
-				short = short[:8]
-			}
-			words += " · judge " + short
-			if m["panel"] != nil {
-				words += " · panel " + fmt.Sprint(m["panel"])
-			}
-			return sha, words
-		}
-		s, _ := canonicalJSON(m)
-		h := sha256.Sum256([]byte(s))
-		return hex.EncodeToString(h[:])[:12], words
-	}
-	labels, shas := map[string]bool{}, map[string]bool{}
-	for _, it := range items {
-		j, _ := it["judge"].(string)
-		if j = strings.TrimSpace(j); j == "" {
-			continue
-		}
-		labels[j] = true
-		if i := strings.LastIndex(j, "judge "); i >= 0 {
-			if f := strings.Fields(j[i+len("judge "):]); len(f) > 0 {
-				shas[strings.TrimRight(f[0], "…")] = true
-			}
-		}
-	}
-	if len(labels) == 0 {
-		return "", ""
-	}
-	names := make([]string, 0, len(labels))
-	for j := range labels {
-		names = append(names, j)
-	}
-	sort.Strings(names)
-	words = strings.Join(names, "; ")
-	if len(shas) == 1 && len(shas) == len(labels) {
-		for sha := range shas {
-			return sha, words
-		}
-	}
-	h := sha256.Sum256([]byte(words))
-	return hex.EncodeToString(h[:])[:12], words
+// judgeID: which judge graded a run — its model and its rubric's prompt_sha
+// (MBB's fingerprint, which carries its RUBRIC_REV), and its panel. Only
+// these: never a hash of the whole judge map, whose other fields (counts,
+// timings, cost) differ from run to run.
+type judgeID struct {
+	Model, Sha, Panel string
+	Mixed             bool   // the items name more than one judge
+	Words             string // for a refusal
 }
 
-// sameJudge: equal fingerprints, or a short sha (an item label's) that begins
-// the other's full one.
-func sameJudge(a, b string) bool {
+// fingerprint: a stable name for the judge, for the response.
+func (j judgeID) fingerprint() string {
+	switch {
+	case j.Mixed:
+		return "mixed:" + j.Words
+	case j.Sha != "":
+		return j.Model + "|" + j.Sha
+	case j.Model != "" || j.Panel != "":
+		return j.Model + "|panel " + j.Panel
+	}
+	return ""
+}
+
+func judgeStr(v any) string {
+	if v == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(v))
+}
+
+// judgeOf reads a run's judge from its outputs' judge object (model,
+// prompt_sha, panel), filling what it lacks from its items' judge labels
+// ("claude-sonnet-4-6 · judge 3f9a0011", the sha possibly a prefix).
+func judgeOf(judge any, items []map[string]any) judgeID {
+	var j judgeID
+	if m, isMap := judge.(map[string]any); isMap {
+		j.Model, j.Sha, j.Panel = judgeStr(m["model"]), judgeStr(m["prompt_sha"]), judgeStr(m["panel"])
+	}
+	type label struct{ model, sha string }
+	seen := map[label]bool{}
+	for _, it := range items {
+		s, _ := it["judge"].(string)
+		if s = strings.TrimSpace(s); s == "" {
+			continue
+		}
+		var l label
+		head := s
+		if i := strings.LastIndex(s, "judge "); i >= 0 {
+			if f := strings.Fields(s[i+len("judge "):]); len(f) > 0 {
+				l.sha = strings.TrimRight(f[0], "…")
+			}
+			head = s[:i]
+		}
+		l.model = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(head), "·"))
+		seen[l] = true
+	}
+	if len(seen) > 1 && j.Sha == "" {
+		names := make([]string, 0, len(seen))
+		for l := range seen {
+			names = append(names, strings.TrimSpace(l.model+" "+l.sha))
+		}
+		sort.Strings(names)
+		j.Mixed, j.Words = true, "mixed judges: "+strings.Join(names, ", ")
+		return j
+	}
+	for l := range seen {
+		if j.Model == "" {
+			j.Model = l.model
+		}
+		if j.Sha == "" {
+			j.Sha = l.sha
+		}
+	}
+	words := j.Model
+	if words == "" && (j.Sha != "" || j.Panel != "") {
+		words = "a judge"
+	}
+	if j.Sha != "" {
+		short := j.Sha
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		words += " · judge " + short
+	}
+	if j.Panel != "" {
+		words += " · panel " + j.Panel
+	}
+	j.Words = words
+	return j
+}
+
+// sameJudge: the same model (when both name one) and the same prompt_sha (a
+// label's short sha matches the full one it begins); when NEITHER run has a
+// prompt_sha, the same model and panel. One with a sha and one without are
+// different judges. Two runs naming no judge at all compare as before.
+func sameJudge(a, b judgeID) bool {
+	if a.Mixed || b.Mixed {
+		return a.Mixed && b.Mixed && a.Words == b.Words
+	}
+	if a.Model != "" && b.Model != "" && a.Model != b.Model {
+		return false
+	}
+	switch {
+	case a.Sha != "" && b.Sha != "":
+		return shaMatch(a.Sha, b.Sha)
+	case a.Sha != "" || b.Sha != "":
+		return false
+	}
+	return a.Model == b.Model && a.Panel == b.Panel
+}
+
+// shaMatch: equal, or the shorter (at least 6 hex) begins the longer.
+func shaMatch(a, b string) bool {
 	if a == b {
 		return true
 	}
@@ -501,9 +553,9 @@ func MeAppCompare(c *gin.Context) {
 			return
 		}
 	}
-	fa, wa := judgeFingerprint(runs[0].Judge, runs[0].Items)
-	fb, wb := judgeFingerprint(runs[1].Judge, runs[1].Items)
-	if !sameJudge(fa, fb) {
+	ja, jb := judgeOf(runs[0].Judge, runs[0].Items), judgeOf(runs[1].Judge, runs[1].Items)
+	wa, wb := ja.Words, jb.Words
+	if !sameJudge(ja, jb) {
 		if wa == "" {
 			wa = "no judge named"
 		}
@@ -526,7 +578,7 @@ func MeAppCompare(c *gin.Context) {
 	}
 	out["app"], out["a"], out["b"] = app, runs[0].RunID, runs[1].RunID
 	out["cost_a"], out["cost_b"] = runs[0].CostUSD, runs[1].CostUSD
-	out["judge"] = gin.H{"fingerprint": fa, "words": wa}
+	out["judge"] = gin.H{"fingerprint": ja.fingerprint(), "words": wa}
 	out["compared_at"] = time.Now().UTC().Format(time.RFC3339)
 	ok(c, "", out)
 }

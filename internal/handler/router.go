@@ -303,6 +303,9 @@ func Register(r *gin.Engine) {
 			me.GET("/apps/:app/compare", MeAppCompare)
 			// New-app templates declared by the apps an admin published (round 12).
 			me.GET("/app-templates", MeAppTemplates)
+			// Keep a version: its changes become the app's own (round 12; base_sha required).
+			me.POST("/apps/:app/versions/keep", MeVersionKeep)
+			me.POST("/apps/:app/agents/:agent/keep", MeAgentKeep)
 			// Pressed runs not finished yet: the chat rail's Running box (the feed has a run only at its end).
 			me.GET("/runs/in-flight", MeRunsInFlight)
 			me.GET("/runs/measurements/logs", MeRunMeasurementLogs)

@@ -22,8 +22,11 @@ package handler
 //     caller's own), inputs ≤ 256 KiB and only the declared input names, the
 //     line's supply (capacity, per-person running and per-day), and a budget
 //     precheck (today's pooled-model allowance, the caller app's budget);
-//   - the content key is the offering app's version + the command + the
-//     canonical inputs, so an identical request is answered free;
+//   - the content key is the offering app's published bundle (its xp.io
+//     commit, head_sha) + the command + the canonical inputs, so an identical
+//     request is answered free, and an edit to the command's code that did not
+//     bump `version:` is still a new key (the claim carries `bundle`, so the
+//     scheduler can refuse to run another bundle than the one keyed);
 //   - once admitted, a `service_command` intent is queued for the home
 //     scheduler (the me-intents claim path). The claim hands the scheduler a
 //     bearer minted at claim time for the CALLER (aud "lumid-measure": the
@@ -47,10 +50,11 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"gorm.io/gorm/clause"
+	"gorm.io/gorm"
 
 	"lumid_identity/internal/common"
 	"lumid_identity/models"
@@ -71,7 +75,9 @@ const (
 	// secrets or tokens). Long enough for one run plus its wait to start.
 	appCommandBearerAudience = "lumid-measure"
 	appCommandBearerGrace    = 10 * time.Minute
+	appCommandMemoryWait     = 480 * time.Second // LumidOS's LUMID_RUN_NOW_MEMORY_WAIT_S default
 	appCommandRunPrefix      = "cmd:"
+	serviceCommandSweepAge   = time.Minute
 )
 
 // A command is a name the app's runtime resolves ("evaluate" → its
@@ -133,11 +139,13 @@ func parseCommandModule(e map[string]any, m appModule) (appModule, error) {
 		return m, err
 	}
 	m.Inputs, m.Metrics, m.Knobs, m.StepsBefore = pm.Inputs, pm.Metrics, pm.Knobs, pm.StepsBefore
-	if len(m.Inputs) > 0 {
-		for k := range m.Setup {
-			if _, ok := m.Inputs[k]; !ok {
-				return m, fmt.Errorf("module %s: setup.%s is not one of its inputs", id, k)
-			}
+	if len(m.Inputs) == 0 {
+		return m, fmt.Errorf("module %s: a command service declares its inputs (inputs: {name: what it is}); "+
+			"only those names are passed to the command, so one that declares none cannot be offered", id)
+	}
+	for k := range m.Setup {
+		if _, ok := m.Inputs[k]; !ok {
+			return m, fmt.Errorf("module %s: setup.%s is not one of its inputs", id, k)
 		}
 	}
 	m.Limits = moduleLimits{TimeoutS: appCommandDefTimeoutS}
@@ -173,6 +181,7 @@ type commandOffer struct {
 	Service models.ServiceCatalog
 	App, ID string
 	Module  appModule
+	Bundle  string // the published bundle's commit (xp.io head_sha) the key covers
 }
 
 // commandJob is what the scheduler needs to run one measurement (kept in the
@@ -184,6 +193,7 @@ type commandJob struct {
 	Module         string `json:"module"`
 	Version        string `json:"version"`
 	Command        string `json:"command"`
+	Bundle         string `json:"bundle"`
 	TimeoutS       int    `json:"timeout_s"`
 	CallerApp      string `json:"caller_app,omitempty"`
 	CallerWorkflow string `json:"caller_workflow,omitempty"`
@@ -223,8 +233,60 @@ func commandOfferFor(sub, name string) (commandOffer, *moduleRefusal, bool) {
 		return commandOffer{}, &moduleRefusal{409, fmt.Sprintf("%s: %s no longer declares %s as a command "+
 			"service; its owner has to publish it again", s.Title, app, id)}, true
 	}
-	return commandOffer{Service: s, App: app, ID: id, Module: mod}, nil, true
+	if len(mod.Inputs) == 0 {
+		return commandOffer{}, &moduleRefusal{409, fmt.Sprintf("%s declares no inputs, so it cannot be called "+
+			"(a command service passes only its declared inputs); its owner has to declare them and publish again",
+			s.Title)}, true
+	}
+	bundle, err := commandBundleOf(s.OwnerSub, app)
+	if err != nil {
+		return commandOffer{}, &moduleRefusal{503, fmt.Sprintf("%s: which published version of %s to run could "+
+			"not be read from xp.io (%v); try again in a minute", s.Title, app, err)}, true
+	}
+	return commandOffer{Service: s, App: app, ID: id, Module: mod, Bundle: bundle}, nil, true
 }
+
+// commandBundleOf: the commit the offering app's published bundle is at — xp.io's
+// head_sha for <owner>/<app>, read as the owner (server side; the repo may be
+// private) and kept for commandBundleTTL. The content key covers it, so changed
+// code is never answered from an older bundle's results, and the claim hands it
+// to the scheduler as `bundle`. A var so tests need no xp.io.
+var commandBundleOf = func(owner, app string) (string, error) {
+	key := owner + "/" + app
+	if v, ok := commandBundles.Load(key); ok {
+		if b := v.(commandBundle); time.Since(b.at) < commandBundleTTL {
+			return b.sha, nil
+		}
+	}
+	bearer, err := xpcloudUserJWT(owner)
+	if err != nil {
+		return "", errors.New("no credential for its publisher")
+	}
+	code, meta, err := xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+owner+"/"+app, bearer, nil)
+	if err != nil {
+		return "", errors.New("xp.io did not answer")
+	}
+	if code != http.StatusOK {
+		return "", fmt.Errorf("xp.io answered HTTP %d", code)
+	}
+	sha, _ := meta["head_sha"].(string)
+	if !commandBundleRe.MatchString(sha) {
+		return "", errors.New("the repo has no published commit")
+	}
+	commandBundles.Store(key, commandBundle{sha: sha, at: time.Now()})
+	return sha, nil
+}
+
+type commandBundle struct {
+	sha string
+	at  time.Time
+}
+
+var (
+	commandBundles   sync.Map // "<owner>/<app>" → commandBundle
+	commandBundleTTL = 30 * time.Second
+	commandBundleRe  = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
+)
 
 // commandInstrument is the measurement instrument a resolved offer is.
 func commandInstrument(o commandOffer) measureInstrument {
@@ -245,25 +307,33 @@ func commandInstrument(o commandOffer) measureInstrument {
 // commandPlan: the key covers the offering app's version, the command and the
 // canonical inputs; inputs are data only, under the declared names.
 func commandPlan(o commandOffer, in map[string]any) (measurePlan, error) {
-	if len(o.Module.Inputs) > 0 {
-		var unknown []string
-		for k := range in {
-			if _, ok := o.Module.Inputs[k]; !ok {
-				unknown = append(unknown, k)
-			}
-		}
-		if len(unknown) > 0 {
-			sort.Strings(unknown)
-			names := make([]string, 0, len(o.Module.Inputs))
-			for k := range o.Module.Inputs {
-				names = append(names, k)
-			}
-			sort.Strings(names)
-			return measurePlan{}, fmt.Errorf("%s takes the inputs %s; not %s", o.Service.Title,
-				strings.Join(names, ", "), strings.Join(unknown, ", "))
+	if len(o.Module.Inputs) == 0 {
+		return measurePlan{}, fmt.Errorf("%s declares no inputs, so it cannot be called (a command service "+
+			"passes only its declared inputs)", o.Service.Title)
+	}
+	if o.Bundle == "" {
+		return measurePlan{}, fmt.Errorf("%s: which published version of %s to run is not known; try again",
+			o.Service.Title, o.App)
+	}
+	var unknown []string
+	for k := range in {
+		if _, ok := o.Module.Inputs[k]; !ok {
+			unknown = append(unknown, k)
 		}
 	}
-	material := map[string]any{"offer": o.Service.ID, "command": o.Module.Command, "inputs": in}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		names := make([]string, 0, len(o.Module.Inputs))
+		for k := range o.Module.Inputs {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		return measurePlan{}, fmt.Errorf("%s takes the inputs %s; not %s", o.Service.Title,
+			strings.Join(names, ", "), strings.Join(unknown, ", "))
+	}
+	// The bundle (its commit), not the spec's `version:`, is what says the code
+	// is the same: an edited commands/*.py with an unchanged version is a new key.
+	material := map[string]any{"offer": o.Service.ID, "command": o.Module.Command, "bundle": o.Bundle, "inputs": in}
 	timeout := o.Module.Limits.TimeoutS
 	if timeout <= 0 {
 		timeout = appCommandDefTimeoutS
@@ -271,7 +341,7 @@ func commandPlan(o commandOffer, in map[string]any) (measurePlan, error) {
 	return measurePlan{version: fleetClip(o.App+"@"+o.Module.AppVersion, 128), label: o.Module.AppVersion,
 		material: material, name: fleetClip("command "+o.Service.ID, 128),
 		command: &commandJob{Offer: o.Service.ID, OwnerSub: o.Service.OwnerSub, App: o.App, Module: o.ID,
-			Version: o.Module.AppVersion, Command: o.Module.Command, TimeoutS: timeout}}, nil
+			Version: o.Module.AppVersion, Command: o.Module.Command, Bundle: o.Bundle, TimeoutS: timeout}}, nil
 }
 
 // appCommandPrecheck: the command calls the pooled model as the caller, so a
@@ -316,19 +386,30 @@ func appCommandSubmit(row *models.MeasureResult, plan measurePlan) error {
 	}
 	payload := map[string]any{
 		"measurement": row.Key, "offer": job.Offer, "owner_sub": job.OwnerSub, "app": job.App,
-		"module": job.Module, "version": job.Version, "command": job.Command, "timeout_s": job.TimeoutS,
-		"inputs": inputs, "caller_sub": row.ExecutorSub, "caller_app": job.CallerApp,
+		"module": job.Module, "version": job.Version, "command": job.Command, "bundle": job.Bundle,
+		"timeout_s": job.TimeoutS,
+		"inputs":    inputs, "caller_sub": row.ExecutorSub, "caller_app": job.CallerApp,
 		"caller_workflow": job.CallerWorkflow, "run_id": job.CallerRunID,
 		"llm_run_id": appCommandRunPrefix + row.Key,
 	}
-	id, err := insertIntent(serviceCommandAction, row.ExecutorSub, payload)
+	// The intent and the row's pointer to it commit together: the claim's sweep
+	// fails a pending service_command whose row does not point at it, so a gap
+	// between the two would let it fail a fresh intent.
+	var ref string
+	err := common.DB.Transaction(func(tx *gorm.DB) error {
+		id, err := insertIntentTx(tx, serviceCommandAction, row.ExecutorSub, payload)
+		if err != nil {
+			return err
+		}
+		ref = "intent:" + id
+		return tx.Model(&models.MeasureResult{}).Where("mkey = ?", row.Key).
+			Updates(map[string]any{"status": "running", "executor_ref": ref}).Error
+	})
 	if err != nil {
 		return fmt.Errorf("the command could not be queued for the scheduler: %v", err)
 	}
-	ref := "intent:" + id
 	row.Status, row.ExecutorRef = "running", ref
-	return common.DB.Model(&models.MeasureResult{}).Where("mkey = ?", row.Key).
-		Updates(map[string]any{"status": "running", "executor_ref": ref}).Error
+	return nil
 }
 
 // commandJobOf reads a row's queued job (its timeout, its offer).
@@ -388,13 +469,44 @@ func appCommandAdvance(row *models.MeasureResult) {
 // appCommandSettleRow settles a row only if it is still open (a cancelled or
 // already settled row is left alone), with what its model calls cost.
 func appCommandSettleRow(row *models.MeasureResult, status, result, msg string) bool {
+	return appCommandSettleRowItems(row, status, result, msg, nil)
+}
+
+// appCommandSettleRowItems is appCommandSettleRow that also keeps the result's
+// spilled items: in ONE transaction, and only when the guarded settle took
+// the row, the key's measure_items are replaced (or just dropped when items is
+// nil) — so a cancelled or already-settled row's items are never touched.
+func appCommandSettleRowItems(row *models.MeasureResult, status, result, msg string, items *models.MeasureItems) bool {
 	u := commandInnerUsage(row)
 	now := time.Now()
 	upd := map[string]any{"status": status, "result": result, "error": fleetClip(msg, 1000), "settled_at": now,
 		"cost_usd": u.CostUSD, "tokens_in": u.TokensIn, "tokens_out": u.TokensOut, "metered": "measured"}
-	res := common.DB.Model(&models.MeasureResult{}).
-		Where("mkey = ? AND status IN ?", row.Key, []string{"queued", "running"}).Updates(upd)
-	if res.Error != nil || res.RowsAffected == 0 {
+	settled := false
+	err := common.DB.Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&models.MeasureResult{}).
+			Where("mkey = ? AND status IN ?", row.Key, []string{"queued", "running"}).Updates(upd)
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+		if err := tx.Where("mkey = ?", row.Key).Delete(&models.MeasureItems{}).Error; err != nil {
+			return err
+		}
+		if items != nil {
+			items.Key = row.Key
+			if err := tx.Create(items).Error; err != nil {
+				return err
+			}
+		}
+		settled = true
+		return nil
+	})
+	if err != nil && items != nil {
+		// The items could not be kept (the transaction is undone): settle it
+		// failed, in words, rather than succeeded with items nobody can read.
+		return appCommandSettleRowItems(row, "failed", "", "the command's items could not be stored: "+
+			fleetClip(err.Error(), 300), nil)
+	}
+	if err != nil || !settled {
 		return false
 	}
 	cost, tin, tout := u.CostUSD, u.TokensIn, u.TokensOut
@@ -552,7 +664,7 @@ func appCommandSettle(key, intentID string, raw []byte) string {
 			outputs["items"] = list
 		}
 	}
-	value, why := appCommandValue(row.Key, outputs, metrics)
+	value, items, why := appCommandValue(outputs, metrics)
 	if why != "" {
 		appCommandSettleRow(&row, "failed", "", why)
 		return ""
@@ -560,7 +672,7 @@ func appCommandSettle(key, intentID string, raw []byte) string {
 	u := commandInnerUsage(&row)
 	out, _ := canonicalJSON(map[string]any{"value": value, "values": map[string]any{"command": value},
 		"metrics": metrics, "llm": map[string]any{"calls": u.Calls, "reused": u.Reused}})
-	appCommandSettleRow(&row, "succeeded", out, "")
+	appCommandSettleRowItems(&row, "succeeded", out, "", items)
 	return ""
 }
 
@@ -586,31 +698,29 @@ func parseItemsJSONL(s string) ([]any, string) {
 }
 
 // appCommandValue: the result's value — the outputs with the metrics at the top
-// level (as a module's numbers are), items kept inline up to 1 MiB and in
-// measure_items above that.
-func appCommandValue(key string, outputs, metrics map[string]any) (map[string]any, string) {
+// level (as a module's numbers are), items kept inline up to 200 KiB; above
+// that the value says items_file and the items come back to be kept in
+// measure_items by the settle itself (appCommandSettleRowItems). Pure.
+func appCommandValue(outputs, metrics map[string]any) (map[string]any, *models.MeasureItems, string) {
 	value := map[string]any{}
 	for k, v := range outputs {
 		value[k] = v
 	}
-	common.DB.Where("mkey = ?", key).Delete(&models.MeasureItems{})
+	var spill *models.MeasureItems
 	if items, has := outputs["items"]; has && items != nil {
 		list, isList := items.([]any)
 		if !isList {
-			return nil, "the command's outputs.items must be a list of items"
+			return nil, nil, "the command's outputs.items must be a list of items"
 		}
 		s, err := canonicalJSON(list)
 		if err != nil {
-			return nil, "the command's items could not be stored: " + err.Error()
+			return nil, nil, "the command's items could not be stored: " + err.Error()
 		}
 		if len(s) > appCommandItemsMax {
-			return nil, fmt.Sprintf("the command's items are %d MiB; at most 16 MiB are kept", len(s)>>20)
+			return nil, nil, fmt.Sprintf("the command's items are %d MiB; at most 16 MiB are kept", len(s)>>20)
 		}
 		if len(s) > appCommandItemsInline {
-			if err := common.DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&models.MeasureItems{
-				Key: key, Items: s, Count: len(list), Bytes: len(s)}).Error; err != nil {
-				return nil, "the command's items could not be stored: " + err.Error()
-			}
+			spill = &models.MeasureItems{Items: s, Count: len(list), Bytes: len(s)}
 			delete(value, "items")
 			value["items_file"], value["items_count"] = "items.jsonl", len(list)
 		}
@@ -622,12 +732,12 @@ func appCommandValue(key string, outputs, metrics map[string]any) (map[string]an
 		}
 	}
 	if s, err := canonicalJSON(rest); err != nil || len(s) > appCommandOutputMax {
-		return nil, "the command's outputs other than items are more than 1 MiB"
+		return nil, nil, "the command's outputs other than items are more than 1 MiB"
 	}
 	for k, v := range metrics {
 		value[k] = v
 	}
-	return value, ""
+	return value, spill, ""
 }
 
 // ── The claim ────────────────────────────────────────────────────────────
@@ -645,9 +755,11 @@ func attachServiceCommandBearer(sub string, p map[string]any) {
 	if common.DB.First(&u, "id = ?", sub).Error != nil {
 		return
 	}
-	// The bearer lives timeout_s + 10 min, timeout_s being the claim's own
-	// (the module's limits.timeout_s, default 1800 s), at most 4 h — what
-	// LumidOS lets a service_command run — so it outlasts the run and no more.
+	// The bearer lives timeout_s + the scheduler's memory wait + 10 min:
+	// timeout_s is the claim's own (the module's limits.timeout_s, default
+	// 1800 s, at most 4 h — what LumidOS lets a service_command run), and
+	// LumidOS may hold a claimed command up to LUMID_RUN_NOW_MEMORY_WAIT_S
+	// (480 s) for memory before its clock starts. So it outlasts the run, no more.
 	timeout := appCommandDefTimeoutS
 	if f, ok := moduleNumber(p["timeout_s"]); ok && f > 0 {
 		timeout = min(int(f), appCommandMaxTimeoutS)
@@ -655,7 +767,7 @@ func attachServiceCommandBearer(sub string, p map[string]any) {
 	app, _ := p["caller_app"].(string)
 	wf, _ := p["caller_workflow"].(string)
 	tok, _, exp, err := common.IssueBridgeJWTWithClaims(u.ID, u.Email, u.Role, appCommandBearerAudience,
-		[]string{"measure"}, time.Duration(timeout)*time.Second+appCommandBearerGrace,
+		[]string{"measure"}, time.Duration(timeout)*time.Second+appCommandMemoryWait+appCommandBearerGrace,
 		common.RunClaims{App: app, Loop: wf, RunID: appCommandRunPrefix + key})
 	if err != nil {
 		return
@@ -668,8 +780,10 @@ func attachServiceCommandBearer(sub string, p map[string]any) {
 // cancelled run is never started.
 func sweepCancelledServiceCommands() {
 	var pending []models.MeAppIntent
-	common.DB.Select("id, payload").Where("status = ? AND action = ?", "pending", serviceCommandAction).
-		Limit(50).Find(&pending)
+	// Younger than a minute is left alone as well (belt and braces: the intent
+	// and the row's executor_ref are written in one transaction).
+	common.DB.Select("id, payload").Where("status = ? AND action = ? AND created_at < ?", "pending",
+		serviceCommandAction, time.Now().Add(-serviceCommandSweepAge)).Limit(50).Find(&pending)
 	for _, in := range pending {
 		var p map[string]any
 		_ = json.Unmarshal([]byte(in.Payload), &p)
@@ -707,6 +821,52 @@ func commandBearerClaims(c *gin.Context) *common.RunClaims {
 	return &rc
 }
 
+// commandSpendRefusal: why a command's bearer (run id "cmd:<key>") may not
+// spend any more as the caller, or "" while its measurement is queued or
+// running. A cancelled, timed-out or settled command is refused in words.
+func commandSpendRefusal(runID string) string {
+	key := strings.TrimPrefix(runID, appCommandRunPrefix)
+	var row models.MeasureResult
+	if !measureKeyRe.MatchString(key) ||
+		common.DB.Select("status, error, cancelled_by").First(&row, "mkey = ?", key).Error != nil {
+		return "This command's measurement no longer exists, so it may not call the model as its caller any more."
+	}
+	switch {
+	case row.Status == "queued" || row.Status == "running":
+		return ""
+	case row.CancelledBy != "" || row.Error == "cancelled":
+		return "This command was cancelled, so it may not call the model as its caller any more; stop it."
+	case row.Status == "failed":
+		return fmt.Sprintf("This command's measurement already ended (%s), so it may not call the model as its "+
+			"caller any more; stop it.", fleetClip(row.Error, 200))
+	default:
+		return "This command's measurement already ended, so it may not call the model as its caller any more."
+	}
+}
+
+// commandCancelled: for the alive ping of a claimed service_command — whether
+// its measurement is no longer open (cancelled, timed out, settled), and why
+// in words, so LumidOS stops the command.
+func commandCancelled(intentID string) (bool, string) {
+	var in models.MeAppIntent
+	if common.DB.Select("id, action, payload").First(&in, "id = ?", intentID).Error != nil ||
+		in.Action != serviceCommandAction {
+		return false, ""
+	}
+	var p map[string]any
+	_ = json.Unmarshal([]byte(in.Payload), &p)
+	key, _ := p["measurement"].(string)
+	why := commandSpendRefusal(appCommandRunPrefix + key)
+	if why != "" {
+		return true, why
+	}
+	var row models.MeasureResult
+	if common.DB.Select("executor_ref").First(&row, "mkey = ?", key).Error == nil && row.ExecutorRef != "intent:"+intentID {
+		return true, "Another job runs this measurement now; stop this one."
+	}
+	return false, ""
+}
+
 // appCommandCancel stops a queued command if the scheduler has not taken it.
 func appCommandCancel(row *models.MeasureResult) string {
 	id := strings.TrimPrefix(row.ExecutorRef, "intent:")
@@ -719,7 +879,8 @@ func appCommandCancel(row *models.MeasureResult) string {
 	if res.Error == nil && res.RowsAffected > 0 {
 		return "it was stopped before the scheduler started it"
 	}
-	return "the command had started; it finishes on its own and its result is not used"
+	return "the command had started; the scheduler stops it at its next alive check (about two minutes), " +
+		"it can call the model no more, and its result is not used"
 }
 
 // appCommandUsageBlock: a command measurement's usage — the model calls it made

@@ -532,16 +532,24 @@ func MeMeasure(c *gin.Context) {
 	fromCommand := commandBearerClaims(c)
 	if fromCommand != nil {
 		b.App, b.Workflow, b.RunID = fromCommand.App, fromCommand.Loop, fromCommand.RunID
+		// Only while its measurement is open: a cancelled, timed-out or settled
+		// command spends nothing more as the caller.
+		if why := commandSpendRefusal(fromCommand.RunID); why != "" {
+			fail(c, http.StatusConflict, 1409, why)
+			return
+		}
 	}
 	inst, known := measureRegistry[b.Instrument]
 	if !known {
+		if fromCommand != nil {
+			if s, found := catalogFor(b.Instrument); found && s.Executor == appCommandExecutor {
+				fail(c, http.StatusForbidden, 1403, "a command service cannot start another command service")
+				return
+			}
+		}
 		if off, refusal, isCommand := commandOfferFor(sub, b.Instrument); isCommand {
 			if refusal != nil {
 				fail(c, refusal.code, 1000+refusal.code, refusal.why)
-				return
-			}
-			if fromCommand != nil {
-				fail(c, http.StatusForbidden, 1403, "a command service cannot start another command service")
 				return
 			}
 			inst, known = commandInstrument(off), true

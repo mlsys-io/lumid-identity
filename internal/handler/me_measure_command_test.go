@@ -33,13 +33,15 @@ func TestCommandModuleEntries(t *testing.T) {
 	}
 	// The C6 spelling of supply, a path command, and executor alone (command = id).
 	m, err = parseModuleEntry(map[string]any{"id": "propose_fix", "command": "commands/propose.py:propose",
+		"inputs": map[string]any{"agent": "?"},
 		"supply": map[string]any{"running": 2, "per_person_running": 1, "per_person_day": 20},
 		"limits": map[string]any{"timeout_s": 20000}})
 	if err != nil || *m.Supply.Capacity != 2 || *m.Supply.Running != 1 || *m.Supply.Daily != 20 ||
 		m.Limits.TimeoutS != appCommandMaxTimeoutS || len(m.Notes) != 1 {
 		t.Fatalf("parsed = %+v %v", m, err)
 	}
-	if m, err = parseModuleEntry(map[string]any{"id": "evaluate", "executor": "app-command"}); err != nil ||
+	if m, err = parseModuleEntry(map[string]any{"id": "evaluate", "executor": "app-command",
+		"inputs": map[string]any{"agent": "?"}}); err != nil ||
 		m.Command != "evaluate" {
 		t.Fatalf("executor alone: %+v %v", m, err)
 	}
@@ -48,11 +50,13 @@ func TestCommandModuleEntries(t *testing.T) {
 		"its executor is":          {"id": "x", "command": "x", "executor": "lqt-backtest"},
 		"no leading /":             {"id": "x", "command": "/etc/passwd.py"},
 		"must name one":            {"id": "x", "command": "../other/x.py"},
-		"not a command service":    {"id": "x", "command": "x", "limits": map[string]any{"cpu": 4}},
+		"not a command service":    {"id": "x", "command": "x", "limits": map[string]any{"cpu": 4}, "inputs": map[string]any{"a": "?"}},
 		"setup.colour is not one":  {"id": "x", "command": "x", "inputs": map[string]any{"a": "?"}, "setup": map[string]any{"colour": 1}},
 		"supply.weekly is not":     {"id": "x", "command": "x", "supply": map[string]any{"weekly": 1}},
 		"command is empty":         {"id": "x", "command": ""},
-		"share is everyone or you": {"id": "x", "command": "x", "share": "all"},
+		"share is everyone or you": {"id": "x", "command": "x", "share": "all", "inputs": map[string]any{"a": "?"}},
+		// Only declared inputs cross, so a command that declares none is not a service.
+		"declares its inputs": {"id": "x", "command": "x"},
 	} {
 		if _, err := parseModuleEntry(e); err == nil || !strings.Contains(err.Error(), words) {
 			t.Errorf("%v: err = %v, want %q", e, err, words)
@@ -68,6 +72,7 @@ func TestCommandModuleEntries(t *testing.T) {
 
 func TestCommandOfferOnlyFromAnAdmin(t *testing.T) {
 	o := appOffer{ID: "evaluate", Title: "Evaluate an analyst", Executor: "app-command", Command: "evaluate",
+		Inputs: map[string]string{"agent": "the agent"},
 		Supply: map[string]any{"capacity": 8, "per_user": map[string]any{"running": 2, "line": 20}}}
 	if _, _, _, why := offerRow("u-1", "mbb-consultant", o, false, nil); !strings.Contains(why, "only apps Lumid publishes") {
 		t.Fatalf("a non-admin's command offer: %q", why)
@@ -82,20 +87,39 @@ func TestCommandOfferOnlyFromAnAdmin(t *testing.T) {
 	if _, _, supply, why = offerRow("u-1", "mbb-consultant", o, true, nil); why != "" || supply["capacity"] != 2 {
 		t.Fatalf("default supply = %v %q", supply, why)
 	}
+	o.Inputs = nil
+	if _, _, _, why = offerRow("u-1", "mbb-consultant", o, true, nil); !strings.Contains(why, "declares its inputs") {
+		t.Fatalf("an offer with no inputs: %q", why)
+	}
 }
 
 func TestCommandPlanKeysVersionCommandAndInputs(t *testing.T) {
 	o := commandOffer{Service: models.ServiceCatalog{ID: "mbb-consultant.evaluate", Title: "Evaluate", OwnerSub: "own"},
 		App: "mbb-consultant", ID: "evaluate", Module: appModule{ID: "evaluate", Command: "evaluate",
-			AppVersion: "0.10.14", Inputs: map[string]string{"agent": "", "scope": ""}, Limits: moduleLimits{TimeoutS: 900}}}
+			AppVersion: "0.10.14", Inputs: map[string]string{"agent": "", "scope": ""}, Limits: moduleLimits{TimeoutS: 900}},
+		Bundle: "aaaa1111bbbb2222"}
 	pa, err := commandPlan(o, decodeInputs(t, `{"agent":{"prompt":"p"},"scope":{"split":"first","n":2}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	pb, _ := commandPlan(o, decodeInputs(t, `{"scope":{"n":2,"split":"first"},"agent":{"prompt":"p"}}`))
 	key := func(p measurePlan) string { return measureKey(appCommandExecutor, p.version, p.keyed()) }
-	if key(pa) != key(pb) || pa.command == nil || pa.command.TimeoutS != 900 || pa.version != "mbb-consultant@0.10.14" {
+	if key(pa) != key(pb) || pa.command == nil || pa.command.TimeoutS != 900 || pa.version != "mbb-consultant@0.10.14" ||
+		pa.command.Bundle != "aaaa1111bbbb2222" {
 		t.Fatalf("plans = %+v %+v", pa, pb)
+	}
+	// Edited code published under the same `version:` is another bundle: a new key.
+	ob := o
+	ob.Bundle = "cccc3333dddd4444"
+	pbun, _ := commandPlan(ob, decodeInputs(t, `{"agent":{"prompt":"p"},"scope":{"split":"first","n":2}}`))
+	if key(pbun) == key(pa) {
+		t.Fatal("a new bundle with the same version reused the old bundle's result")
+	}
+	// No declared inputs, no call.
+	on := o
+	on.Module.Inputs = nil
+	if _, err := commandPlan(on, decodeInputs(t, `{}`)); err == nil || !strings.Contains(err.Error(), "declares no inputs") {
+		t.Fatalf("no inputs declared: %v", err)
 	}
 	o.Module.AppVersion = "0.10.15"
 	pc, _ := commandPlan(o, decodeInputs(t, `{"agent":{"prompt":"p"},"scope":{"split":"first","n":2}}`))
@@ -146,23 +170,53 @@ func TestPairedCompareBootstrapsByCase(t *testing.T) {
 	}
 }
 
-func TestJudgeFingerprintIsTheRubric(t *testing.T) {
-	j := func(sha string, panel int) map[string]any {
-		return map[string]any{"model": "claude-sonnet-4-6", "prompt_sha": sha, "panel": panel}
+func TestJudgeIsModelAndRubric(t *testing.T) {
+	j := func(model, sha string, panel int, extra map[string]any) judgeID {
+		m := map[string]any{"model": model, "panel": panel}
+		if sha != "" {
+			m["prompt_sha"] = sha
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return judgeOf(m, nil)
 	}
-	fa, words := judgeFingerprint(j("3f9a00112233", 1), nil)
-	fb, _ := judgeFingerprint(j("3f9a00112233", 3), nil)
-	fc, _ := judgeFingerprint(j("77aa00112233", 1), nil)
-	if fa != fb || fa == fc || !strings.Contains(words, "judge 3f9a0011") {
-		t.Fatalf("fingerprints %q %q %q (%s)", fa, fb, fc, words)
+	// prompt_sha (+ model) is the judge; run-specific fields never matter.
+	a := j("claude-sonnet-4-6", "3f9a00112233", 1, map[string]any{"calls": 40, "cost_usd": 0.3, "at": "t1"})
+	b := j("claude-sonnet-4-6", "3f9a00112233", 3, map[string]any{"calls": 12, "cost_usd": 0.1, "at": "t2"})
+	if !sameJudge(a, b) || !strings.Contains(a.Words, "judge 3f9a0011") {
+		t.Fatalf("same rubric, other run fields: %+v %+v", a, b)
 	}
-	// From item labels: the sha after "judge", which may be a prefix of the full one.
-	fl, _ := judgeFingerprint(nil, cmpItems(map[string]float64{"c1/q1": 1}, "claude-sonnet-4-6 · judge 3f9a0011"))
-	if !sameJudge(fl, fa) || sameJudge(fl, fc) {
-		t.Fatalf("label fingerprint %q vs %q", fl, fa)
+	if sameJudge(a, j("claude-sonnet-4-6", "77aa00112233", 1, nil)) {
+		t.Fatal("another rubric compared")
 	}
-	if f, _ := judgeFingerprint(nil, cmpItems(map[string]float64{"c1/q1": 1}, "")); f != "" {
-		t.Fatalf("no judge = %q", f)
+	if sameJudge(a, j("claude-haiku-4-5", "3f9a00112233", 1, nil)) {
+		t.Fatal("another model compared")
+	}
+	// One with a prompt_sha and one without: different judges.
+	if sameJudge(a, j("claude-sonnet-4-6", "", 1, nil)) {
+		t.Fatal("a run with no prompt_sha compared with one that has it")
+	}
+	// Neither has one: model + panel, and nothing else.
+	n1 := j("claude-sonnet-4-6", "", 1, map[string]any{"calls": 3})
+	if !sameJudge(n1, j("claude-sonnet-4-6", "", 1, map[string]any{"calls": 9})) ||
+		sameJudge(n1, j("claude-sonnet-4-6", "", 3, nil)) {
+		t.Fatal("no prompt_sha: model + panel decide")
+	}
+	// From item labels: the model, and the sha after "judge" (a prefix of the full one).
+	fl := judgeOf(nil, cmpItems(map[string]float64{"c1/q1": 1}, "claude-sonnet-4-6 · judge 3f9a0011"))
+	if fl.Model != "claude-sonnet-4-6" || fl.Sha != "3f9a0011" || !sameJudge(fl, a) ||
+		sameJudge(fl, j("claude-sonnet-4-6", "77aa00112233", 1, nil)) {
+		t.Fatalf("label judge %+v vs %+v", fl, a)
+	}
+	mixed := judgeOf(nil, append(cmpItems(map[string]float64{"c1/q1": 1}, "claude-sonnet-4-6 · judge 3f9a0011"),
+		cmpItems(map[string]float64{"c1/q2": 1}, "claude-sonnet-4-6 · judge 77aa0011")...))
+	if !mixed.Mixed || sameJudge(mixed, fl) {
+		t.Fatalf("mixed labels = %+v", mixed)
+	}
+	if none := judgeOf(nil, cmpItems(map[string]float64{"c1/q1": 1}, "")); none.fingerprint() != "" ||
+		!sameJudge(none, judgeOf(nil, nil)) {
+		t.Fatalf("no judge = %+v", none)
 	}
 }
 
@@ -186,7 +240,7 @@ agents:
     cards: [agents/analyst/cards/structure.md, agents/analyst/cards/numbers.md]
     version: 1
 modules:
-  - {id: evaluate, executor: app-command, command: evaluate, public: true,
+  - {id: evaluate, executor: app-command, command: evaluate, public: true, inputs: {agent: the agent},
      supply: {capacity: 8, per_user: {running: 2, line: 20}}}
 templates:
   - id: analyst-agent
@@ -329,6 +383,8 @@ modules:
     public: true
 `
 
+const cmdTestBundle = "0123456789abcdef0123456789abcdef01234567"
+
 // cmdTestOffer registers app's evaluate offer (owner admin unless admin=false)
 // and serves its spec without xp.io.
 func cmdTestOffer(t *testing.T, owner, app string, supply map[string]any, admin bool) {
@@ -346,6 +402,13 @@ func cmdTestOffer(t *testing.T, owner, app string, supply map[string]any, admin 
 		}
 		return prevSrc(sub, o, a)
 	}
+	prevBundle := commandBundleOf
+	commandBundleOf = func(o, a string) (string, error) {
+		if a == app {
+			return cmdTestBundle, nil
+		}
+		return prevBundle(o, a)
+	}
 	prevIdx := publicModules
 	publicModules = &publicModuleIndex{builtAt: time.Now(), triedAt: time.Now(), apps: map[string]publicApp{},
 		byName: map[string]publicModule{}}
@@ -353,12 +416,13 @@ func cmdTestOffer(t *testing.T, owner, app string, supply map[string]any, admin 
 		supply = map[string]any{"capacity": 4, "per_user": map[string]any{"running": 1}}
 	}
 	res, err := registerOffers(common.DB, owner, app, []appOffer{{ID: "evaluate", Title: "Evaluate an analyst",
-		Executor: "app-command", Command: "evaluate", Supply: supply, Public: true}}, true)
+		Executor: "app-command", Command: "evaluate", Supply: supply, Public: true,
+		Inputs: map[string]string{"agent": "the agent", "scope": "which cases"}}}, true)
 	if err != nil || len(res.Registered) != 1 {
 		t.Fatalf("offer: %+v %v", res, err)
 	}
 	t.Cleanup(func() {
-		moduleSpecSource, publicModules = prevSrc, prevIdx
+		moduleSpecSource, publicModules, commandBundleOf = prevSrc, prevIdx, prevBundle
 		common.DB.Where("id = ?", app+".evaluate").Delete(&models.ServiceCatalog{})
 		common.DB.Where("action = ?", serviceCommandAction).Delete(&models.MeAppIntent{})
 		serviceCatalogCache.drop()
@@ -372,6 +436,9 @@ func cmdRouter() *gin.Engine {
 	r.GET("/api/v1/me/apps/:app/compare", MeAppCompare)
 	r.POST("/api/v1/internal/me-intents/claim", InternalMeIntentsClaim)
 	r.POST("/api/v1/internal/me-intents/:id/result", InternalMeIntentResult)
+	r.POST("/api/v1/internal/me-intents/:id/alive", InternalMeIntentAlive)
+	r.POST("/api/v1/me/apps/:app/versions/keep", MeVersionKeep)
+	r.POST("/api/v1/me/apps/:app/agents/:agent/keep", MeAgentKeep)
 	r.POST("/api/v1/internal/service-commands/progress", InternalServiceCommandProgress)
 	return r
 }
@@ -441,7 +508,8 @@ func TestCommandServiceEndToEnd(t *testing.T) {
 	// The scheduler claims it: the job, and the CALLER's bearer minted now.
 	intentID, p := claimCommand(t, key)
 	if p["command"] != "evaluate" || p["owner_sub"] != owner || p["app"] != app || p["caller_sub"] != caller ||
-		p["caller_app"] != "my-lab" || p["run_id"] != run || p["llm_run_id"] != "cmd:"+key || p["version"] != "0.10.14" {
+		p["caller_app"] != "my-lab" || p["run_id"] != run || p["llm_run_id"] != "cmd:"+key || p["version"] != "0.10.14" ||
+		p["bundle"] != cmdTestBundle {
 		t.Fatalf("payload = %v", p)
 	}
 	if in, _ := p["inputs"].(map[string]any); in["scope"] == nil {
@@ -458,16 +526,17 @@ func TestCommandServiceEndToEnd(t *testing.T) {
 	if code, _, _ := cmdCall(t, "GET", "/api/v1/me/runs/measurements?run_id="+run, "", bearer); code != http.StatusUnauthorized {
 		t.Fatalf("the command's bearer read the caller's run page: %d", code)
 	}
-	// It lives timeout_s (1800 by default) + 10 min, and never past 4 h + 10 min.
+	// It lives timeout_s (1800 by default) + LumidOS's memory wait (480 s) +
+	// 10 min, timeout_s never counted past 4 h.
 	exp, _ := time.Parse(time.RFC3339, fmt.Sprint(p["bearer_expires_at"]))
-	if d := time.Until(exp); d < 2390*time.Second || d > 2410*time.Second {
-		t.Fatalf("bearer lives %v, want 40 min", d)
+	if d := time.Until(exp); d < 2870*time.Second || d > 2890*time.Second {
+		t.Fatalf("bearer lives %v, want 48 min", d)
 	}
 	long := map[string]any{"measurement": key, "timeout_s": 99999}
 	attachServiceCommandBearer(caller, long)
 	exp, _ = time.Parse(time.RFC3339, fmt.Sprint(long["bearer_expires_at"]))
-	if d := time.Until(exp); d < 4*time.Hour+9*time.Minute || d > 4*time.Hour+11*time.Minute {
-		t.Fatalf("a long command's bearer lives %v, want 4 h 10 min", d)
+	if d := time.Until(exp); d < 4*time.Hour+17*time.Minute || d > 4*time.Hour+19*time.Minute {
+		t.Fatalf("a long command's bearer lives %v, want 4 h 18 min", d)
 	}
 	var stored models.MeAppIntent
 	common.DB.First(&stored, "id = ?", intentID)
@@ -491,6 +560,11 @@ func TestCommandServiceEndToEnd(t *testing.T) {
 	common.DB.Where("mkey = ?", lr["key"]).First(&req)
 	if req.UserSub != caller || req.App != "my-lab" || req.RunID != "cmd:"+key {
 		t.Fatalf("model call labels = %+v", req)
+	}
+	// While its measurement is open, the alive ping says nothing about stopping.
+	if code, d, _ := cmdCall(t, "POST", "/api/v1/internal/me-intents/"+intentID+"/alive", "{}", ""); code != 200 ||
+		d["cancel"] != nil {
+		t.Fatalf("alive while open = %d %v", code, d)
 	}
 	// It may not start another command service.
 	if code, _, msg := cmdCall(t, "POST", "/api/v1/me/measure", cmdBody(app, `{"agent":{}}`, run), bearer); code != http.StatusForbidden ||
@@ -537,6 +611,11 @@ func TestCommandServiceEndToEnd(t *testing.T) {
 	}
 	if code, _, _ := cmdCall(t, "POST", "/api/v1/internal/service-commands/progress", prog, ""); code != http.StatusConflict {
 		t.Fatalf("progress after settling = %d", code)
+	}
+	// Settled, its bearer spends nothing more as the caller.
+	if code, _, msg := cmdCall(t, "POST", "/api/v1/me/measure", llm, bearer); code != http.StatusConflict ||
+		!strings.Contains(msg, "already ended") {
+		t.Fatalf("model call after settling = %d %s", code, msg)
 	}
 	code, got, _ := cmdCall(t, "GET", "/api/v1/me/measure/"+key, "", callerTok)
 	res, _ := got["result"].(map[string]any)
@@ -690,21 +769,183 @@ func TestLargeItemsAreKeptBesideTheResult(t *testing.T) {
 	}
 	key := fmt.Sprintf("%064x", time.Now().UnixNano())
 	t.Cleanup(func() { common.DB.Where("mkey = ?", key).Delete(&models.MeasureItems{}) })
-	value, why := appCommandValue(key, map[string]any{"items": items, "judge": map[string]any{"prompt_sha": "x"}},
+	value, spill, why := appCommandValue(map[string]any{"items": items, "judge": map[string]any{"prompt_sha": "x"}},
 		map[string]any{"coverage": 0.5})
 	if why != "" || value["items"] != nil || value["items_file"] != "items.jsonl" || value["items_count"] != 400 ||
-		value["coverage"] != 0.5 {
+		value["coverage"] != 0.5 || spill == nil || spill.Count != 400 {
 		t.Fatalf("value = %v %q", value["items_file"], why)
+	}
+	var n int64
+	if common.DB.Model(&models.MeasureItems{}).Where("mkey = ?", key).Count(&n); n != 0 {
+		t.Fatal("items were written before the settle")
 	}
 	out, _ := canonicalJSON(map[string]any{"value": value})
 	now := time.Now()
 	row := models.MeasureResult{Key: key, Instrument: "x.evaluate", Version: "x@1", ShareScope: "global",
-		Status: "succeeded", Executor: appCommandExecutor, ExecutorSub: sub, ClaimedAt: now, SettledAt: &now, Result: out}
+		Status: "running", Executor: appCommandExecutor, ExecutorSub: sub, ClaimedAt: now}
 	common.DB.Create(&row)
+	if !appCommandSettleRowItems(&row, "succeeded", out, "", spill) {
+		t.Fatal("the open row did not settle")
+	}
 	common.DB.Create(&models.MeasureRequest{UserSub: sub, Key: key, App: "lab", Workflow: "evaluate",
 		RunID: "scheduled:lab:evaluate:20261214T000009Z", Outcome: "submitted"})
 	got := readRunItems(sub, "scheduled:lab:evaluate:20261214T000009Z")
 	if got.Source != "measurement" || len(got.Items) != 400 {
 		t.Fatalf("read back %d items from %q (%s)", len(got.Items), got.Source, got.Note)
+	}
+	// A row that is no longer open (cancelled, settled) is not settled again,
+	// and its items are left exactly as they were.
+	_, other, _ := appCommandValue(map[string]any{"items": items[:300]}, nil)
+	if appCommandSettleRowItems(&row, "succeeded", out, "", other) {
+		t.Fatal("a settled row settled again")
+	}
+	var kept models.MeasureItems
+	common.DB.First(&kept, "mkey = ?", key)
+	if kept.Count != 400 {
+		t.Fatalf("a late settle replaced the items: %d", kept.Count)
+	}
+}
+
+func TestCommandIntentAndRowCommitTogether(t *testing.T) {
+	_, ownerTok, callerTok := fleetTestSetup(t)
+	owner, caller := subOf(t, ownerTok), subOf(t, callerTok)
+	measureCleanup(t, owner, caller)
+	key := fmt.Sprintf("%064x", time.Now().UnixNano())
+	row := models.MeasureResult{Key: key, Instrument: "x.evaluate", Version: "x@1", ShareScope: "global",
+		Status: "queued", Executor: appCommandExecutor, ExecutorSub: caller, ClaimedAt: time.Now(),
+		Inputs: `{"inputs":{"agent":{}}}`}
+	common.DB.Create(&row)
+	t.Cleanup(func() {
+		common.DB.Where("action = ? AND payload LIKE ?", serviceCommandAction, "%"+key+"%").Delete(&models.MeAppIntent{})
+	})
+	plan := measurePlan{command: &commandJob{Offer: "x.evaluate", OwnerSub: owner, App: "x", Module: "evaluate",
+		Command: "evaluate", Bundle: cmdTestBundle, TimeoutS: 60}}
+	if err := appCommandSubmit(&row, plan); err != nil {
+		t.Fatal(err)
+	}
+	var in models.MeAppIntent
+	common.DB.Where("action = ? AND payload LIKE ?", serviceCommandAction, "%"+key+"%").First(&in)
+	var stored models.MeasureResult
+	common.DB.First(&stored, "mkey = ?", key)
+	if stored.ExecutorRef != "intent:"+in.ID || stored.Status != "running" || !strings.Contains(in.Payload, cmdTestBundle) {
+		t.Fatalf("row %q/%s, intent %s", stored.ExecutorRef, stored.Status, in.ID)
+	}
+	// A fresh intent is never swept, even if its row did not point at it yet.
+	common.DB.Model(&models.MeasureResult{}).Where("mkey = ?", key).Update("executor_ref", "")
+	sweepCancelledServiceCommands()
+	common.DB.First(&in, "id = ?", in.ID)
+	if in.Status != "pending" {
+		t.Fatalf("a fresh intent was swept: %s", in.Status)
+	}
+	// An old one whose row is not open is.
+	common.DB.Model(&models.MeAppIntent{}).Where("id = ?", in.ID).Update("created_at", time.Now().Add(-2*time.Minute))
+	sweepCancelledServiceCommands()
+	common.DB.First(&in, "id = ?", in.ID)
+	if in.Status != "failed" {
+		t.Fatalf("an old orphan intent = %s", in.Status)
+	}
+}
+
+func TestCommandCancelStopsSpendingAndTellsTheScheduler(t *testing.T) {
+	_, ownerTok, callerTok := fleetTestSetup(t)
+	owner, caller := subOf(t, ownerTok), subOf(t, callerTok)
+	measureCleanup(t, owner, caller)
+	withMiniRedis(t)
+	app := fmt.Sprintf("r12cnl%d", time.Now().UnixNano()%1_000_000)
+	cmdTestOffer(t, owner, app, nil, true)
+	run := "scheduled:my-lab:evaluate:20261214T040000Z"
+	code, a, msg := cmdCall(t, "POST", "/api/v1/me/measure", cmdBody(app, `{"agent":{"prompt":"`+t.Name()+`"}}`, run), callerTok)
+	if code != http.StatusAccepted {
+		t.Fatalf("start = %d %s", code, msg)
+	}
+	key := a["key"].(string)
+	intentID, p := claimCommand(t, key)
+	bearer, _ := p["bearer"].(string)
+	if code, _, msg := cmdCall(t, "POST", "/api/v1/me/services/cancel", `{"key":"`+key+`"}`, callerTok); code != 200 {
+		t.Fatalf("cancel = %d %s", code, msg)
+	}
+	// The scheduler's next alive ping is told to stop, in words.
+	code, d, _ := cmdCall(t, "POST", "/api/v1/internal/me-intents/"+intentID+"/alive", "{}", "")
+	if code != 200 || d["cancel"] != true || !strings.Contains(fmt.Sprint(d["why"]), "cancelled") {
+		t.Fatalf("alive after cancel = %d %v", code, d)
+	}
+	// And its bearer spends nothing more, in words.
+	llm := `{"instrument":"pooled-llm","inputs":{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"x"}]}}`
+	if code, _, msg := cmdCall(t, "POST", "/api/v1/me/measure", llm, bearer); code != http.StatusConflict ||
+		!strings.Contains(msg, "was cancelled") {
+		t.Fatalf("model call after cancel = %d %s", code, msg)
+	}
+}
+
+func TestIntentResultOverTheCapFailsInWords(t *testing.T) {
+	_, ownerTok, callerTok := fleetTestSetup(t)
+	owner, caller := subOf(t, ownerTok), subOf(t, callerTok)
+	measureCleanup(t, owner, caller)
+	withMiniRedis(t)
+	app := fmt.Sprintf("r12big%d", time.Now().UnixNano()%1_000_000)
+	cmdTestOffer(t, owner, app, nil, true)
+	code, a, msg := cmdCall(t, "POST", "/api/v1/me/measure",
+		cmdBody(app, `{"agent":{"prompt":"`+t.Name()+`"}}`, "scheduled:my-lab:evaluate:20261214T050000Z"), callerTok)
+	if code != http.StatusAccepted {
+		t.Fatalf("start = %d %s", code, msg)
+	}
+	key := a["key"].(string)
+	intentID, _ := claimCommand(t, key)
+	big := `{"ok":true,"outputs":{"blob":"` + strings.Repeat("x", intentResultMax) + `"}}`
+	code, _, msg = cmdCall(t, "POST", "/api/v1/internal/me-intents/"+intentID+"/result", big, "")
+	if code != http.StatusRequestEntityTooLarge || !strings.Contains(msg, "the results were too large to keep: 15.0 MB") {
+		t.Fatalf("big result = %d %s", code, msg)
+	}
+	var in models.MeAppIntent
+	common.DB.First(&in, "id = ?", intentID)
+	var row models.MeasureResult
+	common.DB.First(&row, "mkey = ?", key)
+	if in.Status != "failed" || len(in.Result) > 1000 || row.Status != "failed" ||
+		!strings.Contains(row.Error, "too large to keep") {
+		t.Fatalf("intent %s (%d bytes), measurement %s %q", in.Status, len(in.Result), row.Status, row.Error)
+	}
+}
+
+func TestVersionKeepNeedsBaseSHA(t *testing.T) {
+	_, ownerTok, _ := fleetTestSetup(t)
+	sub := subOf(t, ownerTok)
+	sha := strings.Repeat("ab", 32)
+	t.Cleanup(func() {
+		common.DB.Where("user_sub = ? AND action = ?", sub, "version_keep").Delete(&models.MeAppIntent{})
+	})
+	code, d, msg := cmdCall(t, "POST", "/api/v1/me/apps/my-lab/versions/keep",
+		`{"experiment":"exp-1","version":"v2","base_sha":"`+sha+`"}`, ownerTok)
+	if code != http.StatusAccepted || d["intent_id"] == nil {
+		t.Fatalf("keep = %d %v %s", code, d, msg)
+	}
+	var in models.MeAppIntent
+	common.DB.First(&in, "id = ?", d["intent_id"])
+	var p map[string]any
+	_ = json.Unmarshal([]byte(in.Payload), &p)
+	if in.Action != "version_keep" || in.UserSub != sub || p["app"] != "my-lab" || p["experiment"] != "exp-1" ||
+		p["version"] != "v2" || p["base_sha"] != sha || p["agent"] != nil {
+		t.Fatalf("intent = %s %v", in.Action, p)
+	}
+	code, d, _ = cmdCall(t, "POST", "/api/v1/me/apps/my-lab/agents/analyst/keep",
+		`{"experiment":"exp-1","version":"v2","base_sha":"`+sha+`"}`, ownerTok)
+	var ain models.MeAppIntent
+	common.DB.First(&ain, "id = ?", d["intent_id"])
+	var ap map[string]any
+	_ = json.Unmarshal([]byte(ain.Payload), &ap)
+	if code != http.StatusAccepted || ain.Action != "version_keep" || ap["agent"] != "analyst" || ap["base_sha"] != sha {
+		t.Fatalf("agent keep = %d %s %v", code, ain.Action, ap)
+	}
+	for words, body := range map[string]string{
+		"needs base_sha":      `{"experiment":"exp-1","version":"v2"}`,
+		"64 hex":              `{"experiment":"exp-1","version":"v2","base_sha":"abc"}`,
+		"Name the experiment": `{"version":"v2","base_sha":"` + sha + `"}`,
+	} {
+		if code, _, msg := cmdCall(t, "POST", "/api/v1/me/apps/my-lab/versions/keep", body, ownerTok); code != 400 ||
+			!strings.Contains(msg, words) {
+			t.Errorf("%s: %d %s", body, code, msg)
+		}
+	}
+	if code, _, _ := cmdCall(t, "POST", "/api/v1/me/apps/my-lab/versions/keep", `{}`, ""); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous keep = %d", code)
 	}
 }

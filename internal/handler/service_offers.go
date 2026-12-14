@@ -102,6 +102,10 @@ func offerRow(sub, app string, o appOffer, admin bool, rows []models.ServiceCata
 			return "", nil, nil, fmt.Sprintf("%s: only apps Lumid publishes (an admin's) may offer a command "+
 				"service; it was not registered", name)
 		}
+		if len(o.Inputs) == 0 {
+			return "", nil, nil, fmt.Sprintf("%s: a command service declares its inputs (inputs: {name: what it "+
+				"is}); only those names are passed to the command, so it was not registered", name)
+		}
 		id = name
 		words["executor"], words["tier"], words["aliases"] = appCommandExecutor, "app", name
 		if o.Supply == nil {

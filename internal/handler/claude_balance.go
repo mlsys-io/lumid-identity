@@ -243,7 +243,7 @@ func accountQuotas(accounts []string) map[string]accountQuota {
 	out := make(map[string]accountQuota, len(accounts))
 	for _, a := range accounts {
 		var snap models.ClaudeQuotaSnapshot
-		if err := common.DB.Where("email = ?", a).Order("ts DESC").First(&snap).Error; err != nil {
+		if err := common.DB.Where("email = ?", a).Order("ts DESC, id DESC").Take(&snap).Error; err != nil {
 			out[a] = accountQuota{} // unknown -> servable
 			continue
 		}

@@ -930,8 +930,8 @@ func AdminClaudeQuota(c *gin.Context) {
 			var snap models.ClaudeQuotaSnapshot
 			snapErr := common.DB.
 				Where("email = ?", row.Email).
-				Order("ts DESC").
-				First(&snap).Error
+				Order("ts DESC, id DESC").
+				Take(&snap).Error
 
 			// Quarantined family: don't probe (the access token died with the
 			// refresh token) — report the state and the fix explicitly.
@@ -1799,7 +1799,7 @@ func InternalClaudeTokenLease(c *gin.Context) {
 		}
 		var snap models.ClaudeQuotaSnapshot
 		var sp *models.ClaudeQuotaSnapshot
-		if common.DB.Where("email = ?", row.Email).Order("ts DESC").First(&snap).Error == nil {
+		if common.DB.Where("email = ?", row.Email).Order("ts DESC, id DESC").Take(&snap).Error == nil {
 			sp = &snap
 		}
 		// Skip accounts that are unusable on a fresh snapshot: severity=critical
@@ -1838,7 +1838,7 @@ func InternalClaudeTokenLease(c *gin.Context) {
 		for _, row := range drainFallback {
 			var snap models.ClaudeQuotaSnapshot
 			var sp *models.ClaudeQuotaSnapshot
-			if common.DB.Where("email = ?", row.Email).Order("ts DESC").First(&snap).Error == nil {
+			if common.DB.Where("email = ?", row.Email).Order("ts DESC, id DESC").Take(&snap).Error == nil {
 				sp = &snap
 			}
 			cands = append(cands, cand{row, sp})
@@ -3073,7 +3073,7 @@ func dormancyFloor(rows []models.ClaudeQuotaToken, now time.Time) map[string]boo
 	// without a database; nothing else in it touches one.
 	return dormancyFloorWith(rows, now, func(email string) bool {
 		var snap models.ClaudeQuotaSnapshot
-		if common.DB.Where("email = ?", email).Order("ts DESC").First(&snap).Error != nil {
+		if common.DB.Where("email = ?", email).Order("ts DESC, id DESC").Take(&snap).Error != nil {
 			return false
 		}
 		return snapshotIsExhausted(&snap, now)
@@ -3303,7 +3303,7 @@ func sweepStaleSnapshots() {
 			continue
 		}
 		var snap models.ClaudeQuotaSnapshot
-		if common.DB.Where("email = ?", row.Email).Order("ts DESC").First(&snap).Error == nil {
+		if common.DB.Where("email = ?", row.Email).Order("ts DESC, id DESC").Take(&snap).Error == nil {
 			r5, r7 := models.ResetAt(snap.FiveHourReset), models.ResetAt(snap.SevenDayReset)
 			resetPassed := (!r5.IsZero() && now.After(r5)) || (!r7.IsZero() && now.After(r7))
 			// Known out of quota, window not yet rolled: the answer cannot have
@@ -3362,7 +3362,7 @@ func sweepAllTokens() {
 	exhaustedNow := 0
 	for _, row := range rows {
 		var snap models.ClaudeQuotaSnapshot
-		if common.DB.Where("email = ?", row.Email).Order("ts DESC").First(&snap).Error == nil &&
+		if common.DB.Where("email = ?", row.Email).Order("ts DESC, id DESC").Take(&snap).Error == nil &&
 			snapshotIsExhausted(&snap, now) {
 			exhaustedNow++
 		}

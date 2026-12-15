@@ -62,6 +62,10 @@ func main() {
 	if err := handler.EnsureTokenLifetimeSeed(common.DB); err != nil {
 		log.Printf("seed token lifetime totals: %v", err)
 	}
+	// Same one-time backfill for the hourly (trailing 30 days) table.
+	if err := handler.EnsureTokenHourlySeed(common.DB); err != nil {
+		log.Printf("seed token hourly totals: %v", err)
+	}
 	// The shared services (service_catalog): not fatal — measurements of an
 	// unseeded service simply run unmanaged, as before.
 	if err := handler.EnsureServiceCatalog(common.DB); err != nil {

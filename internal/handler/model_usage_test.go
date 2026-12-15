@@ -26,8 +26,8 @@ func TestModelUsageUpsertAndSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseTestDBOnCleanup(t, db)
-	db.Migrator().DropTable(&models.ModelUsageMinute{})
-	if err := db.AutoMigrate(&models.ModelUsageMinute{}, &models.TokenLifetime{}); err != nil {
+	db.Migrator().DropTable(&models.ModelUsageMinute{}, &models.TokenHourlyTotals{})
+	if err := db.AutoMigrate(&models.ModelUsageMinute{}, &models.TokenLifetime{}, &models.TokenHourlyTotals{}); err != nil {
 		t.Fatal(err)
 	}
 	common.DB = db
@@ -76,8 +76,8 @@ func TestOnpremSamplerReplacesNotSums(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseTestDBOnCleanup(t, db)
-	db.Migrator().DropTable(&models.ModelUsageMinute{})
-	db.AutoMigrate(&models.ModelUsageMinute{}, &models.TokenLifetime{})
+	db.Migrator().DropTable(&models.ModelUsageMinute{}, &models.TokenHourlyTotals{})
+	db.AutoMigrate(&models.ModelUsageMinute{}, &models.TokenLifetime{}, &models.TokenHourlyTotals{})
 	common.DB = db
 	tok, qps := 120.0, 0.5
 	onpremStatsMu.Lock()

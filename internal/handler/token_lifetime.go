@@ -11,6 +11,7 @@ package handler
 // "add" (claude-proxy sends per-minute deltas), so the totals stay exact.
 
 import (
+	"database/sql"
 	"net/http"
 	"sort"
 	"time"
@@ -183,6 +184,12 @@ func pruneTokenHourly(db *gorm.DB) {
 // still retained (up to 30 days), so the trailing-30-day figure has its full
 // window immediately after the release. Same guard shape as
 // EnsureTokenLifetimeSeed: a marker row inserted in the same transaction.
+//
+// The backfill runs in one-day slices: a single 30-day GROUP BY DATE_FORMAT
+// over the minute tables took >10 s and hit the DB read timeout ("invalid
+// connection" on the first boot, 2026-12-15), rolling the seed back. Each
+// slice is small, and hours already present in token_hourly_totals (ingest
+// that landed before this seed succeeded) are skipped so nothing doubles.
 func EnsureTokenHourlySeed(db *gorm.DB) error {
 	socT, err := tableOf(db, &models.SocKeyUsage{})
 	if err != nil {
@@ -192,8 +199,28 @@ func EnsureTokenHourlySeed(db *gorm.DB) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now().UTC()
+	// Seed only closed hours: the current hour is still accumulating via
+	// ingest, so leave it to ingest. Stop at the earliest hour already in the
+	// table (if any) — those rows came from ingest and must not be re-seeded.
+	end := now.Truncate(time.Hour)
+	var firstHour sql.NullTime
+	if err := db.Model(&models.TokenHourlyTotals{}).Select("MIN(hour)").Scan(&firstHour).Error; err != nil {
+		return err
+	}
+	if firstHour.Valid && firstHour.Time.Before(end) {
+		end = firstHour.Time.UTC()
+	}
+	start := now.Add(-tokenHourlyRetention).Truncate(24 * time.Hour)
+	if earliest, err := earliestMinute(db, socT); err == nil && earliest.Valid && earliest.Time.After(start) {
+		start = earliest.Time.UTC().Truncate(24 * time.Hour)
+	}
+	if earliest, err := earliestMinute(db, muT); err == nil && earliest.Valid && earliest.Time.After(start) {
+		start = earliest.Time.UTC().Truncate(24 * time.Hour)
+	}
+	upd := " ON DUPLICATE KEY UPDATE requests = requests + VALUES(requests), in_tokens = in_tokens + VALUES(in_tokens)," +
+		" out_tokens = out_tokens + VALUES(out_tokens)"
 	return db.Transaction(func(tx *gorm.DB) error {
-		now := time.Now().UTC()
 		res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.TokenLifetime{
 			Source: lifetimeMetaSource, Model: lifetimeHourlyMarker, Since: now, UpdatedAt: now,
 		})
@@ -203,19 +230,34 @@ func EnsureTokenHourlySeed(db *gorm.DB) error {
 		if res.RowsAffected == 0 {
 			return nil // already seeded
 		}
-		upd := " ON DUPLICATE KEY UPDATE requests = requests + VALUES(requests), in_tokens = in_tokens + VALUES(in_tokens)," +
-			" out_tokens = out_tokens + VALUES(out_tokens)"
-		if err := tx.Exec("INSERT INTO token_hourly_totals (hour, source, model, requests, in_tokens, out_tokens)" +
-			" SELECT DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), 'soc', model," +
-			" COALESCE(SUM(requests),0), COALESCE(SUM(in_tokens),0), COALESCE(SUM(out_tokens),0)" +
-			" FROM " + socT + " GROUP BY DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), model" + upd).Error; err != nil {
-			return err
+		for d := start; d.Before(end); d = d.AddDate(0, 0, 1) {
+			hi := d.AddDate(0, 0, 1)
+			if hi.After(end) {
+				hi = end
+			}
+			if err := tx.Exec("INSERT INTO token_hourly_totals (hour, source, model, requests, in_tokens, out_tokens)"+
+				" SELECT DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), 'soc', model,"+
+				" COALESCE(SUM(requests),0), COALESCE(SUM(in_tokens),0), COALESCE(SUM(out_tokens),0)"+
+				" FROM "+socT+" WHERE minute >= ? AND minute < ?"+
+				" GROUP BY DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), model"+upd, d, hi).Error; err != nil {
+				return err
+			}
+			if err := tx.Exec("INSERT INTO token_hourly_totals (hour, source, model, requests, in_tokens, out_tokens)"+
+				" SELECT DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), source, model,"+
+				" COALESCE(SUM(requests),0), COALESCE(SUM(in_tokens),0), COALESCE(SUM(out_tokens),0)"+
+				" FROM "+muT+" WHERE minute >= ? AND minute < ?"+
+				" GROUP BY DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), source, model"+upd, d, hi).Error; err != nil {
+				return err
+			}
 		}
-		return tx.Exec("INSERT INTO token_hourly_totals (hour, source, model, requests, in_tokens, out_tokens)" +
-			" SELECT DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), source, model," +
-			" COALESCE(SUM(requests),0), COALESCE(SUM(in_tokens),0), COALESCE(SUM(out_tokens),0)" +
-			" FROM " + muT + " GROUP BY DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), source, model" + upd).Error
+		return nil
 	})
+}
+
+func earliestMinute(db *gorm.DB, table string) (sql.NullTime, error) {
+	var v sql.NullTime
+	err := db.Raw("SELECT MIN(minute) FROM " + table).Scan(&v).Error
+	return v, err
 }
 
 type tokenTotals struct {

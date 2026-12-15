@@ -315,7 +315,7 @@ func backfillLifetimeFromArchive(db *gorm.DB, blobs archiveReader) error {
 		if res.Error != nil || res.RowsAffected == 0 {
 			return res.Error // another pass got here first
 		}
-		return addLifetime(tx, deltas)
+		return addLifetimeRows(tx, deltas, false)
 	})
 	if err == nil {
 		log.Printf("[token-lifetime] archive backfill done: %d objects, %d requests, %d source/models, earliest %s, cutoffs claude %s soc %s, %s",

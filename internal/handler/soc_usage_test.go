@@ -29,8 +29,8 @@ func TestSocUsageUpsertAndSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseTestDBOnCleanup(t, db)
-	db.Migrator().DropTable(&models.SocKeyUsage{}, &models.SocUsageError{})
-	if err := db.AutoMigrate(&models.SocKeyUsage{}, &models.SocUsageError{}, &models.TokenLifetime{}); err != nil {
+	db.Migrator().DropTable(&models.SocKeyUsage{}, &models.SocUsageError{}, &models.TokenHourlyTotals{})
+	if err := db.AutoMigrate(&models.SocKeyUsage{}, &models.SocUsageError{}, &models.TokenLifetime{}, &models.TokenHourlyTotals{}); err != nil {
 		t.Fatal(err)
 	}
 	common.DB = db

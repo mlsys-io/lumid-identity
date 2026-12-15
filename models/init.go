@@ -72,6 +72,7 @@ var AllTables = []interface{}{
 	&SocUsageError{},
 	&ModelUsageMinute{},
 	&TokenLifetime{},
+	&TokenHourlyTotals{},
 	&RunCredential{},
 }
 

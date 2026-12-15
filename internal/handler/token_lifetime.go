@@ -26,6 +26,13 @@ import (
 const (
 	lifetimeMetaSource = "_meta"
 	lifetimeMetaModel  = "seeded"
+	// lifetimeHourlyMarker is the marker row for the hourly (trailing-30-day)
+	// totals seed (token_hourly_totals, token_hourly.go).
+	lifetimeHourlyMarker = "hourly"
+	// tokenHourlyRetention keeps hourly rows a little past the 30-day window
+	// the endpoint sums, so a clock-skewed request still finds the lower bound.
+	tokenHourlyRetention = 45 * 24 * time.Hour
+	tokenWindow          = 30 * 24 * time.Hour
 )
 
 type lifetimeDelta struct {
@@ -37,6 +44,15 @@ type lifetimeDelta struct {
 
 // addLifetime folds deltas into token_lifetime_totals (one upsert per source/model).
 func addLifetime(tx *gorm.DB, deltas []lifetimeDelta) error {
+	return addLifetimeRows(tx, deltas, true)
+}
+
+// addLifetimeRows adds the deltas to the all-time totals, and (withHourly)
+// also to token_hourly_totals keyed by (minute hour, source, model) so the
+// trailing-30-day figure matches the all-time growth. The archive backfill
+// passes withHourly=false: its deltas are aggregates of old history whose
+// minute is just the earliest timestamp.
+func addLifetimeRows(tx *gorm.DB, deltas []lifetimeDelta, withHourly bool) error {
 	type k struct{ s, m string }
 	agg := map[k]*models.TokenLifetime{}
 	var order []k
@@ -66,11 +82,42 @@ func addLifetime(tx *gorm.DB, deltas []lifetimeDelta) error {
 	add := func(col string) clause.Assignment {
 		return clause.Assignment{Column: clause.Column{Name: col}, Value: gorm.Expr(col + " + VALUES(" + col + ")")}
 	}
-	return tx.Clauses(clause.OnConflict{DoUpdates: clause.Set{
+	if err := tx.Clauses(clause.OnConflict{DoUpdates: clause.Set{
 		add("requests"), add("in_tokens"), add("out_tokens"),
 		{Column: clause.Column{Name: "since"}, Value: gorm.Expr("LEAST(since, VALUES(since))")},
 		{Column: clause.Column{Name: "updated_at"}, Value: gorm.Expr("VALUES(updated_at)")},
-	}}).Create(&rows).Error
+	}}).Create(&rows).Error; err != nil {
+		return err
+	}
+	if !withHourly {
+		return nil
+	}
+	type hk struct {
+		h    time.Time
+		s, m string
+	}
+	hagg := map[hk]*models.TokenHourlyTotals{}
+	var horder []hk
+	for _, d := range deltas {
+		h := d.minute.UTC().Truncate(time.Hour)
+		key := hk{h, d.source, d.model}
+		r := hagg[key]
+		if r == nil {
+			r = &models.TokenHourlyTotals{Hour: h, Source: d.source, Model: d.model}
+			hagg[key] = r
+			horder = append(horder, key)
+		}
+		r.Requests += d.requests
+		r.InTokens += d.in
+		r.OutTokens += d.out
+	}
+	hrows := make([]models.TokenHourlyTotals, 0, len(horder))
+	for _, key := range horder {
+		hrows = append(hrows, *hagg[key])
+	}
+	return tx.Clauses(clause.OnConflict{DoUpdates: clause.Set{
+		add("requests"), add("in_tokens"), add("out_tokens"),
+	}}).Create(&hrows).Error
 }
 
 func tableOf(db *gorm.DB, model any) (string, error) {
@@ -120,6 +167,57 @@ func EnsureTokenLifetimeSeed(db *gorm.DB) error {
 	})
 }
 
+var tokenHourlyLastPrune time.Time
+
+// pruneTokenHourly drops hourly rows past tokenHourlyRetention (they can no
+// longer enter the 30-day window). Throttled to once an hour, best effort.
+func pruneTokenHourly(db *gorm.DB) {
+	if time.Since(tokenHourlyLastPrune) < time.Hour {
+		return
+	}
+	tokenHourlyLastPrune = time.Now()
+	db.Where("hour < ?", time.Now().UTC().Add(-tokenHourlyRetention).Truncate(time.Hour)).Delete(&models.TokenHourlyTotals{})
+}
+
+// EnsureTokenHourlySeed backfills token_hourly_totals ONCE from the minute rows
+// still retained (up to 30 days), so the trailing-30-day figure has its full
+// window immediately after the release. Same guard shape as
+// EnsureTokenLifetimeSeed: a marker row inserted in the same transaction.
+func EnsureTokenHourlySeed(db *gorm.DB) error {
+	socT, err := tableOf(db, &models.SocKeyUsage{})
+	if err != nil {
+		return err
+	}
+	muT, err := tableOf(db, &models.ModelUsageMinute{})
+	if err != nil {
+		return err
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
+		res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.TokenLifetime{
+			Source: lifetimeMetaSource, Model: lifetimeHourlyMarker, Since: now, UpdatedAt: now,
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil // already seeded
+		}
+		upd := " ON DUPLICATE KEY UPDATE requests = requests + VALUES(requests), in_tokens = in_tokens + VALUES(in_tokens)," +
+			" out_tokens = out_tokens + VALUES(out_tokens)"
+		if err := tx.Exec("INSERT INTO token_hourly_totals (hour, source, model, requests, in_tokens, out_tokens)" +
+			" SELECT DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), 'soc', model," +
+			" COALESCE(SUM(requests),0), COALESCE(SUM(in_tokens),0), COALESCE(SUM(out_tokens),0)" +
+			" FROM " + socT + " GROUP BY DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), model" + upd).Error; err != nil {
+			return err
+		}
+		return tx.Exec("INSERT INTO token_hourly_totals (hour, source, model, requests, in_tokens, out_tokens)" +
+			" SELECT DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), source, model," +
+			" COALESCE(SUM(requests),0), COALESCE(SUM(in_tokens),0), COALESCE(SUM(out_tokens),0)" +
+			" FROM " + muT + " GROUP BY DATE_FORMAT(minute, '%Y-%m-%d %H:00:00'), source, model" + upd).Error
+	})
+}
+
 type tokenTotals struct {
 	Requests  int64 `json:"requests"`
 	InTokens  int64 `json:"in_tokens"`
@@ -144,7 +242,65 @@ func AdminTokenTotals(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, 1500, "read token totals: "+err.Error())
 		return
 	}
-	ok(c, "ok", summarizeLifetime(rows))
+	pruneTokenHourly(common.DB)
+	cutoff := time.Now().UTC().Truncate(time.Hour).Add(-tokenWindow)
+	var hourly []models.TokenHourlyTotals
+	if err := common.DB.Where("hour >= ?", cutoff).Find(&hourly).Error; err != nil {
+		fail(c, http.StatusInternalServerError, 1500, "read token window totals: "+err.Error())
+		return
+	}
+	out := summarizeLifetime(rows)
+	winTotal, winSrcs := summarizeHourly(hourly)
+	out["last_30d"] = gin.H{
+		"days":    30,
+		"since":   cutoff,
+		"total":   winTotal,
+		"sources": winSrcs,
+	}
+	ok(c, "ok", out)
+}
+
+func summarizeHourly(rows []models.TokenHourlyTotals) (tokenTotals, []tokenSourceTotals) {
+	var total tokenTotals
+	bySrc := map[string]*tokenSourceTotals{}
+	for i := range rows {
+		r := rows[i]
+		s := bySrc[r.Source]
+		if s == nil {
+			s = &tokenSourceTotals{Source: r.Source, Models: []tokenModelTotals{}}
+			bySrc[r.Source] = s
+		}
+		var m *tokenModelTotals
+		for j := range s.Models {
+			if s.Models[j].Model == r.Model {
+				m = &s.Models[j]
+				break
+			}
+		}
+		if m == nil {
+			s.Models = append(s.Models, tokenModelTotals{Model: r.Model})
+			m = &s.Models[len(s.Models)-1]
+		}
+		m.Requests += r.Requests
+		m.InTokens += r.InTokens
+		m.OutTokens += r.OutTokens
+		m.Tokens += r.InTokens + r.OutTokens
+		s.Requests += r.Requests
+		s.InTokens += r.InTokens
+		s.OutTokens += r.OutTokens
+		s.Tokens += r.InTokens + r.OutTokens
+		total.Requests += r.Requests
+		total.InTokens += r.InTokens
+		total.OutTokens += r.OutTokens
+		total.Tokens += r.InTokens + r.OutTokens
+	}
+	srcs := make([]tokenSourceTotals, 0, len(bySrc))
+	for _, s := range bySrc {
+		sort.Slice(s.Models, func(i, j int) bool { return s.Models[i].Tokens > s.Models[j].Tokens })
+		srcs = append(srcs, *s)
+	}
+	sort.Slice(srcs, func(i, j int) bool { return srcs[i].Tokens > srcs[j].Tokens })
+	return total, srcs
 }
 
 func summarizeLifetime(rows []models.TokenLifetime) gin.H {

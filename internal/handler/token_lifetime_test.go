@@ -27,8 +27,8 @@ func lifetimeTestDB(t *testing.T) *gorm.DB {
 		t.Fatal(err)
 	}
 	releaseTestDBOnCleanup(t, db)
-	db.Migrator().DropTable(&models.SocKeyUsage{}, &models.ModelUsageMinute{}, &models.TokenLifetime{})
-	if err := db.AutoMigrate(&models.SocKeyUsage{}, &models.ModelUsageMinute{}, &models.TokenLifetime{}); err != nil {
+	db.Migrator().DropTable(&models.SocKeyUsage{}, &models.ModelUsageMinute{}, &models.TokenLifetime{}, &models.TokenHourlyTotals{})
+	if err := db.AutoMigrate(&models.SocKeyUsage{}, &models.ModelUsageMinute{}, &models.TokenLifetime{}, &models.TokenHourlyTotals{}); err != nil {
 		t.Fatal(err)
 	}
 	common.DB = db
@@ -143,5 +143,84 @@ func TestTokenLifetimeOnpremSnapshotCountedOnce(t *testing.T) {
 	sampleOnprem(now.Add(time.Minute)) // next minute adds
 	if r := lifetimeOf(t, db, "onprem", "gx10-tp2"); r.OutTokens != 14400 {
 		t.Fatalf("onprem lifetime after 2 minutes %+v", r)
+	}
+}
+
+func TestTokenLifetimeLast30Days(t *testing.T) {
+	db := lifetimeTestDB(t)
+	now := time.Now().UTC()
+	old := now.Add(-40 * 24 * time.Hour).Truncate(time.Hour)
+	recent := now.Add(-2 * time.Hour).Truncate(time.Hour)
+	db.Create(&models.ModelUsageMinute{Source: "claude", Model: "claude-opus-5-5", Minute: old, Requests: 1, InTokens: 100, OutTokens: 10})
+	db.Create(&models.ModelUsageMinute{Source: "claude", Model: "claude-opus-5-5", Minute: recent, Requests: 2, InTokens: 200, OutTokens: 20})
+	db.Create(&models.ModelUsageMinute{Source: "claude", Model: "claude-opus-5-5", Minute: recent.Add(10 * time.Minute), Requests: 3, InTokens: 300, OutTokens: 30})
+	db.Create(&models.SocKeyUsage{KeyID: 1, Model: "deepseek-v4.1-flash", Minute: recent, Requests: 4, InTokens: 400, OutTokens: 40})
+
+	// Seed runs once: a second boot must not double it.
+	for i := 0; i < 2; i++ {
+		if err := EnsureTokenLifetimeSeed(db); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsureTokenHourlySeed(db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var hourly []models.TokenHourlyTotals
+	db.Order("source, hour, model").Find(&hourly)
+	// old row (one hour, 40 days back), the two recent claude minutes summed
+	// into one hour (2+3 req, 200+300 in, 20+30 out), and the soc row.
+	if len(hourly) != 3 {
+		t.Fatalf("hourly rows %+v", hourly)
+	}
+	if hourly[0].Source != "claude" || !hourly[0].Hour.Equal(old) || hourly[0].InTokens != 100 ||
+		hourly[1].Source != "claude" || hourly[1].InTokens != 500 || hourly[1].Requests != 5 ||
+		hourly[2].Source != "soc" || hourly[2].InTokens != 400 {
+		t.Fatalf("hourly rows %+v", hourly)
+	}
+
+	gin.SetMode(gin.TestMode)
+	rt := gin.New()
+	rt.POST("/mu", InternalModelUsage)
+	rt.GET("/totals", AdminTokenTotals)
+	minute := now.Truncate(time.Minute).Unix()
+	b, _ := json.Marshal(map[string]any{"rows": []map[string]any{
+		{"source": "claude", "model": "claude-opus-5-5", "minute": minute, "requests": 1, "in_tokens": 1000, "out_tokens": 100},
+	}})
+	w := httptest.NewRecorder()
+	rt.ServeHTTP(w, httptest.NewRequest("POST", "/mu", bytes.NewReader(b)))
+	if w.Code != 200 {
+		t.Fatalf("ingest %d %s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	rt.ServeHTTP(w, httptest.NewRequest("GET", "/totals", nil))
+	var resp struct {
+		Data struct {
+			Total  tokenTotals `json:"total"`
+			Last30 struct {
+				Days    int                 `json:"days"`
+				Since   *time.Time          `json:"since"`
+				Total   tokenTotals         `json:"total"`
+				Sources []tokenSourceTotals `json:"sources"`
+			} `json:"last_30d"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != 200 {
+		t.Fatalf("totals %d %s", w.Code, w.Body.String())
+	}
+	d := resp.Data
+	// All-time includes the 40-day-old row; last_30d excludes it.
+	if d.Total.Tokens != (110 + 220 + 330 + 440 + 1100) {
+		t.Fatalf("all-time total %+v", d.Total)
+	}
+	if d.Last30.Days != 30 || d.Last30.Since == nil {
+		t.Fatalf("last_30d meta %+v", d.Last30)
+	}
+	if d.Last30.Total.Tokens != (220+330+440+1100) || d.Last30.Total.Requests != 10 {
+		t.Fatalf("last_30d total %+v (want 2090 tokens, 10 requests)", d.Last30.Total)
+	}
+	if len(d.Last30.Sources) != 2 || d.Last30.Sources[0].Source != "claude" || d.Last30.Sources[0].Tokens != 1650 ||
+		d.Last30.Sources[1].Source != "soc" || d.Last30.Sources[1].Tokens != 440 {
+		t.Fatalf("last_30d sources %+v", d.Last30.Sources)
 	}
 }

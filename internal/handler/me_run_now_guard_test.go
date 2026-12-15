@@ -131,8 +131,24 @@ func TestRunNowScopeObservesThenEnforces(t *testing.T) {
 	}
 	t.Setenv("RUN_NOW_REQUIRE_SCOPE", "enforce")
 	why := runNowScopeRefusal(ctxWith(narrow), sub, "quant-research", "backtest")
-	if !strings.Contains(why, `"my laptop"`) || !strings.Contains(why, "lumid:write") {
+	// The remedy must be one a role=user can actually take: lumid:run (mintable),
+	// never lumid:write (canGrant refuses it to role=user) — 2026-12-15.
+	if !strings.Contains(why, `"my laptop"`) || !strings.Contains(why, "lumid:run") || strings.Contains(why, "lumid:write") {
 		t.Fatalf("enforce: %q", why)
+	}
+	var plain models.User
+	if err := common.DB.Where("id = ?", sub).First(&plain).Error; err != nil {
+		t.Fatal(err)
+	}
+	if !canGrant(plain, nil, "lumid:run") {
+		t.Fatal("the scope the refusal names must be mintable by role=user")
+	}
+	if canGrant(plain, nil, "lumid:write") {
+		t.Fatal("lumid:write must stay ungrantable to a plain role=user (a PAT with it mints PATs)")
+	}
+	runTok, _, _ := mintPATForUser(sub, "claude code", []string{"lumid:read", "lumid:run"}, nil, "native")
+	if why := runNowScopeRefusal(ctxWith(runTok), sub, "quant-research", "backtest"); why != "" {
+		t.Errorf("a lumid:run token refused: %q", why)
 	}
 	if why := runNowScopeRefusal(ctxWith(wide), sub, "quant-research", "backtest"); why != "" {
 		t.Errorf("a lumid:write token refused: %q", why)

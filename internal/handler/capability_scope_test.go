@@ -34,6 +34,15 @@ func TestCapabilityScopeGrantable(t *testing.T) {
 		t.Fatalf("suspended user must not be able to mint lqt:strategy")
 	}
 
+	// lumid:run (start your own runs from a token) is mintable by role=user and
+	// stays out of the matrix (lumid:write staying gated is pinned in me_run_now_guard_test).
+	if !canGrant(user, nil, "lumid:run") || canGrant(suspended, nil, "lumid:run") {
+		t.Fatalf("lumid:run: role=user must mint it, a suspended user must not")
+	}
+	if svc, lvl := parseScope("lumid:run"); svc != "" || lvl != "" {
+		t.Fatalf("parseScope must ignore lumid:run (got %q %q)", svc, lvl)
+	}
+
 	// Least-privilege: an arbitrary/near-miss lqt:* string is NOT a capability
 	// tag and stays un-grantable for a plain user (no wildcard, no prefix rule).
 	for _, bad := range []string{

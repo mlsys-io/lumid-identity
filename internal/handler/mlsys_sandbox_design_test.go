@@ -140,6 +140,40 @@ func TestSandboxDesignRefusesInWords(t *testing.T) {
 	}
 }
 
+func TestSandboxDesignUsesTheROCmImageOnTheAMDSite(t *testing.T) {
+	const testSandboxROCm = "ghcr.io/mlsys-io/hello-mlsys-agent-sandbox-rocm@sha256:" +
+		"2424242424242424242424242424242424242424242424242424242424242424"
+	designSandboxEnv(t)
+	t.Setenv("MEASURE_MLSYS_SANDBOX_IMAGES", "sandbox-v0.2.1="+testSandboxImage+",sandbox-v0.2.3="+testSandboxV023+
+		",sandbox-v0.2.3-rocm="+testSandboxROCm)
+	t.Setenv("MEASURE_MLSYS_SANDBOX_DESIGN", "sandbox-v0.2.3")
+	t.Setenv("MEASURE_MLSYS_SANDBOX_DESIGN_AMD", "sandbox-v0.2.3-rocm")
+	p, err := mlsysSandboxPlan(designInputs(t, `,"site":"amd","gpu":"Radeon 8060S"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.label != "sandbox-v0.2.3-rocm" || p.site != "amd" || !strings.HasPrefix(p.version, "sha256:2424") {
+		t.Fatalf("amd plan = %+v", p)
+	}
+	if ms := designStages(t, p)["measure"]["spec"].(map[string]any); ms["image"] != testSandboxROCm {
+		t.Errorf("amd measure image = %v", ms["image"])
+	}
+	if !strings.Contains(designStages(t, p)["prepare"]["spec"].(map[string]any)["code"].(string),
+		`\"sandbox\":\"sandbox-v0.2.3-rocm\"`) {
+		t.Errorf("amd prepare payload lacks the ROCm tag")
+	}
+	// Every other site keeps the release default.
+	p, err = mlsysSandboxPlan(designInputs(t, ""))
+	if err != nil || p.label != "sandbox-v0.2.3" {
+		t.Fatalf("office plan = %+v, %v", p, err)
+	}
+	// An AMD site without a ROCm image configured is refused in words, never measured on the CUDA one.
+	t.Setenv("MEASURE_MLSYS_SANDBOX_DESIGN_AMD", "")
+	if _, err := mlsysSandboxPlan(designInputs(t, `,"site":"amd"`)); err == nil {
+		t.Error("amd site accepted the CUDA image")
+	}
+}
+
 func TestSandboxGraphCallersAreMeasuredAsBefore(t *testing.T) {
 	designSandboxEnv(t)
 	// The line's default setup (the gpu_run offer) fills job and image into an
@@ -180,7 +214,7 @@ func TestSandboxGPURequirementWords(t *testing.T) {
 		t.Errorf("16GB = %v (a 16 GB card reports 15.9 GiB)", req["memory"])
 	}
 	if !sandboxTagAtLeast("sandbox-v0.2.10", "sandbox-v0.2.2") || sandboxTagAtLeast("sandbox-v0.2.1", "sandbox-v0.2.2") ||
-		sandboxTagAtLeast("latest", "sandbox-v0.2.2") {
+		sandboxTagAtLeast("latest", "sandbox-v0.2.2") || !sandboxTagAtLeast("sandbox-v0.2.3-rocm", "sandbox-v0.2.2") {
 		t.Error("sandboxTagAtLeast")
 	}
 }

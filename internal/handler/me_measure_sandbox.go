@@ -294,6 +294,13 @@ func sandboxWorkerMatches(w map[string]any, req map[string]any) (string, bool) {
 			continue
 		}
 		mem, _ := dev["memory_total_bytes"].(float64)
+		// A unified-memory APU (the AMD 395, Radeon 8060S) reports no dedicated memory:
+		// the pool is the box's shared memory, FlowMesh's shared_memory_total_bytes.
+		if mem == 0 {
+			if unified, _ := gpu["memory_is_unified"].(bool); unified {
+				mem, _ = gpu["shared_memory_total_bytes"].(float64)
+			}
+		}
 		// The app already shaves the requested size (a "24 GB" card reports
 		// 23.9 GiB), so compare as given.
 		if wantMem > 0 && mem < wantMem {

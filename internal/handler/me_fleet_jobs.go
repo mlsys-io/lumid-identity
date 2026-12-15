@@ -81,6 +81,11 @@ var fleetFlowMeshScopes = []string{
 	"flowmesh:results:read",
 }
 
+// What a fleet READ that lists workers may use: the job scopes plus the worker
+// list. The plugin authorizes WORKER as a fleet kind on that scope alone, and
+// the submit scopes deliberately stay without it.
+var fleetWorkerReadScopes = append(append([]string{}, fleetFlowMeshScopes...), "flowmesh:workers:read")
+
 var (
 	fleetLabelRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}$`)
 	fleetNativeFM = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
@@ -219,9 +224,17 @@ func fleetWriteBearer(userID, kind string) (string, error) {
 // token is refused on a user's job (403 "read on job/<id> denied"). It remains
 // the fallback when no caller credential can be minted.
 func fleetReadBearer(userID, kind string) (string, error) {
+	if kind == fleetKindFM {
+		email, role := userEmailRole(userID)
+		tok, _, _, err := common.IssueBridgeJWT(userID, email, role, "flowmesh", fleetWorkerReadScopes, 15*time.Minute)
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", errFleetCredential, err)
+		}
+		return tok, nil
+	}
 	tok, err := fleetWriteBearer(userID, kind)
-	if err == nil || kind != fleetKindLL {
-		return tok, err
+	if err == nil {
+		return tok, nil
 	}
 	if svc := strings.TrimSpace(os.Getenv(computeStatusTokenEnv)); svc != "" {
 		return svc, nil

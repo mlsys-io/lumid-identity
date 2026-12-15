@@ -53,6 +53,7 @@ var AllTables = []interface{}{
 	&MeArtifact{},
 	&ClaudeQuotaToken{},
 	&ClaudeQuotaTokenHistory{},
+	&ClaudeAPIKeyUsage{},
 	&ClaudeSessionBinding{},
 	&ClaudeQuotaSnapshot{},
 	&ClaudeSession{},

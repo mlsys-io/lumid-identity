@@ -858,6 +858,10 @@ func Register(r *gin.Engine) {
 		{
 			adminQuota.GET("/claude-quota", AdminClaudeQuota)
 			adminQuota.GET("/claude-user-usage", AdminClaudeUserUsage)
+			// Direct Anthropic API keys (not pooled accounts): per-key tokens + status.
+			adminQuota.POST("/claude-api-usage", AdminClaudeAPIUsageIngest)
+			adminQuota.GET("/claude-api-usage", AdminClaudeAPIUsage)
+			adminQuota.POST("/claude-api-usage/clear", AdminClaudeAPIUsageClear)
 			adminQuota.GET("/openrouter-balance", AdminOpenRouterBalance)
 			adminQuota.GET("/vast-balance", AdminVastBalance)
 			adminQuota.GET("/onprem-gpu-stats", AdminOnpremGpuStats)

@@ -68,9 +68,26 @@ const (
 	sandboxNotMeasurableMark = "NotMeasurable: "
 )
 
+// sandboxSiteImageEnv: the accepted sandbox image a site's job design measures on, when the
+// release default cannot run there. The AMD site's worker is ROCm, so its image is built from
+// the ROCm base (Dockerfile.sandbox.rocm); every other site keeps MEASURE_MLSYS_SANDBOX_DESIGN.
+func sandboxSiteImageEnv(site string) string {
+	if site == "amd" {
+		return "MEASURE_MLSYS_SANDBOX_DESIGN_AMD"
+	}
+	return ""
+}
+
 // sandboxDesignImage: the accepted sandbox image job design measures on.
-func sandboxDesignImage() (ref, tag string, err error) {
+func sandboxDesignImage(site string) (ref, tag string, err error) {
 	want := strings.TrimSpace(os.Getenv("MEASURE_MLSYS_SANDBOX_DESIGN"))
+	if env := sandboxSiteImageEnv(site); env != "" {
+		want = strings.TrimSpace(os.Getenv(env))
+		if want == "" {
+			return "", "", fmt.Errorf("the %s site needs its own sandbox image; set %s to an accepted sandbox image (accepted: %s)",
+				site, env, strings.Join(sandboxAcceptedTags(), ", "))
+		}
+	}
 	if want == "" {
 		want = sandboxDesignTag
 	}
@@ -90,7 +107,7 @@ func sandboxDesignImage() (ref, tag string, err error) {
 	return ref, tag, nil
 }
 
-var sandboxTagRe = regexp.MustCompile(`^sandbox-v(\d+)\.(\d+)\.(\d+)$`)
+var sandboxTagRe = regexp.MustCompile(`^sandbox-v(\d+)\.(\d+)\.(\d+)(?:-rocm)?$`)
 
 // sandboxTagAtLeast: sandbox-v0.2.10 >= sandbox-v0.2.2. An unparseable tag is not.
 func sandboxTagAtLeast(tag, min string) bool {
@@ -230,7 +247,7 @@ func mlsysSandboxDesignPlan(in map[string]any) (measurePlan, error) {
 			queue = int(v)
 		}
 	}
-	sandboxRef, sandboxTag, err := sandboxDesignImage()
+	sandboxRef, sandboxTag, err := sandboxDesignImage(site)
 	if err != nil {
 		return measurePlan{}, err
 	}

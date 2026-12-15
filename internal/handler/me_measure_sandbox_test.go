@@ -80,6 +80,12 @@ func TestSandboxWorkerMatches(t *testing.T) {
 		return m
 	}
 	gib := float64(1 << 30)
+	unifiedW := func(name string, shared float64) map[string]any {
+		m := w(name, 0, nil)
+		g := m["hardware"].(map[string]any)["gpu"].(map[string]any)
+		g["memory_is_unified"], g["shared_memory_total_bytes"] = true, shared
+		return m
+	}
 	cases := []struct {
 		name   string
 		worker map[string]any
@@ -92,6 +98,8 @@ func TestSandboxWorkerMatches(t *testing.T) {
 		{"too little memory", w("NVIDIA GeForce RTX 5080", 16*gib, nil), map[string]any{"memory": json.Number("24000000000")}, false},
 		{"cordoned", w("NVIDIA GeForce RTX 5080", 16*gib, map[string]any{"cordoned": true}), map[string]any{}, false},
 		{"no python", w("NVIDIA GeForce RTX 5080", 16*gib, map[string]any{"capabilities": map[string]any{}}), map[string]any{}, false},
+		{"unified memory covers the size", unifiedW("AMD Radeon 8060S Graphics (gfx1151)", 128*gib), map[string]any{"type": "Radeon 8060S", "memory": json.Number("96000000000")}, true},
+		{"unified memory too small", unifiedW("AMD Radeon 8060S Graphics (gfx1151)", 64*gib), map[string]any{"memory": json.Number("96000000000")}, false},
 	}
 	for _, tc := range cases {
 		if _, got := sandboxWorkerMatches(tc.worker, tc.req); got != tc.want {

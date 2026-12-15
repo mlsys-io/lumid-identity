@@ -294,11 +294,17 @@ func MeAppPropose(c *gin.Context) {
 
 // tenantHasApp: the app is in the caller's account — on this disk (dev), in
 // the spec store the scheduler echoes, or as a ready install card.
+//
+// A stored spec outlives its app: removing an app never deletes its
+// me_app_specs row. So the row counts only while no later remove says the app
+// is gone (the same rule /me/workflows applies, dropUninstalled); otherwise a
+// removed app's name could never be used again ("you already have an app
+// named …" with nothing in My Apps).
 func tenantHasApp(userID, app string) bool {
 	if st, err := os.Stat(filepath.Join(tenantAppsDir(userID), app)); err == nil && st.IsDir() {
 		return true
 	}
-	if storedAppSpec(userID, app) != nil {
+	if row := storedAppSpec(userID, app); row != nil && storedSpecStillInstalled(userID, app, row.UpdatedAt) {
 		return true
 	}
 	for _, pc := range pendingInstallCards(userID, map[string]bool{}) {
@@ -307,6 +313,13 @@ func tenantHasApp(userID, app string) bool {
 		}
 	}
 	return false
+}
+
+// storedSpecStillInstalled: a stored spec written at specAt still stands for
+// an installed app unless a remove came after it (and after the app's last
+// run) with no restore since.
+func storedSpecStillInstalled(userID, app string, specAt time.Time) bool {
+	return len(dropUninstalled(userID, []string{app}, map[string]time.Time{app: specAt})) == 1
 }
 
 // newAppNameRe: the scheduler's APP_NAME_RE (sdk/ops/apps.py) — lowercase,

@@ -124,3 +124,34 @@ func TestPublishFindsTheAppFromTheEchoedSpecAndChecksVisibility(t *testing.T) {
 		}
 	}
 }
+
+// A removed app's stored spec (me_app_specs is never deleted) must not keep its
+// name taken: found 2026-12-15 when a removed app could not be created again.
+func TestARemovedAppFreesItsName(t *testing.T) {
+	db := setupIntentDB(t)
+	if err := db.AutoMigrate(&models.MeAppSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	const sub = "u-newapp-removed"
+	db.Where("user_sub = ?", sub).Delete(&models.MeAppSpec{})
+	db.Where("user_sub = ?", sub).Delete(&models.MeAppIntent{})
+	specAt := time.Now().Add(-2 * time.Hour)
+	db.Create(&models.MeAppSpec{UserSub: sub, App: "gone-lab", SpecYAML: "id: gone-lab\n", UIFiles: "{}", UpdatedAt: specAt})
+	if !tenantHasApp(sub, "gone-lab") {
+		t.Fatal("a stored spec with no remove should still count as installed")
+	}
+	removed := time.Now().Add(-time.Hour)
+	db.Create(&models.MeAppIntent{UserSub: sub, Action: "uninstall", Status: "done", Payload: `{"app":"gone-lab"}`, CreatedAt: removed, CompletedAt: &removed})
+	if tenantHasApp(sub, "gone-lab") {
+		t.Fatal("a removed app's stored spec still blocks its name")
+	}
+	tok := queueTestToken(t, sub)
+	if code, out := newAppDo(t, newAppRouter(), "/me/apps/new", `{"name":"gone-lab"}`, tok); code != http.StatusAccepted {
+		t.Fatalf("re-create after remove: %d %v", code, out)
+	}
+	// A spec echoed after the remove (re-installed) counts again.
+	db.Model(&models.MeAppSpec{}).Where("user_sub = ? AND app = ?", sub, "gone-lab").Update("updated_at", time.Now())
+	if !tenantHasApp(sub, "gone-lab") {
+		t.Fatal("a spec newer than the remove should count")
+	}
+}

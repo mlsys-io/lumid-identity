@@ -167,16 +167,19 @@ func TestTokenLifetimeLast30Days(t *testing.T) {
 	}
 	var hourly []models.TokenHourlyTotals
 	db.Order("source, hour, model").Find(&hourly)
-	// old row (one hour, 40 days back), the two recent claude minutes summed
-	// into one hour (2+3 req, 200+300 in, 20+30 out), and the soc row.
-	if len(hourly) != 3 {
+	// The two recent claude minutes sum into one hour (2+3 req, 200+300 in,
+	// 20+30 out), plus the soc row. The 40-day-old minute is past the seed's
+	// 35-day backfill window (the minute tables keep 30 days), so not seeded.
+	if len(hourly) != 2 {
 		t.Fatalf("hourly rows %+v", hourly)
 	}
-	if hourly[0].Source != "claude" || !hourly[0].Hour.Equal(old) || hourly[0].InTokens != 100 ||
-		hourly[1].Source != "claude" || hourly[1].InTokens != 500 || hourly[1].Requests != 5 ||
-		hourly[2].Source != "soc" || hourly[2].InTokens != 400 {
+	if hourly[0].Source != "claude" || hourly[0].InTokens != 500 || hourly[0].Requests != 5 ||
+		hourly[1].Source != "soc" || hourly[1].InTokens != 400 {
 		t.Fatalf("hourly rows %+v", hourly)
 	}
+	// An hourly row older than the 30-day window (e.g. from before a prune)
+	// must stay in the all-time total but stay out of last_30d.
+	db.Create(&models.TokenHourlyTotals{Hour: old, Source: "claude", Model: "claude-opus-5-5", Requests: 1, InTokens: 100, OutTokens: 10})
 
 	gin.SetMode(gin.TestMode)
 	rt := gin.New()

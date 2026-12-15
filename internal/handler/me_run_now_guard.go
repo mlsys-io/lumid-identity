@@ -16,7 +16,7 @@ package handler
 //     every other user was ≤ 9. Admins are exempt (operators, e2e).
 //   - A token-scope check for users' personal tokens (admins exempt), OBSERVED by default: a PAT
 //     must name a scope that can start work (*, lumid:write, lumid:admin,
-//     lumid:run, flowmesh:workflows:write, flowmesh:write). With
+//     lumid:run — the one a role=user can mint, since 2026-12-15 —, flowmesh:workflows:write, flowmesh:write). With
 //     RUN_NOW_REQUIRE_SCOPE=enforce a narrower token (lqt:strategy,
 //     claude:proxy, lumid:read, …) is refused; until then each such call is
 //     logged once per token per hour, so the switch can be flipped knowing
@@ -124,8 +124,8 @@ func runNowScopeRefusal(c *gin.Context, userID, app, loop string) string {
 		return ""
 	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("RUN_NOW_REQUIRE_SCOPE")), "enforce") {
-		return fmt.Sprintf("This token (%q, scopes: %s) can't start runs. Create a token with lumid:write to start "+
-			"runs. %s", row.Name, row.Scopes, runNowReadHint)
+		return fmt.Sprintf("This token (%q, scopes: %s) can't start runs. Make a token with the scope lumid:run "+
+			"(\"Lumid — start runs\") at lum.id/dashboard/tokens, or press Run in Studio. %s", row.Name, row.Scopes, runNowReadHint)
 	}
 	key := fmt.Sprint(row.ID)
 	if last, seen := runNowScopeObserved.Load(key); !seen || time.Since(last.(time.Time)) > time.Hour {

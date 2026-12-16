@@ -17,7 +17,10 @@ import (
 
 // POST /api/v1/identity/ssh-key-owner   {"fingerprint": "SHA256:..."}
 //
-//	->  {"exists": bool, "user_id": "...", "email": "...", "role": "admin"|"user"|..., "status": "..."}
+//	->  {"exists": bool, "user_id": "...", "email": "...", "username": "...", "role": "admin"|"user"|..., "status": "..."}
+//
+// username is the person's ONE lum.id login name (users.username, the posix_username sites read), or "" if they have not
+// chosen one. The front door passes it to the site gateways, which key sandboxes by it.
 //
 // Who asks: the SSH front door (deploy_infra k8s-lift/sandbox-control/FRONT-DOOR-DESIGN.md). sshd hands its
 // AuthorizedKeysCommand the offered key's fingerprint; the front door needs "whose key is this?" to pin the
@@ -77,7 +80,7 @@ func SSHKeyOwner(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "fingerprint must be SHA256:<43 base64 chars>")
 		return
 	}
-	none := gin.H{"exists": false, "user_id": "", "email": "", "role": "", "status": ""}
+	none := gin.H{"exists": false, "user_id": "", "email": "", "username": "", "role": "", "status": ""}
 	var k models.SSHKey
 	err := common.DB.Select("user_id").Where("fingerprint = ?", fp).First(&k).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -89,7 +92,7 @@ func SSHKeyOwner(c *gin.Context) {
 		return
 	}
 	var u models.User
-	err = common.DB.Select("id", "email", "role", "status").Where("id = ?", k.UserID).First(&u).Error
+	err = common.DB.Select("id", "email", "username", "role", "status").Where("id = ?", k.UserID).First(&u).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		ok(c, "ok", none)
 		return
@@ -102,5 +105,9 @@ func SSHKeyOwner(c *gin.Context) {
 	if u.Status != "" && u.Status != "active" {
 		role = "" // suspended or pending: no tier, whatever the stored role
 	}
-	ok(c, "ok", gin.H{"exists": true, "user_id": u.ID, "email": u.Email, "role": role, "status": u.Status})
+	username := ""
+	if u.Username != nil {
+		username = *u.Username
+	}
+	ok(c, "ok", gin.H{"exists": true, "user_id": u.ID, "email": u.Email, "username": username, "role": role, "status": u.Status})
 }

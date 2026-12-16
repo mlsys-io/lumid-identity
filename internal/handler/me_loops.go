@@ -25,6 +25,7 @@ package handler
 import (
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -273,6 +274,9 @@ func MeLoopRunNow(c *gin.Context) {
 	})
 }
 
+// stopReqIDRe is a queue request id (eq_<hex>, or a caller-supplied slug).
+var stopReqIDRe = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,80}$`)
+
 // POST /api/v1/me/loops/:app/:loop/stop
 //
 // Cooperative stop for a running cycle. Writes a per-loop signal file that the
@@ -305,14 +309,34 @@ func MeLoopStop(c *gin.Context) {
 	// The scheduler owns the volume the runner watches, so the stop goes there.
 	// It costs one drain tick of latency; a late stop beats one that never
 	// arrives.
-	id := writeIntent(c, "stop_loop", userID, map[string]any{"app": app, "loop": loop})
+	//
+	// An optional body {"req_id": "..."} cancels ONE queued run of the workflow
+	// (a row of GET /me/apps/:app/queue) and leaves its other runs alone; a run
+	// already running is not stopped this way (the scheduler says so) — stop its
+	// measurement with POST /me/services/cancel, or cancel the whole workflow.
+	payload := map[string]any{"app": app, "loop": loop}
+	var body struct {
+		ReqID string `json:"req_id"`
+	}
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		_ = c.ShouldBindJSON(&body)
+	}
+	if rid := strings.TrimSpace(body.ReqID); rid != "" {
+		if !stopReqIDRe.MatchString(rid) {
+			fail(c, http.StatusBadRequest, 1400, "invalid req_id")
+			return
+		}
+		payload["req_id"] = rid
+	}
+	id := writeIntent(c, "stop_loop", userID, payload)
 	if id == "" {
 		return // writeIntent already wrote the error response
 	}
-	c.JSON(http.StatusAccepted, gin.H{
-		"ret_code": 0, "message": "stop queued",
-		"data": gin.H{"app": app, "loop": loop, "intent_id": id, "status": "pending"},
-	})
+	data := gin.H{"app": app, "loop": loop, "intent_id": id, "status": "pending"}
+	if rid, one := payload["req_id"]; one {
+		data["req_id"] = rid
+	}
+	c.JSON(http.StatusAccepted, gin.H{"ret_code": 0, "message": "stop queued", "data": data})
 }
 
 // GET /api/v1/me/loops/health

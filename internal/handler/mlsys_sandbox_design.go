@@ -241,6 +241,15 @@ func mlsysSandboxDesignPlan(in map[string]any) (measurePlan, error) {
 	if !computeSiteRe.MatchString(site) {
 		return measurePlan{}, errors.New("invalid site")
 	}
+	// A card that shares its memory with the machine (GB10) refuses a design that asks for more
+	// than its share: say so now, not after the run has waited for the card.
+	if gpuName, _ := in["gpu"].(string); gpuName != "" {
+		for _, part := range strings.Split(gpuName, ",") {
+			if probs := mlsysGPUProblems(mlsysGPUFor(part), payload["overrides"]); len(probs) > 0 {
+				return measurePlan{}, errors.New(fmt.Sprint(probs[0]["message"]))
+			}
+		}
+	}
 	queue := sandboxDefaultQueueS
 	if n, isNum := in["queue_timeout_s"].(json.Number); isNum {
 		if v, err := n.Int64(); err == nil && v >= 60 && v <= measureMaxTimeoutS {

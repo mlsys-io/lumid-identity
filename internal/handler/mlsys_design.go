@@ -41,6 +41,11 @@ func mlsysDesignPayload(in map[string]any) (map[string]any, error) {
 			}
 			payload[k] = n
 		case "overrides":
+			// A value outside a decision variable's range is refused here, at submit,
+			// not after the run (mlsys_design_check.go).
+			if err := mlsysCheckOverrides(v); err != nil {
+				return nil, err
+			}
 			// An object, or the JSON text of one (a form field); mlab.service
 			// reads both and words a bad one itself.
 			switch t := v.(type) {

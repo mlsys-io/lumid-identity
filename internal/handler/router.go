@@ -291,6 +291,9 @@ func Register(r *gin.Engine) {
 			// Central measurement: measure once, read many times (me_measure.go).
 			me.POST("/measure", MeMeasure)
 			me.GET("/measure/instruments", MeMeasureInstruments)
+			// The cards a GPU run can ask for, and a pre-submit check of a design on one (mlsys_design_check.go).
+			me.GET("/measure/gpus", MeMeasureGPUs)
+			me.POST("/measure/gpu-check", MeMeasureGPUCheck)
 			me.GET("/measure/:key", MeMeasureGet)
 			// Shared services and their lines (service_line.go, me_services.go).
 			me.GET("/services", MeServices)

@@ -109,7 +109,7 @@ func TestSSHKeyOwnerLookup(t *testing.T) {
 	fpSusp := strings.Repeat("B", 43)
 	fpOrphan := strings.Repeat("C", 43)
 	for _, u := range []models.User{
-		{ID: "keyowner-1", Email: "admin@keyowner.test", Role: "admin", Status: "active"},
+		{ID: "keyowner-1", Email: "admin@keyowner.test", Role: "admin", Status: "active", Username: ptrStr("keyadmin")},
 		{ID: "keyowner-2", Email: "gone@keyowner.test", Role: "admin", Status: "suspended"},
 	} {
 		if err := db.Create(&u).Error; err != nil {
@@ -128,14 +128,14 @@ func TestSSHKeyOwnerLookup(t *testing.T) {
 	t.Setenv("SSH_KEY_OWNER_SECRET", "s3cret")
 	r := sshKeyOwnerRouter()
 	cases := []struct {
-		fp, email, role string
-		exists          bool
+		fp, email, role, username string
+		exists                    bool
 	}{
-		{"SHA256:" + fpOK, "admin@keyowner.test", "admin", true},
-		{fpOK, "admin@keyowner.test", "admin", true},
-		{"SHA256:" + fpSusp, "gone@keyowner.test", "", true}, // suspended admin: no tier
-		{"SHA256:" + fpOrphan, "", "", false},                // key without a user: not allowed
-		{"SHA256:" + strings.Repeat("Z", 43), "", "", false}, // unknown key
+		{"SHA256:" + fpOK, "admin@keyowner.test", "admin", "keyadmin", true},
+		{fpOK, "admin@keyowner.test", "admin", "keyadmin", true},
+		{"SHA256:" + fpSusp, "gone@keyowner.test", "", "", true}, // suspended admin: no tier
+		{"SHA256:" + fpOrphan, "", "", "", false},                // key without a user: not allowed
+		{"SHA256:" + strings.Repeat("Z", 43), "", "", "", false}, // unknown key
 	}
 	for _, tc := range cases {
 		code, out := postSSHKeyOwner(r, "s3cret", tc.fp)
@@ -143,11 +143,13 @@ func TestSSHKeyOwnerLookup(t *testing.T) {
 			t.Fatalf("%s: status %d %v", tc.fp, code, out)
 		}
 		d, _ := out["data"].(map[string]any)
-		if d["exists"] != tc.exists || d["email"] != tc.email || d["role"] != tc.role {
-			t.Fatalf("%s: got %v, want exists=%v email=%q role=%q", tc.fp, d, tc.exists, tc.email, tc.role)
+		if d["exists"] != tc.exists || d["email"] != tc.email || d["role"] != tc.role || d["username"] != tc.username {
+			t.Fatalf("%s: got %v, want exists=%v email=%q role=%q username=%q", tc.fp, d, tc.exists, tc.email, tc.role, tc.username)
 		}
-		if len(d) != 5 {
-			t.Fatalf("%s: response must carry only exists/user_id/email/role/status, got %v", tc.fp, d)
+		if len(d) != 6 {
+			t.Fatalf("%s: response must carry only exists/user_id/email/username/role/status, got %v", tc.fp, d)
 		}
 	}
 }
+
+func ptrStr(s string) *string { return &s }

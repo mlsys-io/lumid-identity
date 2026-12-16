@@ -69,7 +69,7 @@ services:
 	}
 }
 
-func TestAppUpdatesOnlyForOthersNewerRepos(t *testing.T) {
+func TestAppUpdatesOnlyForNewerRepos(t *testing.T) {
 	if os.Getenv("TEST_MYSQL_DSN") == "" {
 		t.Skip("TEST_MYSQL_DSN not set")
 	}
@@ -102,8 +102,12 @@ func TestAppUpdatesOnlyForOthersNewerRepos(t *testing.T) {
 			sub + "/mine": "9.9.9", "pub-owner/same": "1.0.0"}[slug]
 	}
 	ups := appUpdatesFor(sub, []string{"quant-research", "my-mlsys", "mine", "same", "never-installed"})
-	if len(ups) != 1 || ups["quant-research"] == nil || ups["quant-research"].From != "0.10.6" ||
+	// Newer published versions say so, your own app's included; equal or unreadable ones say nothing.
+	if len(ups) != 2 || ups["quant-research"] == nil || ups["quant-research"].From != "0.10.6" ||
 		ups["quant-research"].To != "0.10.8" || ups["quant-research"].Slug != "pub-owner/quant-research" {
 		t.Fatalf("updates = %+v", ups)
+	}
+	if m := ups["mine"]; m == nil || m.From != "0.1.0" || m.To != "9.9.9" || m.Slug != sub+"/mine" {
+		t.Fatalf("own app: updates = %+v", ups)
 	}
 }

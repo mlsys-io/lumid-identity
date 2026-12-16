@@ -19,7 +19,9 @@ import (
 // installed one. The installed version is the spec the scheduler echoed
 // (me_app_specs); the source is the newest finished install intent for that
 // name; the published version is the repo's manifest (cached 10 min). An app
-// you published yourself never says it — Get updates is for others' apps.
+// you published yourself says it too, when a newer version of it is published
+// than the one installed (2026-12-16: a push from a script or another machine
+// left the owner's own install stale, and nothing said so).
 
 type appUpdate struct {
 	From string `json:"from"`
@@ -139,8 +141,8 @@ func appUpdatesFor(sub string, names []string) map[string]*appUpdate {
 	var wg sync.WaitGroup
 	for _, name := range names {
 		slug := sources[name]
-		if slug == "" || strings.HasPrefix(slug, sub+"/") {
-			continue // not installed from a repo, or your own
+		if slug == "" {
+			continue // not installed from a repo
 		}
 		from := installedVersion(sub, name)
 		if from == "" {

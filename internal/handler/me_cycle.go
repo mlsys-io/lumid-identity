@@ -67,8 +67,11 @@ type cycleListItem struct {
 	// InFlight: a run pressed but not yet finished — its queue row, not a
 	// cycle (me_cycle_in_flight.go). It cannot be opened, only watched; Queued
 	// says it has not started, Job is the fleet job it submitted.
-	InFlight bool          `json:"in_flight,omitempty"`
-	Queued   bool          `json:"queued,omitempty"`
+	InFlight bool `json:"in_flight,omitempty"`
+	Queued   bool `json:"queued,omitempty"`
+	// IntentID is the queue row's own id (unique per press), for an in-flight
+	// row: Ts is a second, and runs pressed together can share it.
+	IntentID string        `json:"intent_id,omitempty"`
 	Job      *cycleLiveJob `json:"job,omitempty"`
 }
 

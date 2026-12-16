@@ -14,6 +14,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -51,12 +52,14 @@ func inFlightCycleRows(userSub, appFilter, loopFilter string, have []cycleListIt
 		return nil
 	}
 	out := []cycleListItem{}
+	seen := map[string]int{}
 	for _, it := range intents {
 		app, loop := runIntentTarget(it.Payload)
 		if app == "" || loop == "" || (appFilter != "" && app != appFilter) || (loopFilter != "" && loop != loopFilter) {
 			continue
 		}
 		row := inFlightRow(it, app, loop)
+		row.Ts = uniqueInFlightTs(seen, app, loop, row.Ts)
 		if hasRealRunSince(have, app, loop, it.CreatedAt) {
 			continue
 		}
@@ -73,8 +76,24 @@ func inFlightCycleRows(userSub, appFilter, loopFilter string, have []cycleListIt
 func inFlightRow(it models.MeAppIntent, app, loop string) cycleListItem {
 	return cycleListItem{
 		App: app, Loop: loop, Ts: it.CreatedAt.UTC().Format("20060102T150405Z"),
-		Running: true, InFlight: true, Queued: it.Status == "pending",
+		IntentID: it.ID, Running: true, InFlight: true, Queued: it.Status == "pending",
 	}
+}
+
+// uniqueInFlightTs keeps two open runs of one workflow from sharing an id.
+// Runs pressed together (a version per GPU, a parallel queue) land in the same
+// second, and a card linked by that second opened another run (2026-12-15:
+// two GPU cards both 20261215T113235Z). The first keeps the plain cycle-id
+// form; later ones get "-2", "-3" after it, which every reader that matches the
+// cycle-id prefix (the UI's toCycleId / fromCycleId) still parses. seen counts
+// ids already handed out for this response.
+func uniqueInFlightTs(seen map[string]int, app, loop, ts string) string {
+	key := app + "\x00" + loop + "\x00" + ts
+	seen[key]++
+	if n := seen[key]; n > 1 {
+		return ts + "-" + strconv.Itoa(n)
+	}
+	return ts
 }
 
 // runIntentTarget reads app and loop off a run_loop payload.

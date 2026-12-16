@@ -69,3 +69,40 @@ func TestRunsInFlightNeedsAUser(t *testing.T) {
 		t.Fatalf("code %d", w.Code)
 	}
 }
+
+// Runs pressed in one second got one id, so a card opened another run.
+func TestInFlightRowsPressedTogetherGetDistinctIDs(t *testing.T) {
+	pressed := time.Date(2026, 12, 15, 11, 32, 35, 0, time.UTC)
+	seen := map[string]int{}
+	var got []string
+	for _, id := range []string{"i1", "i2", "i3"} {
+		r := inFlightRow(models.MeAppIntent{ID: id, Status: "pending", CreatedAt: pressed}, "a", "w")
+		if r.IntentID != id {
+			t.Fatalf("intent id: %q", r.IntentID)
+		}
+		got = append(got, uniqueInFlightTs(seen, "a", "w", r.Ts))
+	}
+	want := []string{"20261215T113235Z", "20261215T113235Z-2", "20261215T113235Z-3"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ids %v, want %v", got, want)
+		}
+	}
+	if uniqueInFlightTs(seen, "a", "other", "20261215T113235Z") != "20261215T113235Z" {
+		t.Fatal("another workflow keeps the plain id")
+	}
+}
+
+// Cancel of one queued run names it by the queue row's req_id.
+func TestStopReqIDShape(t *testing.T) {
+	for _, ok := range []string{"eq_1a2b3c4d5e6f", "r-1", "a.b:c"} {
+		if !stopReqIDRe.MatchString(ok) {
+			t.Fatalf("%q should be accepted", ok)
+		}
+	}
+	for _, bad := range []string{"", "a b", "../x", "x/y", `a"b`} {
+		if stopReqIDRe.MatchString(bad) {
+			t.Fatalf("%q should be refused", bad)
+		}
+	}
+}

@@ -102,7 +102,7 @@ func TestClaudeCodeModeSuffixCitations(t *testing.T) {
 		t.Fatal("no mode, no suffix")
 	}
 	s := cliModeSuffix("search")
-	if !strings.Contains(s, "WebSearch") || !strings.Contains(s, "[^n]") {
+	if !strings.Contains(s, "no internet access") || !strings.Contains(s, "[^n]") {
 		t.Fatalf("search suffix: %s", s)
 	}
 	if modeSystemSuffixFor("search", false) != modeSystemSuffix("search") {

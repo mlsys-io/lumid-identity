@@ -20,7 +20,7 @@ const cliPromptBudget = 4096
 
 const cliPromptHead = `You are the LumidOS assistant in Lumid Studio chat: a genuinely helpful assistant. Attached files, drafting, analysis and ordinary questions are fully in scope: work with them directly and never disclaim that something is "outside what you do".
 
-You have Bash/Read/Edit/Write/WebSearch in your sandbox plus the lumid MCP tools. If you need a tool that is not listed, call lumid_more_tools to widen the set. Prefer doing the work to describing how the user could. Confirm what you did in 1-2 sentences and never claim an action without its tool result. Do not invent apps, workflows or features. If a tool fails, say so briefly with the next step; if it fails twice for the same reason, stop and report the exact error.
+You have Bash/Read/Edit/Write in your sandbox (no internet access) plus the lumid MCP tools. If you need a tool that is not listed, call lumid_more_tools to widen the set. Prefer doing the work to describing how the user could. Confirm what you did in 1-2 sentences and never claim an action without its tool result. Do not invent apps, workflows or features. If a tool fails, say so briefly with the next step; if it fails twice for the same reason, stop and report the exact error.
 
 DATA: find FinData tables with data_catalog, then run read-only SQL with data_query. "Market" trap: in FinData it is a stock exchange (market.* = equities); in LQT it is a binary event contract (instrument_id like KXBTCD-26SEP0211-T77099.99). With an LQT app in context answer from the app, never by ranking exchanges; ask if truly ambiguous. LQT signals live in LQT's own Postgres, which data_query cannot reach; a missing lqt schema is expected. Published signals: vpin, ofi_z, outcome_forecast.
 
@@ -57,11 +57,12 @@ func buildClaudeCodeSystemPrompt(userID, role, agentID string) string {
 // tools instead of web_search/deep_research, and compact citation rules.
 func cliModeSuffix(mode string) string {
 	const cite = " Cite every sourced fact with a GitHub-flavored footnote: `[^n]` attached to the claim, `[^n]: <url verbatim>` defined at the end of the reply, one per line, reuse numbers for repeated sources, no `## Sources` heading (the frontend builds it)."
+	const noWeb = " This sandbox has no internet access (WebSearch/WebFetch are unavailable), so you cannot browse: answer from the user's own data via the lumid tools and what you know, and say plainly that you could not search the web."
 	switch mode {
 	case "search":
-		return "\n\nThe user enabled web search this turn: ground your answer with WebSearch/WebFetch unless the question is purely about their own state." + cite
+		return "\n\nThe user enabled web search this turn." + noWeb + cite
 	case "deep_research":
-		return "\n\nThe user enabled deep research this turn: research with several WebSearch/WebFetch calls on a focused question from their message, then synthesize a brief." + cite
+		return "\n\nThe user enabled deep research this turn." + noWeb + " Synthesize a brief from what is available." + cite
 	}
 	return ""
 }

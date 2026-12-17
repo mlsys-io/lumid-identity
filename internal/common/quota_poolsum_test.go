@@ -34,3 +34,18 @@ func TestPoolSumIsSharedAcrossConcurrentChecks(t *testing.T) {
 		t.Fatal("another user gets its own sum")
 	}
 }
+
+func TestPoolSumTTLFor(t *testing.T) {
+	cases := []struct{ dur, want time.Duration }{
+		{0, 5 * time.Second},                      // cheap: floor
+		{200 * time.Millisecond, 5 * time.Second}, // 10x = 2s < floor
+		{2 * time.Second, 20 * time.Second},       // scales with cost
+		{7 * time.Second, 60 * time.Second},       // 70s capped
+		{time.Hour, poolSumTTLMax},
+	}
+	for _, c := range cases {
+		if got := poolSumTTLFor(c.dur); got != c.want {
+			t.Errorf("poolSumTTLFor(%v)=%v want %v", c.dur, got, c.want)
+		}
+	}
+}

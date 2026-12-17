@@ -86,12 +86,23 @@ func MeAgentChatStream(c *gin.Context) {
 	// Stamped before the turn runs: run_ts should be when the user asked, not
 	// when the last token arrived.
 	turnStartedAt := time.Now()
+	// Phase timing up to the sandbox request — one [chat-timing] line per turn
+	// (chat_timing.go). Rejections before the route event log too.
+	tm := newChatTimer(turnStartedAt)
+	c.Request = c.Request.WithContext(withChatTimer(c.Request.Context(), tm))
+	timingOutcome := "rejected"
+	defer func() { tm.report(timingOutcome) }()
 	var turnToolCalls []toolCallResult
 	userID, ok := currentUserID(c)
 	if !ok {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
 	}
+	tm.mark("auth")
+	if kind := authKindOf(c); kind != "" {
+		tm.field("cred", kind)
+	}
+	tm.field("body_kb", c.Request.ContentLength/1024)
 	// Cap the body BEFORE decode — an unbounded JSON document is an OOM
 	// lever on the auth authority.
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, chatStreamMaxBodyBytes)
@@ -120,10 +131,14 @@ func MeAgentChatStream(c *gin.Context) {
 			fmt.Sprintf("conversation content too large (max %d KiB total)", chatMaxTotalContentBytes/1024))
 		return
 	}
+	tm.mark("bind")
+	tm.field("msgs", len(body.Messages))
 
 	role := currentUserRole(c)
+	tm.mark("role")
 	pa := poolAccessFor(c)
 	c.Request = c.Request.WithContext(withPoolAccess(c.Request.Context(), pa))
+	tm.mark("pool")
 	// A named turn outlives the browser (2026-12-01: a refresh mid-turn lost a
 	// 4-minute build). Its context drops the request's cancellation; Stop cancels it.
 	var sink *chatStreamSink
@@ -136,6 +151,7 @@ func MeAgentChatStream(c *gin.Context) {
 		} else {
 			dcancel()
 		}
+		tm.mark("sink")
 	}
 	provider, providerNote, anyOpen := resolveProviderForCaller(body.Model, role, pa)
 	if !anyOpen {
@@ -147,13 +163,18 @@ func MeAgentChatStream(c *gin.Context) {
 	if providerNote != "" {
 		log.Printf("me_agent: provider downgrade: %s", providerNote)
 	}
+	tm.mark("resolve")
 	provider, autoRouted := autoRouteForCaller(userID, body.Messages, provider, role, pa, body.Context, body.Mode)
 	provider = codeOnlyProvider(provider, role, pa) // Studio chat is Claude Code only (me_agent_code_only.go)
+	tm.mark("autoroute")
+	tm.field("provider", provider.id)
+	tm.field("auto_routed", autoRouted)
 	apiKey, err := provider.keyFn()
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, 1503, "chat unavailable: "+err.Error())
 		return
 	}
+	tm.mark("key")
 
 	budget := effectiveDailyBudget(provider)
 	if budget > 0 && role != "super_admin" {
@@ -166,7 +187,11 @@ func MeAgentChatStream(c *gin.Context) {
 			return
 		}
 	}
+	tm.mark("budget")
 
+	// Durations only (no content, ids or tokens): lets a client split the
+	// time-to-first-event into server phases vs network.
+	c.Writer.Header().Set("Server-Timing", tm.serverTiming())
 	// SSE headers + immediate flush so the browser doesn't buffer.
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
@@ -175,6 +200,8 @@ func MeAgentChatStream(c *gin.Context) {
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.WriteHeader(http.StatusOK)
 	c.Writer.Flush()
+	tm.mark("headers")
+	timingOutcome = "pre_route"
 
 	// Serialized: the pre-headers pinger (claude-code path) and the
 	// direct-path heartbeat goroutine both write through this closure
@@ -234,8 +261,10 @@ func MeAgentChatStream(c *gin.Context) {
 				emit(map[string]any{"type": "text", "text": "That didn't work: " + e})
 			}
 			emit(map[string]any{"type": "done"})
+			timingOutcome = "forced_tool"
 			return
 		}
+		tm.mark("forced")
 	}
 
 	// Record the correction before the model gets a say — see
@@ -246,6 +275,7 @@ func MeAgentChatStream(c *gin.Context) {
 		emit(map[string]any{"type": "tool_call", "name": "app_feedback", "result": res})
 		stagedNote = stagedCorrectionNote(res)
 	}
+	tm.mark("autostage")
 	// Score the candidate's answer before the model gets a say — see
 	// autoJudgeCandidate. Recorded as this turn's app_judge call, so the cycle
 	// recorder counts it like any other judged turn.
@@ -257,8 +287,10 @@ func MeAgentChatStream(c *gin.Context) {
 		stagedNote += autoJudgeNote(res)
 		c.Set(ctxAutoJudgeKey, res)
 	}
+	tm.mark("autojudge")
 
 	if !acquireChatStream(userID) {
+		timingOutcome = "concurrent_streams"
 		emit(map[string]any{
 			"type": "error", "code": "concurrent_streams",
 			"message": fmt.Sprintf("too many simultaneous chats (max %d) — close one and retry", maxConcurrentChatStreams),
@@ -282,6 +314,8 @@ func MeAgentChatStream(c *gin.Context) {
 		"model_used":  provider.id,
 		"auto_routed": autoRouted,
 	})
+	tm.mark("route")
+	timingOutcome = "post_route"
 
 	// claude-code-* delegates to the local claude CLI via the host proxy.
 	// Claude's own built-in tools (Bash, Read, Write, WebSearch) replace the
@@ -292,11 +326,13 @@ func MeAgentChatStream(c *gin.Context) {
 	if isClaudeCodeProvider(provider) {
 		basePrompt, _, _ := resolvePromptAndTools(userID, role, body, false)
 		systemPrompt := basePrompt + modeSystemSuffix(body.Mode) + stagedNote
+		tm.mark("prompt")
 		// Liveness before the first upstream byte: the PAT mint (argon2id)
 		// + a sandbox cold-start precede any NDJSON.
 		if !emit(map[string]any{"type": "status", "status": "starting"}) {
 			return
 		}
+		tm.mark("status")
 		if err := streamClaudeCodeViaProxy(ctx, c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
 			emit(map[string]any{"type": "error", "message": err.Error()})
 		}
@@ -313,12 +349,15 @@ func MeAgentChatStream(c *gin.Context) {
 	for _, m := range body.Messages {
 		anthMsgs = append(anthMsgs, chatMessageToAnthropic(m, provider))
 	}
+	tm.mark("promote")
 
 	if provider.simpleTools {
 		body.Simple = true // this model always gets the curated core (see llmProvider.simpleTools)
 	}
 	basePrompt, tools, _ := resolvePromptAndTools(userID, role, body, true)
 	systemPrompt := basePrompt + modeSystemSuffix(body.Mode) + stagedNote
+	tm.mark("prompt")
+	tm.report("direct")
 	totalInputTokens := 0
 	totalOutputTokens := 0
 

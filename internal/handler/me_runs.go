@@ -51,6 +51,10 @@ type RunRow struct {
 	// The artifact dir + step log path for the drill-down view. Empty
 	// for visual (n8n keeps its own state).
 	CycleDir string `json:"cycle_dir,omitempty"`
+	// Section 6 of CLAUDE-CODE.md, read through from the scheduler's record.
+	Git    map[string]any `json:"git,omitempty"`
+	Inputs map[string]any `json:"inputs,omitempty"`
+	Client string         `json:"client,omitempty"`
 }
 
 // MeRuns — GET /me/runs[?state=&workflow=&since=&until=&limit=&cursor=&before=]
@@ -83,6 +87,7 @@ func MeRuns(c *gin.Context) {
 	c.Header("Server-Timing", col.serverTiming())
 
 	filtered := filterRuns(col.rows, stateFilter, workflowFilter)
+	filtered = filterRunsByGitRef(filtered, strings.TrimSpace(c.Query("git_ref")))
 	sortRunsNewestFirst(filtered)
 
 	var (
@@ -280,6 +285,13 @@ func MeRunDetail(c *gin.Context) {
 	}
 	app, loop, ts := parts[1], parts[2], parts[3]
 
+	// ?view=logs&tail=N: the run's session timeline, newest N rows. Same
+	// source as /apps/:app/cycle-log?ts=, minus the client-side trimming.
+	if c.Query("view") == "logs" {
+		runLogsView(c, userID, runID, app, loop, ts)
+		return
+	}
+
 	cycleDir, _ := resolveCycleDir(userID, app, loop, ts)
 	if cycleDir == "" && safeSeg(loop) && safeSeg(ts) {
 		// The caller's own install lives on the scheduler's volume: have the
@@ -294,14 +306,13 @@ func MeRunDetail(c *gin.Context) {
 				if steps == nil {
 					steps = []any{}
 				}
-				c.JSON(http.StatusOK, gin.H{
-					"ret_code": 0, "message": "ok",
-					"data": gin.H{
-						"run_id": runID, "kind": "scheduled", "app": app, "loop": loop, "ts": ts,
-						"steps": steps, "summary": summary, "step_errors": stepErrors,
-						"source": "scheduler", "cycle_dir_ts": res.resolvedTs,
-					},
-				})
+				data := gin.H{
+					"run_id": runID, "kind": "scheduled", "app": app, "loop": loop, "ts": ts,
+					"steps": steps, "summary": summary, "step_errors": stepErrors,
+					"source": "scheduler", "cycle_dir_ts": res.resolvedTs,
+				}
+				detailProvenance(data, summary)
+				c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": data})
 				return
 			case errors.Is(err, errCycleNotOnScheduler):
 				fail(c, http.StatusNotFound, 1404, "cycle not found")
@@ -338,20 +349,19 @@ func MeRunDetail(c *gin.Context) {
 	summary := readJSONFile(filepath.Join(cycleDir, "summary.json"))
 	stepErrors := readJSONFile(filepath.Join(cycleDir, "step_errors.json"))
 
-	c.JSON(http.StatusOK, gin.H{
-		"ret_code": 0, "message": "ok",
-		"data": gin.H{
-			"run_id":      runID,
-			"kind":        "scheduled",
-			"app":         app,
-			"loop":        loop,
-			"ts":          ts,
-			"cycle_dir":   cycleDir,
-			"steps":       steps,
-			"summary":     summary,
-			"step_errors": stepErrors,
-		},
-	})
+	data := gin.H{
+		"run_id":      runID,
+		"kind":        "scheduled",
+		"app":         app,
+		"loop":        loop,
+		"ts":          ts,
+		"cycle_dir":   cycleDir,
+		"steps":       steps,
+		"summary":     summary,
+		"step_errors": stepErrors,
+	}
+	detailProvenance(data, summary)
+	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": data})
 }
 
 func collectRuns(c *gin.Context, userID string, since, until time.Time) []RunRow {
@@ -576,7 +586,7 @@ func journalRowToRun(app string, r map[string]any) RunRow {
 	if v, ok := r["duration_s"].(float64); ok {
 		duration = v
 	}
-	return RunRow{
+	row := RunRow{
 		Version:      runVersionOf(r),
 		RunID:        "scheduled:" + app + ":" + loop + ":" + tsStr,
 		WorkflowSlug: app + ":" + loop,
@@ -589,6 +599,8 @@ func journalRowToRun(app string, r map[string]any) RunRow {
 		DurationSec:  duration,
 		Reason:       reason,
 	}
+	row.setProvenance(provenanceOf(r))
+	return row
 }
 
 // rowUnixTs returns the row's timestamp as unix seconds. Tolerates

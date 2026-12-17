@@ -421,6 +421,7 @@ func introspectLegacyLQA(token string) *IntrospectResponse {
 		Scopes:    scopeList,
 		Scope:     strings.Join(scopeList, " "),
 		TokenType: "pat",
+		Aud:       patIntrospectAud(),
 		Exp:       exp,
 		Source:    "legacy-lqa",
 	}
@@ -496,6 +497,7 @@ func introspectNative(token string) *IntrospectResponse {
 		Scopes:        scopes,
 		Scope:         strings.Join(scopes, " "),
 		TokenType:     "pat",
+		Aud:           patIntrospectAud(),
 		Exp:           exp,
 		Source:        "native",
 	}
@@ -658,3 +660,8 @@ func ownerRejection(missing bool, status string) (string, bool) {
 	}
 	return "", false
 }
+
+// patIntrospectAud: a PAT is platform-general, so its introspection reports the
+// general audience (what every session JWT carries). Informational: PAT
+// acceptance is unchanged, but a consumer that allowlists `aud` now sees one.
+func patIntrospectAud() []string { return []string{common.AudienceEcosystem} }

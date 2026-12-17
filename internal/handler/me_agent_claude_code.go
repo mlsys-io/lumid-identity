@@ -96,6 +96,10 @@ var (
 // minting a fresh one when the cached token is near expiry. Deliberately
 // bypasses canGrant + the mint rate limit: policy is "every user gets the
 // sandbox", and these rows are hidden from the user's token list.
+// claudeSandboxScopes: the model routes plus xp.io git (private clone/push of the
+// user's app repos from the chatbox sandbox; CLAUDE-CODE.md section 9).
+var claudeSandboxScopes = []string{"claude:proxy", "xp:git"}
+
 func claudeSandboxPAT(userID string) (string, error) {
 	sandboxPATMu.Lock()
 	if e, ok := sandboxPATCache[userID]; ok && time.Until(e.exp) > claudeSandboxPATFresh {
@@ -122,7 +126,7 @@ func claudeSandboxPAT(userID string) (string, error) {
 
 	exp := time.Now().Add(claudeSandboxPATTTL)
 	cleartext, _, err := mintPATForUser(userID, "claude sandbox (auto)",
-		[]string{"claude:proxy"}, &exp, claudeSandboxSource)
+		claudeSandboxScopes, &exp, claudeSandboxSource)
 	if err != nil {
 		return "", err
 	}

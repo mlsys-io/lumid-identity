@@ -367,7 +367,9 @@ func Register(r *gin.Engine) {
 			// A study (experiments compared on one metric) defined — and with
 			// ?run=1 run — in one call. Same patch_experiment intent as above,
 			// validated against the agent's workflow (me_studies.go).
-			me.POST("/agents/:agent/studies", MeStudyDefine)
+			me.POST("/agents/:agent/experiments", MeStudyDefine)
+			// "study" is retired: alias of the route above.
+			me.POST("/agents/:agent/studies", deprecatedRoute("/api/v1/me/agents/:agent/experiments"), MeStudyDefine)
 			// Workflows and runs in the verb contract's shape
 			// (me_canonical_routes.go); the routes above that they supersede
 			// answer with a Deprecation header naming these.
@@ -665,6 +667,8 @@ func Register(r *gin.Engine) {
 			me.GET("/runs/:run_id", MeRunDetail)
 			me.POST("/runs/:run_id/mark", deprecatedRoute("/api/v1/me/runs/:run_id/feedback"), MeRunMark)
 			me.GET("/runs/stream", MeRunsStream)
+			me.GET("/refs/resolve", MeRefsResolve)
+			me.GET("/apps/:app/git", MeAppGit)
 
 			// Fleet — P4. Cross-workflow rollup: per-workflow health +
 			// 30d cost/tokens/learning, plus fleet totals.
@@ -726,6 +730,8 @@ func Register(r *gin.Engine) {
 			// The scheduler daemon mints each TENANT cycle a per-run refresh
 			// credential (run_credential.go) so the cycle never holds this secret.
 			internal.POST("/run-credential", InternalRunCredentialMint)
+			// xpcloud git events (CLAUDE-CODE.md section 8).
+			internal.POST("/xpio/events", InternalXpioEvent)
 			// The lum.id/data hub reports its job line; the answer carries the
 			// line's supply and Services-page cancels (warehouse_line.go).
 			internal.POST("/warehouse-line", InternalWarehouseLine)

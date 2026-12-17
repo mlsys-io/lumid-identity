@@ -18,7 +18,7 @@ func TestChatTimerServerTimingAndLine(t *testing.T) {
 	tm.field("cred", "pat")
 
 	st := tm.serverTiming()
-	if !regexp.MustCompile(`^auth;dur=[0-9.]+, bind;dur=[0-9.]+, pre;dur=[0-9.]+$`).MatchString(st) {
+	if !regexp.MustCompile(`^bind;dur=[0-9.]+, pre;dur=[0-9.]+$`).MatchString(st) {
 		t.Fatalf("Server-Timing = %q", st)
 	}
 	line := tm.line("sandbox_200")

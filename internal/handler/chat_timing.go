@@ -63,7 +63,7 @@ func (t *chatTimer) field(k string, v any) {
 
 func ms(d time.Duration) string { return fmt.Sprintf("%.1f", float64(d.Microseconds())/1000) }
 
-// serverTiming renders the phases so far as a Server-Timing header value.
+// serverTiming renders the phases so far, except auth, as a Server-Timing header value.
 func (t *chatTimer) serverTiming() string {
 	if t == nil {
 		return ""
@@ -72,6 +72,12 @@ func (t *chatTimer) serverTiming() string {
 	defer t.mu.Unlock()
 	parts := make([]string, 0, len(t.phases)+1)
 	for _, p := range t.phases {
+		// The auth phase stays in the server log only: sent to the client it
+		// would tell a token holder whether that token was verified on this
+		// pod recently (KDF-cache hit vs miss).
+		if p.name == "auth" {
+			continue
+		}
 		parts = append(parts, p.name+";dur="+ms(p.d))
 	}
 	parts = append(parts, "pre;dur="+ms(t.last.Sub(t.start)))

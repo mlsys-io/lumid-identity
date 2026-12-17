@@ -16,8 +16,9 @@ package handler
 //    matches row R whose stored hash is H". It never answers whether the token
 //    is usable. findPATRow still reads the row from the DB on every request
 //    (the same single indexed query as before), and lookupPAT/introspect still
-//    check revoked_at, expires_at and the owner exactly as before, so a revoke,
-//    expiry or suspension (which revokes the user's PATs) takes effect on the
+//    check revoked_at and expires_at exactly as before (introspect also checks
+//    the owner; lookupPAT never did and relies on suspension revoking the
+//    user's PATs), so a revoke, expiry or suspension takes effect on the
 //    very next request — the cache adds ZERO staleness to revocation. A hit is
 //    only honoured when the freshly read row still has the same id AND the same
 //    stored hash; a row that was deleted or re-hashed falls back to argon2id.

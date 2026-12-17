@@ -1498,7 +1498,11 @@ func autoRouteForTurnLoops(req []chatMessage, picked llmProvider, role string, c
 	//   • a run request on an APP-GROUNDED chat ("run the baseline design",
 	//     "kick off simulate") — see groundedRunIntent. Evaluated last and only
 	//     for the claude-code lane, because it may resolve the app's loop ids.
-	inferred := groundedDrillIn(ctx) || controlIntent(req) ||
+	control := controlIntent(req)
+	if isClaudeCodeProvider(picked) && claudeCodeKeepsReads() {
+		control = controlIntentForLane(req)
+	}
+	inferred := groundedDrillIn(ctx) || control ||
 		(isClaudeCodeProvider(picked) && groundedRunIntent(req, ctx, loopsOf))
 	if isClaudeCodeProvider(picked) &&
 		(wantsWeb || (inferred && !namesSandboxOnlyTool(req))) {
@@ -1514,6 +1518,20 @@ func autoRouteForTurnLoops(req []chatMessage, picked llmProvider, role string, c
 // writes that by accident, and it cannot be produced by ordinary phrasing the
 // way a bare verb+noun can. A user who names one has said which toolset they
 // want more precisely than any heuristic can infer.
+// claudeCodeKeepsReads: a turn the user sent to a claude-code model stays there
+// when its text only names a read the sandbox can do (run_get, workflow_get, a
+// workflow/result read-back). 2026-12-17: a Sonnet turn saying "sub-agents ...
+// run_get ... workflows" (and "do not start any run") was moved to
+// deepseek-v4.1-flash and waited 7m49s in the NUS key queue, UI empty.
+// CHAT_CLAUDE_CODE_AUTOROUTE=1 restores the old behaviour (read per call).
+func claudeCodeKeepsReads() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CHAT_CLAUDE_CODE_AUTOROUTE"))) {
+	case "1", "on", "true", "yes":
+		return false
+	}
+	return true
+}
+
 var sandboxOnlyToolRe = regexp.MustCompile(`mcp__[a-z0-9_]+__[a-z0-9_]+`)
 
 // namesSandboxOnlyTool reports whether the latest user message asks for a tool
@@ -1558,7 +1576,15 @@ func firstToolCapableProvider(role string) (llmProvider, bool) {
 // clearly-platform phrases so it doesn't steal shell/code turns from claude-
 // code): a hit routes a tool-less provider to a tool-capable one; a miss simply
 // behaves as before. Scans only the most recent user message.
-func controlIntent(msgs []chatMessage) bool {
+func controlIntent(msgs []chatMessage) bool { return controlIntentOpts(msgs, false) }
+
+// controlIntentForLane is controlIntent for a turn already on the claude-code
+// lane: it ignores the two arms that only ever ASKED TO READ, because the
+// sandbox serves reads itself. Action verbs (run/dispatch/launch an arm,
+// publish, the experiment registry tools) still count.
+func controlIntentForLane(msgs []chatMessage) bool { return controlIntentOpts(msgs, true) }
+
+func controlIntentOpts(msgs []chatMessage, laneServesReads bool) bool {
 	text := ""
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == "user" {
@@ -1581,6 +1607,9 @@ func controlIntent(msgs []chatMessage) bool {
 	// These patterns keep the same platform-specific bar (a verb NEAR a
 	// platform noun) without demanding the exact wording.
 	for _, re := range controlIntentPatterns {
+		if laneServesReads && re == sandboxServedToolNameRe {
+			continue
+		}
 		if re.MatchString(text) {
 			return true
 		}
@@ -1592,7 +1621,7 @@ func controlIntent(msgs []chatMessage) bool {
 	// explain it" and "why does this while loop never finish?". RE2 has no
 	// lookbehind, so the code-construct senses are excluded by phrase instead,
 	// and only for this set: every pattern above keeps its behaviour exactly.
-	if !codeConstructContext(text) {
+	if !laneServesReads && !codeConstructContext(text) {
 		for _, re := range loopReadBackPatterns {
 			if re.MatchString(text) {
 				return true
@@ -1655,6 +1684,13 @@ var loopReadBackPatterns = []*regexp.Regexp{
 // controlIntentPatterns — verb-near-noun forms the literal list cannot express.
 // Bounded gaps, so "run the tests and later look at that arm of the codebase"
 // does not qualify.
+// sandboxServedToolNameRe: tools the me_agent registry AND the sandbox's own
+// mcp__lumid__* set both serve (workflow_run, workflow_get, run_get,
+// run_feedback). Naming one is an instruction the claude-code lane can follow
+// itself, so it must not move a turn the user explicitly sent to a claude-code
+// model (controlIntentForLane skips it).
+var sandboxServedToolNameRe = regexp.MustCompile(`\b(workflow_run|workflow_get|run_get|run_feedback)\b`)
+
 var controlIntentPatterns = []*regexp.Regexp{
 	// run / dispatch / launch / fire … <name> arm
 	regexp.MustCompile(`\b(run|dispatch|launch|fire|kick off|execute)\b[^.?!]{0,60}\barms?\b`),
@@ -1677,7 +1713,7 @@ var controlIntentPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bexperiment_status\b`),
 	// the tool by name — an explicit instruction should always route.
 	regexp.MustCompile(`\bdispatch_experiment_arm\b`),
-	regexp.MustCompile(`\b(workflow_run|workflow_get|run_get|run_feedback)\b`),
+	sandboxServedToolNameRe,
 	regexp.MustCompile(`\blist_experiments\b`),
 	regexp.MustCompile(`\bdefine_experiment\b`),
 	regexp.MustCompile(`\badd_experiment_arm\b`),

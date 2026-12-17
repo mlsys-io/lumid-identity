@@ -106,6 +106,15 @@ var serviceSeeds = []models.ServiceCatalog{
 	{ID: "fleet-gpu.home", Tier: "platform", Title: "Fleet GPUs · home", Executor: fleetLineExecutor,
 		About:        "GPU jobs at the home site (FlowMesh and Lumilake). Your running quota first, then first come, first served.",
 		DefaultSetup: `{}`, Capacity: 5, PerUserRunning: 2, PerUserLine: 10},
+	// The AMD lab site (2026-12-17): three Ryzen AI MAX+ 395 boxes, one 96 GiB
+	// unified-memory GPU each. Same line shape as home and office. amd-201 runs
+	// FlowMesh jobs but is not a sandbox node (disk), so sandboxes cap at 2.
+	{ID: "fleet-gpu.amd", Tier: "platform", Title: "Fleet GPUs · amd", Executor: fleetLineExecutor,
+		About:        "GPU jobs at the AMD lab site (FlowMesh). Your running quota first, then first come, first served.",
+		DefaultSetup: `{}`, Capacity: 3, PerUserRunning: 2, PerUserLine: 10},
+	{ID: "sandbox-gpu.amd", Tier: "platform", Title: "GPU sandboxes · amd", Executor: sandboxLineExecutor,
+		About:        "Whole-GPU sandboxes at the AMD lab site. Your running quota first, then first come, first served; keep the create open to keep your place.",
+		DefaultSetup: `{}`, Capacity: 2, PerUserRunning: 2, PerUserLine: 2},
 	// GPU sandboxes (Phase 5 step 2): whole-GPU sandboxes at office and home,
 	// asked for by sandbox-control (sandbox_line.go). The capacity is a ceiling
 	// the operator may lower; the site's free cards decide too.

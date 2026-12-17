@@ -2196,6 +2196,15 @@ func AdminClaudeUserUsage(c *gin.Context) {
 		ok_(c, "ok", withCacheAge(data, at, false)) // fresh enough, or another request is already refreshing
 		return
 	}
+	if busy && data == nil {
+		// Nothing cached yet and a compute is already running: do NOT start another. After a restart every poll used to
+		// start its own week-long scan; each outlived the 10 s read timeout inside MySQL, the cache never filled, and
+		// 22 of them (up to 10 min old) pinned the data node's CPU and slowed every page (2026-12-17).
+		claudeUserUsageMu.Unlock()
+		c.Header("Retry-After", "30")
+		fail(c, http.StatusServiceUnavailable, 1503, "the per-user table is being computed, retry in a minute")
+		return
+	}
 	claudeUserUsageBusy = true
 	claudeUserUsageMu.Unlock()
 
@@ -2287,7 +2296,7 @@ func claudeUserUsageCompute() (gin.H, error) {
 	// OpenRouter/on-prem drawing against the Claude budget.
 	claudeOnly := `CASE WHEN ue.model LIKE 'claude-%' THEN 1 ELSE 0 END`
 	err := common.DB.Raw(fmt.Sprintf(`
-		SELECT ue.user_sub                                                              AS user_sub,
+		SELECT /*+ MAX_EXECUTION_TIME(9500) */ ue.user_sub                             AS user_sub,
 		       COALESCE(u.email, ue.user_sub)                                           AS email,
 		       COALESCE(u.role, '')                                                     AS role,
 		       COALESCE(SUM(CASE WHEN ue.ts >= w.five_eff  THEN %[1]s ELSE 0 END), 0) AS five_tokens,
@@ -2374,7 +2383,7 @@ func claudeUserUsageCompute() (gin.H, error) {
 		CostCents      int
 	}{}
 	common.DB.Raw(fmt.Sprintf(`
-		SELECT ue.user_sub                                        AS user_sub,
+		SELECT /*+ MAX_EXECUTION_TIME(9500) */ ue.user_sub        AS user_sub,
 		       COALESCE(ue.model, '')                             AS model,
 		       -- RAW tokens, on the SAME basis for every model.
 		       --

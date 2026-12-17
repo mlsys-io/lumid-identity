@@ -17,6 +17,7 @@ func (f fakeRefs) Repo(u, app string) (string, string, string, bool) {
 	return f.ownerSub + "/" + app, f.ownerSub, "h-" + f.ownerSub, true
 }
 func (f fakeRefs) Tags(string) []string { return f.tags }
+func (f fakeRefs) Head(string) string   { return "headsha" }
 func (f fakeRefs) RunGit(u, a, w, ts string) (string, string, bool) {
 	if ts == "latest" {
 		return f.runSha, "20261212T160841Z", true
@@ -117,5 +118,21 @@ func TestResolveNonOwnerSeesPublishedOnly(t *testing.T) {
 	f.tags = nil
 	if resolve(t, f, "me", "app:demo") != nil {
 		t.Fatal("unpublished app visible to non-owner")
+	}
+}
+
+func TestResolveReportsHeadAndPublishedVersion(t *testing.T) {
+	f := fakeRefs{ownerSub: "u1", tags: []string{"v0.9.0", "v1.2.0"}}
+	r := resolve(t, f, "u1", "app:demo")
+	if r.HeadSha != "headsha" || r.PublishedVersion != "1.2.0" || r.PublishedTag != "v1.2.0" {
+		t.Fatalf("owner = %+v", r)
+	}
+	f.tags = nil
+	if r = resolve(t, f, "u1", "app:demo"); r.PublishedVersion != "" || r.HeadSha != "headsha" {
+		t.Fatalf("unpublished owner = %+v", r)
+	}
+	f = fakeRefs{ownerSub: "other", tags: []string{"v1.0.0"}}
+	if r = resolve(t, f, "me", "app:demo"); r.HeadSha != "" || r.PublishedVersion != "1.0.0" {
+		t.Fatalf("non-owner must not see head: %+v", r)
 	}
 }

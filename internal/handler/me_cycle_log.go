@@ -306,3 +306,35 @@ func cycleTranscriptViaScheduler(ctx context.Context, userID, app, loop, ts stri
 	}
 	return rows, res.running, nil, true
 }
+
+// runLogsView answers GET /me/runs/:id?view=logs&tail=N.
+func runLogsView(c *gin.Context, userID, runID, app, loop, ts string) {
+	if !slugRe.MatchString(app) || !slugRe.MatchString(loop) || !slugRe.MatchString(ts) {
+		fail(c, http.StatusBadRequest, 1400, "invalid run id")
+		return
+	}
+	tail, _ := strconv.Atoi(c.Query("tail"))
+	var rows []map[string]any
+	if appDir := resolveAppDir(userID, app); appDir != "" {
+		rows = cycleConversation(appDir, loop, ts)
+	}
+	data := gin.H{"run_id": runID, "kind": "scheduled", "app": app, "loop": loop, "ts": ts, "view": "logs"}
+	if len(rows) == 0 {
+		if r, running, err, tried := cycleTranscriptViaScheduler(ginReqCtx(c), userID, app, loop, ts); tried {
+			switch {
+			case err == nil:
+				rows, data["running"], data["source"] = r, running, "scheduler"
+			case errors.Is(err, errCycleNotOnScheduler):
+				fail(c, http.StatusNotFound, 1404, "cycle not found")
+				return
+			default:
+				data["unavailable"] = "logs could not be read from the scheduler: " + err.Error()
+			}
+		}
+	}
+	if rows == nil {
+		rows = []map[string]any{}
+	}
+	data["rows"] = tailRows(rows, tail)
+	ok(c, "ok", data)
+}

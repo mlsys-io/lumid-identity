@@ -42,8 +42,13 @@ var actionsNeedingBearer = map[string]bool{
 	"publish_app":    true,
 	"subscribe_bank": true,
 	"add_skill":      true,
-	"sync_install":   true, // clones main or the published tag of the installed repo
-	"run_loop":       true, // cycle's auto_publish pushes to the user's xpcloud repo
+	// Git-backed edits commit AS the user (CLAUDE-CODE.md section 1), so the
+	// scheduler needs their bearer to push, and their name/email to author.
+	"patch_experiment": true,
+	"patch_loop":       true,
+	"app_file_write":   true,
+	"sync_install":     true, // clones main or the published tag of the installed repo
+	"run_loop":         true, // cycle's auto_publish pushes to the user's xpcloud repo
 }
 
 const (
@@ -88,6 +93,9 @@ func insertIntentTx(db *gorm.DB, action, userSub string, payload map[string]any)
 		if tok, err := xpcloudUserJWT(userSub); err == nil {
 			bearer = tok // best-effort — a miss just means private clones 404 with a clear error
 		}
+	}
+	if commitsAsUser[action] {
+		addCommitIdentity(db, userSub, payload)
 	}
 	pj, err := json.Marshal(payload)
 	if err != nil {
@@ -437,4 +445,42 @@ func InternalMeIntentResult(c *gin.Context) {
 		appCommandSettleIntent(id, rb)
 	}
 	ok_(c, "recorded", gin.H{"intent_id": id, "status": status})
+}
+
+// commitsAsUser: intents whose scheduler side writes git as the caller.
+var commitsAsUser = map[string]bool{
+	"patch_experiment": true, "patch_loop": true, "app_file_write": true, "sync_install": true,
+}
+
+// commitAuthor is the git author for a user: username, else display name,
+// else the local part of the email.
+func commitAuthor(u models.User) (name, email string) {
+	name = strings.TrimSpace(u.Name)
+	if u.Username != nil && *u.Username != "" {
+		name = *u.Username
+	}
+	if name == "" {
+		name, _, _ = strings.Cut(u.Email, "@")
+	}
+	return name, u.Email
+}
+
+// addCommitIdentity sets payload user_name/user_email (never overriding a
+// value the caller already set). A missing user leaves the payload as is.
+func addCommitIdentity(db *gorm.DB, userSub string, payload map[string]any) {
+	var u models.User
+	if db == nil || db.Select("id", "email", "name", "username").Where("id = ?", userSub).First(&u).Error != nil {
+		return
+	}
+	setCommitIdentity(payload, u)
+}
+
+func setCommitIdentity(payload map[string]any, u models.User) {
+	name, email := commitAuthor(u)
+	if _, ok := payload["user_name"]; !ok {
+		payload["user_name"] = name
+	}
+	if _, ok := payload["user_email"]; !ok {
+		payload["user_email"] = email
+	}
 }

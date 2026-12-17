@@ -288,10 +288,7 @@ func installersFromIntents(ev xpioEvent, rows []models.MeAppIntent) []installer 
 }
 
 func (liveXpioDeps) QueueSync(t syncTarget, ev xpioEvent) (string, error) {
-	return insertIntent("sync_install", t.UserSub, map[string]any{
-		"slug": ev.repoSlug(), "app": t.AsName, "as": t.AsName, "follow": t.Follow,
-		"ref": ev.Ref, "sha": ev.NewSha, "event_id": ev.EventID,
-	})
+	return insertIntent("sync_install", t.UserSub, syncInstallPayload(t, ev))
 }
 
 func (liveXpioDeps) Publish(channel string, msg xpioBusMsg) error {
@@ -323,4 +320,17 @@ func InternalXpioEvent(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "duplicate": dup, "synced_tenants": queued})
+}
+
+// syncInstallPayload: followers of a published tag also get `tag`. The bearer
+// and commit identity are added by insertIntent.
+func syncInstallPayload(t syncTarget, ev xpioEvent) map[string]any {
+	p := map[string]any{
+		"slug": ev.repoSlug(), "app": t.AsName, "as": t.AsName, "follow": t.Follow,
+		"ref": ev.Ref, "sha": ev.NewSha, "event_id": ev.EventID,
+	}
+	if t.Follow != "main" {
+		p["tag"] = t.Follow
+	}
+	return p
 }

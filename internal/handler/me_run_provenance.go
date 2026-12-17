@@ -79,3 +79,33 @@ func detailProvenance(d map[string]any, summary any) {
 		}
 	}
 }
+
+// filterRunsByGitRef keeps rows whose git.ref equals ref (draft runs:
+// ?git_ref=cc/topic). An empty ref keeps everything; rows without git data
+// never match a non-empty ref.
+func filterRunsByGitRef(rows []RunRow, ref string) []RunRow {
+	if ref == "" {
+		return rows
+	}
+	out := make([]RunRow, 0, len(rows))
+	for _, r := range rows {
+		if g, _ := r.Git["ref"].(string); g == ref {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// tailRows returns the last n rows (n clamped to 1..cycleLogTailCap).
+func tailRows(rows []map[string]any, n int) []map[string]any {
+	if n < 1 {
+		n = 200
+	}
+	if n > cycleLogTailCap {
+		n = cycleLogTailCap
+	}
+	if len(rows) > n {
+		return rows[len(rows)-n:]
+	}
+	return rows
+}

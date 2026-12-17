@@ -134,6 +134,11 @@ type resolvedRef struct {
 	Path      string      `json:"path"`
 	StudioURL string      `json:"studio_url"`
 	SessionID *string     `json:"session_id"`
+	// The app's head (owner only; non-owners see published state) and its
+	// latest published version, for app_get view=git.
+	HeadSha          string `json:"head_sha"`
+	PublishedVersion string `json:"published_version"`
+	PublishedTag     string `json:"published_tag"`
 }
 
 type refCheckout struct {
@@ -147,6 +152,8 @@ type refSource interface {
 	// sub + display handle for the app as the caller sees it, or ok=false when
 	// the caller has no such app.
 	Repo(userSub, app string) (slug, ownerSub, handle string, ok bool)
+	// Head is the repo's current main sha ("" unknown).
+	Head(slug string) string
 	// Tags lists the repo's tag names.
 	Tags(slug string) []string
 	// RunProvenance finds the caller's run (ts may be "latest") and returns its
@@ -222,11 +229,14 @@ func resolveRefWith(src refSource, userSub string, p parsedRef) (*resolvedRef, e
 	out.StudioURL = studioBase + "/apps/" + app
 
 	// Non-owners are pinned to published state: the latest tag.
-	published := ""
-	if !out.IsOwner {
-		if published = latestPublishedTag(src.Tags(slug)); published == "" {
-			return nil, errRefNotFound
-		}
+	published := latestPublishedTag(src.Tags(slug))
+	if !out.IsOwner && published == "" {
+		return nil, errRefNotFound
+	}
+	out.PublishedTag = published
+	out.PublishedVersion = strings.TrimPrefix(published, "v")
+	if out.IsOwner {
+		out.HeadSha = src.Head(slug)
 	}
 	main := refCheckout{"branch", "main"}
 	if !out.IsOwner {
@@ -311,6 +321,19 @@ func handleOfSub(sub string) string {
 		return *u.Username
 	}
 	return sub
+}
+
+func (liveRefSource) Head(slug string) string {
+	owner, name := splitSlug(slug)
+	if sha, ok := (liveHeadPoll{}).GetHead(slug, "refs/heads/main"); ok {
+		return sha
+	}
+	for _, b := range xpcloudBranches(owner, name) {
+		if b.IsDefault {
+			return b.SHA
+		}
+	}
+	return ""
 }
 
 func (liveRefSource) Tags(slug string) []string {

@@ -163,6 +163,20 @@ type meLoopRunBody struct {
 	Criteria    string   `json:"criteria,omitempty"`
 	AutoPromote bool     `json:"auto_promote,omitempty"`
 	Cases       []string `json:"cases,omitempty"`
+	// Claude Code integration (CLAUDE-CODE.md section 4). Version: the
+	// experiment version to run. GitRef: run a DRAFT from this branch or sha
+	// instead of main. DryRun: validate only, start nothing.
+	Version string `json:"version,omitempty"`
+	GitRef  string `json:"git_ref,omitempty"`
+	DryRun  bool   `json:"dry_run,omitempty"`
+}
+
+var gitRefRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$`)
+
+// validGitRef: a branch, tag or hex sha; no "..", no trailing slash or ".lock".
+func validGitRef(r string) bool {
+	return gitRefRe.MatchString(r) && !strings.Contains(r, "..") &&
+		!strings.HasSuffix(r, "/") && !strings.HasSuffix(r, ".lock")
 }
 
 // POST /api/v1/me/loops/:app/:loop/run
@@ -212,6 +226,30 @@ func MeLoopRunNow(c *gin.Context) {
 		fail(c, http.StatusForbidden, 1403, why)
 		return
 	}
+	var body meLoopRunBody
+	_ = c.ShouldBindJSON(&body) // optional body
+	if body.GitRef != "" && !validGitRef(body.GitRef) {
+		fail(c, http.StatusBadRequest, 1400, "invalid git_ref")
+		return
+	}
+	if body.DryRun {
+		// Validate only: nothing is queued and no limit is consumed.
+		problems := []string{}
+		if wfs, readable := agentWorkflows(userID, app); readable {
+			found := false
+			for _, w := range wfs {
+				found = found || w.Name == loop
+			}
+			if !found {
+				problems = append(problems, "workflow not found in app: "+loop)
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "dry run", "data": gin.H{
+			"dry_run": true, "valid": len(problems) == 0, "problems": problems,
+			"run_id": "", "app": app, "workflow": loop, "version": body.Version, "git_ref": body.GitRef,
+		}})
+		return
+	}
 	if why, retry := runNowLimit(userID); why != "" {
 		runNowRefuse(c, why, retry)
 		return
@@ -220,9 +258,6 @@ func MeLoopRunNow(c *gin.Context) {
 		storageRunRefuse(c, words)
 		return
 	}
-
-	var body meLoopRunBody
-	_ = c.ShouldBindJSON(&body) // optional body
 
 	// Enqueue a run_loop intent in the DB-backed queue (me_app_intents) — NOT
 	// the old ~/.lumilake/jobs.jsonl, which is pod-local on identity and never
@@ -244,6 +279,16 @@ func MeLoopRunNow(c *gin.Context) {
 	}
 	if len(body.Cases) > 0 {
 		payload["cases"] = body.Cases
+	}
+	if body.Version != "" {
+		payload["version"] = body.Version
+	}
+	if body.GitRef != "" {
+		payload["git_ref"] = body.GitRef
+	}
+	// Section 6: which client started the run (the scheduler records it).
+	if cl := strings.TrimSpace(c.GetHeader("X-Lumid-Client")); cl != "" && len(cl) <= 32 {
+		payload["client"] = cl
 	}
 	id := writeIntent(c, "run_loop", userID, payload)
 	if id == "" {
@@ -270,7 +315,7 @@ func MeLoopRunNow(c *gin.Context) {
 	// holding a request open.
 	c.JSON(http.StatusAccepted, gin.H{
 		"ret_code": 0, "message": "one-shot queued",
-		"data": gin.H{"job_id": id, "state": "queued"},
+		"data": gin.H{"job_id": id, "run_id": id, "state": "queued"},
 	})
 }
 

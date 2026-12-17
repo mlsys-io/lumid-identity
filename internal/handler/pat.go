@@ -91,6 +91,7 @@ type patMintResp struct {
 	// credential. Empty means it was skipped (not entitled, or no role
 	// provisioned) — the PAT itself is unaffected either way.
 	FindataSQLRole string `json:"findata_sql_role,omitempty"`
+	Source         string `json:"source,omitempty"`
 }
 
 // JSON shape matches the lumid_auth_ui PATInfo TS interface verbatim.
@@ -332,6 +333,7 @@ func PATMintHandler(c *gin.Context) {
 		Name: row.Name, Scopes: req.Scopes, ExpiresAt: expAt,
 	}
 	resp.FindataSQLRole = sqlRole
+	resp.Source = source
 	ok_(c, "minted", resp)
 }
 

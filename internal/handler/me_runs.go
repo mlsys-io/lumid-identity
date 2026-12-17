@@ -87,6 +87,7 @@ func MeRuns(c *gin.Context) {
 	c.Header("Server-Timing", col.serverTiming())
 
 	filtered := filterRuns(col.rows, stateFilter, workflowFilter)
+	filtered = filterRunsByGitRef(filtered, strings.TrimSpace(c.Query("git_ref")))
 	sortRunsNewestFirst(filtered)
 
 	var (
@@ -283,6 +284,13 @@ func MeRunDetail(c *gin.Context) {
 		return
 	}
 	app, loop, ts := parts[1], parts[2], parts[3]
+
+	// ?view=logs&tail=N: the run's session timeline, newest N rows. Same
+	// source as /apps/:app/cycle-log?ts=, minus the client-side trimming.
+	if c.Query("view") == "logs" {
+		runLogsView(c, userID, runID, app, loop, ts)
+		return
+	}
 
 	cycleDir, _ := resolveCycleDir(userID, app, loop, ts)
 	if cycleDir == "" && safeSeg(loop) && safeSeg(ts) {

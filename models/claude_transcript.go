@@ -68,7 +68,7 @@ type ClaudeSessionTurn struct {
 	ID        uint64    `gorm:"primaryKey;autoIncrement"                                   json:"id"`
 	ConvKey   string    `gorm:"column:conv_key;size:32;index:idx_cturn_conv,priority:1;not null" json:"conv_key"`
 	TurnIndex int       `gorm:"column:turn_index;index:idx_cturn_conv,priority:2;not null" json:"turn_index"`
-	Ts        time.Time `gorm:"column:ts;autoCreateTime;index:idx_cturn_session,priority:2" json:"ts"`
+	Ts        time.Time `gorm:"column:ts;autoCreateTime;index:idx_cturn_session,priority:2;index:idx_cturn_relay_ts,priority:2" json:"ts"`
 	Model     string    `gorm:"column:model;size:64"                                       json:"model"`
 	Endpoint  string    `gorm:"column:endpoint;size:128"                                   json:"endpoint"`
 	// FieldBox: which field-box relay carried THIS turn (account Label);
@@ -84,8 +84,11 @@ type ClaudeSessionTurn struct {
 	// ClaudeSession.PoolID for why it is stored rather than derived.
 	PoolID string `gorm:"column:pool_id;size:64;index" json:"pool_id,omitempty"`
 	// ViaRelay: whether THIS turn actually took the relay hop (delivery),
+	// (via_relay, ts) is indexed: the field-box health panel finds the first
+	// relayed turn with `WHERE via_relay=1 ORDER BY ts LIMIT 1`, which was a
+	// full scan + filesort of ~2.4M rows on every call.
 	// vs FieldBox which is only where it was meant to go (intent).
-	ViaRelay bool `gorm:"column:via_relay;not null;default:false"                     json:"via_relay"`
+	ViaRelay bool `gorm:"column:via_relay;not null;default:false;index:idx_cturn_relay_ts,priority:1" json:"via_relay"`
 	// SessionID is claude-proxy's lease stickiness unit for this turn — the
 	// client's x-claude-code-session-id, or the user sub when absent.
 	//

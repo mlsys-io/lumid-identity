@@ -158,9 +158,10 @@ func TestCommonTopDir(t *testing.T) {
 // and every page of quant-research-e2e / mlsys-research-e2e 404'd.
 func TestMaterialiseFetchesTheSourceRepoOfARenamedInstall(t *testing.T) {
 	src := uncommentedGo(mustRead(t, "me_app_cache.go"))
-	i := strings.Index(src, "func materialiseTenantApp(")
+	// The fetch lives in materialiseTenantAppBlocking (materialiseTenantApp is the cache check in front of it).
+	i := strings.Index(src, "func materialiseTenantAppBlocking(")
 	if i < 0 {
-		t.Fatal("materialiseTenantApp missing")
+		t.Fatal("materialiseTenantAppBlocking missing")
 	}
 	body := src[i:]
 	if j := strings.Index(body, "\n}\n"); j > 0 {

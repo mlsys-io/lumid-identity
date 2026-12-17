@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,7 +95,7 @@ func MeCyclesList(c *gin.Context) {
 	}
 	appFilter := c.Query("app")
 	loopFilter := c.Query("loop")
-	limit := 50
+	limit := cyclesLimit(c.Query("limit"))
 	tenantApps := tenantAppsDir(userID)
 
 	rows := []cycleListItem{}
@@ -653,4 +654,16 @@ func runArgsFrom(v any) map[string]any {
 		return nil
 	}
 	return out
+}
+
+// cyclesLimit reads the ?limit= of /me/cycles: default 50, at most 1000.
+func cyclesLimit(raw string) int {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 50
+	}
+	if n > 1000 {
+		return 1000
+	}
+	return n
 }

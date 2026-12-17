@@ -15,6 +15,7 @@ type memoCache struct {
 	mu    sync.Mutex
 	m     map[string]memoEntry
 	locks sync.Map // key -> *sync.Mutex
+	busy  sync.Map // key -> struct{}: a background refresh is running
 }
 
 type memoEntry struct {
@@ -52,4 +53,34 @@ func (c *memoCache) lock(key string) func() {
 	m := mu.(*sync.Mutex)
 	m.Lock()
 	return m.Unlock
+}
+
+// getAny returns the entry for key even once it is past its ttl (stale) as long as it is younger than maxAge and was
+// built for the same ver. The caller answers with it at once and refreshes in the background (see refresh): a
+// request after a quiet minute no longer pays a 2-3 s rebuild, only the first after a CHANGE does.
+func (c *memoCache) getAny(key, ver string, maxAge time.Duration) (v any, fresh, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, found := c.m[key]
+	if !found || e.ver != ver {
+		return nil, false, false
+	}
+	age := time.Since(e.at)
+	if age >= maxAge {
+		return nil, false, false
+	}
+	return e.v, age < c.ttl, true
+}
+
+// refresh runs build in the background for key unless one is already running, and puts its answer. A panic in it
+// is swallowed: the stale entry stays and the next request tries again.
+func (c *memoCache) refresh(key, ver string, build func() any) {
+	if _, running := c.busy.LoadOrStore(key, struct{}{}); running {
+		return
+	}
+	go func() {
+		defer c.busy.Delete(key)
+		defer func() { _ = recover() }()
+		c.put(key, ver, build())
+	}()
 }

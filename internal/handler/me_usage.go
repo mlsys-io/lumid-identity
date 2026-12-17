@@ -764,20 +764,40 @@ func MeUsage(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "", "data": v})
 		return
 	}
+	// Past its few seconds but young: answer with it and rebuild behind the request (the first poll after a quiet
+	// minute used to wait 2-3 s for the scan). Spend moves slowly; a number a minute old is the same number.
+	if v, fresh, ok := usageCache.getAny(cacheKey, "", usageStaleMax); ok && !fresh {
+		since := c.Query("since") // read now: the request's context is gone by the time the rebuild runs
+		usageCache.refresh(cacheKey, "", func() any { return buildUsage(sub, app, since) })
+		c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "", "data": v})
+		return
+	}
 	defer usageCache.lock(cacheKey)()
 	if v, hit := usageCache.get(cacheKey, ""); hit {
 		c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "", "data": v})
 		return
 	}
-	sb := appBudgets(sub, app)
-	since := sb.App.since(time.Now())
-	if raw := c.Query("since"); raw != "" {
-		t, err := time.Parse(time.RFC3339, raw)
-		if err != nil {
+	sinceRaw := c.Query("since")
+	if sinceRaw != "" {
+		if _, err := time.Parse(time.RFC3339, sinceRaw); err != nil {
 			fail(c, http.StatusBadRequest, 1400, "since must be RFC3339")
 			return
 		}
-		since = t
+	}
+	out := buildUsage(sub, app, sinceRaw)
+	usageCache.put(cacheKey, "", out)
+	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "", "data": out})
+}
+
+// buildUsage is MeUsage's answer for (sub, app, since): the joins and scans, with no request in sight so it can also
+// run behind a request.
+func buildUsage(sub, app, sinceRaw string) gin.H {
+	sb := appBudgets(sub, app)
+	since := sb.App.since(time.Now())
+	if sinceRaw != "" {
+		if t, err := time.Parse(time.RFC3339, sinceRaw); err == nil {
+			since = t
+		}
 	}
 	s := usageSpent(sub, app, "", since)
 	used := gin.H{"gpu_s": round3(s.GPUS), "cpu_s": round3(s.CPUS), "cost_usd": math.Round(s.USD*1e6) / 1e6,
@@ -831,12 +851,14 @@ func MeUsage(c *gin.Context) {
 		}
 	}
 	out["estimates"] = ests
-	usageCache.put(cacheKey, "", out)
-	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "", "data": out})
+	return out
 }
 
 // usageCache: MeUsage's answer per (user, app, since) for usageCacheTTL.
 const usageCacheTTL = 8 * time.Second
+
+// usageStaleMax: how old an answer may be and still be served while it rebuilds behind the request.
+const usageStaleMax = 10 * time.Minute
 
 var usageCache = newMemoCache(usageCacheTTL, 512)
 

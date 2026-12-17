@@ -14,6 +14,8 @@ package handler
 //	GET /api/v1/me/code/token-totals  all-time / 30d token totals (aggregate)
 
 import (
+	"lumid_identity/internal/common"
+	"lumid_identity/models"
 	"net/http"
 	"sort"
 	"strconv"
@@ -107,4 +109,33 @@ func MeCodeTokenTotals(c *gin.Context) {
 		return
 	}
 	AdminTokenTotals(c)
+}
+
+// MeCodeSocUsage is the SoC gateway throughput for every signed-in user: the
+// per-model series and summary only. The admin view also carries per-KEY usage
+// (key ids), busy key ids, relay exit names/IPs and per-model error reasons;
+// none of that is copied here.
+func MeCodeSocUsage(c *gin.Context) {
+	if _, okk := currentUserID(c); !okk {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	minutes, _ := strconv.Atoi(c.DefaultQuery("minutes", "60"))
+	if minutes <= 0 || minutes > 7*24*60 {
+		minutes = 60
+	}
+	now := time.Now().UTC()
+	var series []socUsagePoint
+	if err := common.DB.Model(&models.SocKeyUsage{}).
+		Select("minute, model, SUM(requests) requests, SUM(errors) errors, SUM(streams) streams, SUM(in_tokens) in_tokens, SUM(out_tokens) out_tokens, SUM(gen_ms) gen_ms, SUM(ttft_ms) ttft_ms").
+		Where("minute >= ?", now.Add(-time.Duration(minutes)*time.Minute)).
+		Group("minute, model").Order("minute").Scan(&series).Error; err != nil {
+		fail(c, http.StatusInternalServerError, 1500, "usage unavailable")
+		return
+	}
+	var live gin.H
+	if l := fetchSocRelayLive(); l != nil {
+		live = gin.H{"streams": l.Streams, "waiting": l.Waiting, "per_key_max": l.PerKeyMax, "observed_at": l.ObservedAt, "source": l.Source}
+	}
+	ok(c, "ok", gin.H{"series": series, "summary": summarizeUsage(series, now), "keys_today": []any{}, "minutes": minutes, "live": live})
 }

@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"lumid_identity/internal/common"
@@ -109,11 +110,62 @@ type expManifest struct {
 
 func readExpManifest(appDir string) expManifest {
 	if specPath, ok := ResolveSpecPath(appDir); ok {
-		if b, err := readSpecAware(specPath); err == nil {
-			return parseExpManifestBytes(b)
-		}
+		return readExpManifestCached(specPath)
 	}
 	return expManifest{}
+}
+
+// A big spec (Serving Lab: 522 KB, 48 experiments) is read, normalised (parse,
+// rewrite, marshal) and parsed again, and every experiment read did that for
+// itself: the workflow panel reads one experiment per study at once, so a page
+// load queued dozens of ~100 ms parses on a 2-CPU node (2026-12-17, "serving lab
+// app load slow": each /experiments/<id> took ~3 s). The parsed manifest is kept
+// by file (path, mtime, size) for a few seconds — the TTL also covers the notes
+// files the normaliser reads beside the spec. Callers get their own copy of the
+// experiment list so none can reorder another's.
+const expManifestTTL = 15 * time.Second
+
+type expManifestKept struct {
+	mod  time.Time
+	size int64
+	at   time.Time
+	m    expManifest
+}
+
+var (
+	expManifestMu    sync.Mutex
+	expManifestCache = map[string]expManifestKept{}
+)
+
+func readExpManifestCached(specPath string) expManifest {
+	st, err := os.Stat(specPath)
+	if err != nil {
+		return expManifest{}
+	}
+	expManifestMu.Lock()
+	k, hit := expManifestCache[specPath]
+	expManifestMu.Unlock()
+	if hit && k.mod.Equal(st.ModTime()) && k.size == st.Size() && time.Since(k.at) < expManifestTTL {
+		return copyExpManifest(k.m)
+	}
+	b, err := readSpecAware(specPath)
+	if err != nil {
+		return expManifest{}
+	}
+	m := parseExpManifestBytes(b)
+	expManifestMu.Lock()
+	if len(expManifestCache) > 256 { // bounded: one entry per app file
+		expManifestCache = map[string]expManifestKept{}
+	}
+	expManifestCache[specPath] = expManifestKept{mod: st.ModTime(), size: st.Size(), at: time.Now(), m: m}
+	expManifestMu.Unlock()
+	return copyExpManifest(m)
+}
+
+func copyExpManifest(m expManifest) expManifest {
+	out := m
+	out.Experiments = append([]expDecl(nil), m.Experiments...)
+	return out
 }
 
 // parseExpManifestBytes parses the experiments block from raw spec bytes,

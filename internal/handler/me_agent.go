@@ -2299,7 +2299,14 @@ func chatMessageToAnthropic(m chatMessage, provider llmProvider) map[string]any 
 // modeSystemSuffix returns the line to append to the system prompt
 // when the user has flipped a tool-forcing toggle in the chat UI.
 // Empty string for "" / unknown modes (no-op).
-func modeSystemSuffix(mode string) string {
+func modeSystemSuffix(mode string) string { return modeSystemSuffixFor(mode, false) }
+
+// modeSystemSuffixFor: cli=true names the CLI's own WebSearch/WebFetch instead
+// of web_search/deep_research and uses compact citation rules.
+func modeSystemSuffixFor(mode string, cli bool) string {
+	if cli {
+		return cliModeSuffix(mode)
+	}
 	citationRules := "\n\nCITATIONS: cite every fact that came from a web tool using GitHub-flavored markdown footnotes. This is mandatory — a reply with sourced facts and no inline citations is broken. EXACT SHAPE:\n\n  The S&P 500 closed at 6420 yesterday[^1], up 0.4% on the week[^2].\n\n  [^1]: https://example.com/markets-page\n  [^2]: https://other.com/weekly-recap\n\nRules:\n- One `[^n]` marker per claim, attached without a space to the word it cites.\n- Define every `[^n]` you reference at the very end of the reply, one per line.\n- URLs verbatim from the tool — never paraphrase or invent.\n- Reuse the same number for repeated sources; don't duplicate definitions.\n- Skip footnotes entirely only if you didn't actually use a source.\n- Do NOT add a `## Sources` heading — the frontend builds the footnotes block automatically from the `[^n]:` definitions."
 	switch mode {
 	case "search":
@@ -2420,6 +2427,8 @@ func MeAgentChat(c *gin.Context) {
 	// this, callLLM would POST to an empty URL → "unsupported protocol
 	// scheme".)
 	if isClaudeCodeProvider(provider) {
+		cliBase, _, _ := resolvePromptAndTools(userID, role, body, false)
+		systemPrompt = cliBase + modeSystemSuffixFor(body.Mode, true)
 		ccCtx, ccCancel := context.WithCancel(c.Request.Context())
 		defer ccCancel()
 		var sb strings.Builder
@@ -2957,12 +2966,15 @@ func resolvePromptAndTools(userID, role string, body meAgentChatBody, wantTools 
 	// the streaming and non-streaming endpoints, and the claude-code
 	// CLI delegation (which receives systemPrompt as context), inherit
 	// it from here.
-	ctxBlock := renderViewingContext(body.Context)
+	cli := !wantTools // wantTools=false is the claude CLI path (me_agent_cli_prompt.go)
+	ctxBlock := renderViewingContextFor(body.Context, cli)
 	// When grounded on an app, tell the agent what it can DO there (operable
 	// actions), so it offers concrete help instead of just describing.
 	if body.Context != nil {
 		if app, ok := body.Context["app"].(string); ok && app != "" {
-			ctxBlock += groundedActionsHint(userID, app)
+			if !cli { // app_action/app_actions do not exist on the CLI path
+				ctxBlock += groundedActionsHint(userID, app)
+			}
 			// Works on EVERY provider, including claude-code, which never receives
 			// identity's tool catalog — a file-capable agent can adopt the app's
 			// voice from its prompts without needing a tool at all.
@@ -2995,6 +3007,9 @@ func resolvePromptAndTools(userID, role string, body meAgentChatBody, wantTools 
 		}
 		// Fall through if persona id is invalid — chat still works.
 	}
+	if cli {
+		return buildClaudeCodeSystemPrompt(userID, role, body.AgentID) + ctxBlock, tools, ""
+	}
 	return buildSystemPrompt(userID, role, body.AgentID) + ctxBlock + capabilityHint(tools), tools, ""
 }
 
@@ -3003,6 +3018,13 @@ func resolvePromptAndTools(userID, role string, body meAgentChatBody, wantTools 
 // grounding hints, so "this run" / "this app" resolve without the user
 // re-stating them. Empty/absent context renders nothing.
 func renderViewingContext(ctx map[string]any) string {
+	return renderViewingContextFor(ctx, false)
+}
+
+// renderViewingContextFor is renderViewingContext with a cli switch: the claude
+// CLI path has no draft_workflow/draft_try/case_open/app_answer/app_judge tools,
+// so cli=true drops the instructions that name them (see me_agent_cli_prompt.go).
+func renderViewingContextFor(ctx map[string]any, cli bool) string {
 	if len(ctx) == 0 {
 		return ""
 	}
@@ -3033,10 +3055,14 @@ func renderViewingContext(ctx map[string]any) string {
 		// earlier in the thread — nothing said this canvas held the SAVED
 		// Umbrella check, or that it outranked the thread. The draft's first line
 		// ("open: …") now says which canvas it is.
-		b.WriteString("OPEN ON THE PERSON'S SCREEN NOW — this comes first, before anything earlier in this chat: a workflow canvas holding the draft below. Its first line says what it is: a new workflow, a new version of one, or a SAVED workflow being edited. (Studio's words are workflow, version, experiment, run: a workflow made from another is a \"version\" of it — never say \"variant\".) " +
-			"A request like \"change this step\" or \"use a city instead\" means THIS draft: call draft_workflow with the WHOLE updated draft, keeping what wasn't asked to change. When it is a saved workflow being edited, keep its title and purpose and set no parent — it is not a new workflow or a new version. " +
-			"If the person clearly means a different workflow than the one open, say what is open and ask before drafting. " +
-			"To test or run THIS draft (\"try it with Singapore\"), call draft_try with steps_yaml = the draft below and its inputs — never workflow_run, which runs a SAVED workflow of that name:\n")
+		if cli {
+			b.WriteString("OPEN ON THE PERSON'S SCREEN NOW: a workflow canvas holding the draft below (first line says what it is). \"Change this step\" means THIS draft. You cannot edit the canvas from here: reply with the changed step(s) in plain words and say so; never use workflow_run for a draft.\n")
+		} else {
+			b.WriteString("OPEN ON THE PERSON'S SCREEN NOW — this comes first, before anything earlier in this chat: a workflow canvas holding the draft below. Its first line says what it is: a new workflow, a new version of one, or a SAVED workflow being edited. (Studio's words are workflow, version, experiment, run: a workflow made from another is a \"version\" of it — never say \"variant\".) " +
+				"A request like \"change this step\" or \"use a city instead\" means THIS draft: call draft_workflow with the WHOLE updated draft, keeping what wasn't asked to change. When it is a saved workflow being edited, keep its title and purpose and set no parent — it is not a new workflow or a new version. " +
+				"If the person clearly means a different workflow than the one open, say what is open and ask before drafting. " +
+				"To test or run THIS draft (\"try it with Singapore\"), call draft_try with steps_yaml = the draft below and its inputs — never workflow_run, which runs a SAVED workflow of that name:\n")
+		}
 		b.WriteString(d)
 		b.WriteString("\n")
 	}
@@ -3072,6 +3098,17 @@ func renderViewingContext(ctx map[string]any) string {
 	caseMode := str("mode")
 	if caseMode == modeCoach {
 		caseMode = "interview"
+	}
+	if cli {
+		switch caseMode {
+		case "interview":
+			b.WriteString("MODE: interviewer. You RUN the case and the USER answers — do not answer the questions yourself. Ask the questions in order, one per turn, from the case content given; never write the case from memory.\n")
+		case "benchmark":
+			b.WriteString("MODE: interviewee. The USER is the interviewer and you answer the case questions.\n")
+		case "practice":
+			b.WriteString("MODE: open question. There is no case, so any score is ungrounded — say so.\n")
+		}
+		caseMode = ""
 	}
 	switch caseMode {
 	case "interview":

@@ -85,7 +85,7 @@ func MeAppGit(c *gin.Context) {
 	if h == nil && owner {
 		// No push seen yet: baseline from xpcloud once so the badge has a value.
 		o, n := splitSlug(slug)
-		for _, b := range xpcloudBranches(o, n) {
+		for _, b := range xpcloudBranchesOwned(o, n) {
 			if b.IsDefault && b.SHA != "" {
 				nh := models.XpioAppHead{Repo: slug, Ref: "refs/heads/" + b.Name, App: app, OwnerSub: ownerSub,
 					HeadSha: b.SHA, Client: "git", PushedAt: time.Now().UTC()}

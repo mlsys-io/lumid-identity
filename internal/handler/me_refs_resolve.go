@@ -328,7 +328,7 @@ func (liveRefSource) Head(slug string) string {
 	if sha, ok := (liveHeadPoll{}).GetHead(slug, "refs/heads/main"); ok {
 		return sha
 	}
-	for _, b := range xpcloudBranches(owner, name) {
+	for _, b := range xpcloudBranchesOwned(owner, name) {
 		if b.IsDefault {
 			return b.SHA
 		}
@@ -338,6 +338,14 @@ func (liveRefSource) Head(slug string) string {
 
 func (liveRefSource) Tags(slug string) []string {
 	code, resp, err := xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+slug+"/tags", "", nil)
+	if err == nil && code == 404 {
+		// A private repo's tags are the owner's only (Repo() already gated the
+		// caller): read them as the owner, or published_tag is always empty.
+		owner, _ := splitSlug(slug)
+		if bearer, berr := xpcloudOwnerBearer(owner); berr == nil {
+			code, resp, err = xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+slug+"/tags", bearer, nil)
+		}
+	}
 	if err != nil || code != 200 {
 		return nil
 	}

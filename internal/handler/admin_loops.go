@@ -1443,10 +1443,35 @@ type xpcloudBranch struct {
 }
 
 func xpcloudBranches(owner, name string) []xpcloudBranch {
+	return xpcloudBranchesWith(owner, name, "")
+}
+
+// xpcloudOwnerBearer mints the bearer used to read a PRIVATE repo's refs on its
+// owner's behalf. A var so tests can stub it (the real one needs the users table).
+var xpcloudOwnerBearer = xpcloudUserJWT
+
+// xpcloudBranchesOwned is xpcloudBranches for a repo whose owner_sub is known:
+// anonymous first, then as the owner, because xpcloud answers 404 for a private
+// repo to anonymous callers (which silently disabled the head poll and the
+// head baseline for every private app).
+func xpcloudBranchesOwned(ownerSub, name string) []xpcloudBranch {
+	if b := xpcloudBranchesWith(ownerSub, name, ""); len(b) > 0 {
+		return b
+	}
+	if bearer, err := xpcloudOwnerBearer(ownerSub); err == nil {
+		return xpcloudBranchesWith(ownerSub, name, bearer)
+	}
+	return nil
+}
+
+func xpcloudBranchesWith(owner, name, bearer string) []xpcloudBranch {
 	url := xpcloudBaseURL() + "/api/v1/repos/" + owner + "/" + name + "/branches"
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)

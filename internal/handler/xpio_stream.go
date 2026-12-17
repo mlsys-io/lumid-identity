@@ -143,7 +143,7 @@ type liveHeadPoll struct{}
 
 func (liveHeadPoll) Apps(userSub string) []string { return tenantInstalledAppNames(userSub) }
 func (liveHeadPoll) Branches(o, n string) []xpcloudBranch {
-	return xpcloudBranches(o, n)
+	return xpcloudBranchesOwned(o, n)
 }
 func (liveHeadPoll) GetHead(repo, ref string) (string, bool) {
 	var h models.XpioAppHead

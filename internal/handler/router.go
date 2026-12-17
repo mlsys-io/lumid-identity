@@ -665,6 +665,7 @@ func Register(r *gin.Engine) {
 			me.GET("/runs/:run_id", MeRunDetail)
 			me.POST("/runs/:run_id/mark", deprecatedRoute("/api/v1/me/runs/:run_id/feedback"), MeRunMark)
 			me.GET("/runs/stream", MeRunsStream)
+			me.GET("/refs/resolve", MeRefsResolve)
 
 			// Fleet — P4. Cross-workflow rollup: per-workflow health +
 			// 30d cost/tokens/learning, plus fleet totals.

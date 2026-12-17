@@ -1,0 +1,415 @@
+package handler
+
+// GET /api/v1/me/refs/resolve?ref=<ref>  (docs/architecture/CLAUDE-CODE.md
+// sections 3 and 7). Everything the "Claude Code" button needs to move a
+// checkout to an object: clone URL, what to check out, the file to open.
+// Authorized as the caller; a non-owner only ever sees PUBLISHED state.
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
+
+	"lumid_identity/internal/common"
+	"lumid_identity/models"
+)
+
+var (
+	refSlugRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+	refTsRe     = regexp.MustCompile(`^\d{8}T\d{6}Z$`)
+	refThreadRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+)
+
+// parsedRef is a ref in canonical parts.
+type parsedRef struct {
+	Kind       string // app | workflow | run | experiment | version | chat
+	App        string
+	Workflow   string // workflow, run
+	TS         string // run: a timestamp or "latest"
+	Experiment string // experiment, version
+	Version    string // version
+	Thread     string // chat
+}
+
+func (p parsedRef) canonical() string {
+	switch p.Kind {
+	case "app":
+		return "app:" + p.App
+	case "workflow":
+		return "workflow:" + p.App + "/" + p.Workflow
+	case "run":
+		return "run:" + p.App + "/" + p.Workflow + "@" + p.TS
+	case "experiment":
+		return "experiment:" + p.App + "/" + p.Experiment
+	case "version":
+		return "experiment:" + p.App + "/" + p.Experiment + "#" + p.Version
+	case "chat":
+		return "chat:" + p.Thread
+	}
+	return ""
+}
+
+// parseRef accepts the canonical grammar plus the legacy input forms
+// (`<app>`, `<app>:<wf>`, `<app>/<wf>`, `scheduled:<app>:<wf>:<ts>`,
+// `study:<app>/<exp>`).
+func parseRef(raw string) (parsedRef, error) {
+	s := strings.TrimSpace(raw)
+	bad := func() (parsedRef, error) { return parsedRef{}, fmt.Errorf("bad ref %q", raw) }
+	if s == "" {
+		return bad()
+	}
+	kind, rest, hasKind := strings.Cut(s, ":")
+	switch kind {
+	case "scheduled":
+		f := strings.Split(rest, ":")
+		if len(f) != 3 || !refSlugRe.MatchString(f[0]) || !refSlugRe.MatchString(f[1]) || !refTsRe.MatchString(f[2]) {
+			return bad()
+		}
+		return parsedRef{Kind: "run", App: f[0], Workflow: f[1], TS: f[2]}, nil
+	case "chat":
+		if !refThreadRe.MatchString(rest) {
+			return bad()
+		}
+		return parsedRef{Kind: "chat", Thread: rest}, nil
+	case "app":
+		if !refSlugRe.MatchString(rest) {
+			return bad()
+		}
+		return parsedRef{Kind: "app", App: rest}, nil
+	case "workflow":
+		app, wf, ok := strings.Cut(rest, "/")
+		if !ok || !refSlugRe.MatchString(app) || !refSlugRe.MatchString(wf) {
+			return bad()
+		}
+		return parsedRef{Kind: "workflow", App: app, Workflow: wf}, nil
+	case "run":
+		head, ts, ok := strings.Cut(rest, "@")
+		app, wf, ok2 := strings.Cut(head, "/")
+		if !ok || !ok2 || !refSlugRe.MatchString(app) || !refSlugRe.MatchString(wf) ||
+			(ts != "latest" && !refTsRe.MatchString(ts)) {
+			return bad()
+		}
+		return parsedRef{Kind: "run", App: app, Workflow: wf, TS: ts}, nil
+	case "experiment", "study":
+		head, ver, hasVer := strings.Cut(rest, "#")
+		app, exp, ok := strings.Cut(head, "/")
+		if !ok || !refSlugRe.MatchString(app) || !refSlugRe.MatchString(exp) || (hasVer && ver == "") {
+			return bad()
+		}
+		if hasVer {
+			return parsedRef{Kind: "version", App: app, Experiment: exp, Version: ver}, nil
+		}
+		return parsedRef{Kind: "experiment", App: app, Experiment: exp}, nil
+	}
+	// No known prefix: `<app>:<wf>`, `<app>/<wf>`, or `<app>`.
+	_ = hasKind
+	if a, w, ok := strings.Cut(s, ":"); ok && refSlugRe.MatchString(a) && refSlugRe.MatchString(w) {
+		return parsedRef{Kind: "workflow", App: a, Workflow: w}, nil
+	}
+	if a, w, ok := strings.Cut(s, "/"); ok && refSlugRe.MatchString(a) && refSlugRe.MatchString(w) {
+		return parsedRef{Kind: "workflow", App: a, Workflow: w}, nil
+	}
+	if refSlugRe.MatchString(s) {
+		return parsedRef{Kind: "app", App: s}, nil
+	}
+	return bad()
+}
+
+// resolvedRef is the response body.
+type resolvedRef struct {
+	Ref       string      `json:"ref"`
+	App       string      `json:"app"`
+	Owner     string      `json:"owner"`
+	IsOwner   bool        `json:"is_owner"`
+	CloneURL  string      `json:"clone_url"`
+	Checkout  refCheckout `json:"checkout"`
+	Path      string      `json:"path"`
+	StudioURL string      `json:"studio_url"`
+	SessionID *string     `json:"session_id"`
+}
+
+type refCheckout struct {
+	Kind  string `json:"kind"` // sha | branch
+	Value string `json:"value"`
+}
+
+// refSource is what resolution needs from the outside world; tests fake it.
+type refSource interface {
+	// Repo returns the repo slug ("<owner_sub>/<app>") and its owner's
+	// sub + display handle for the app as the caller sees it, or ok=false when
+	// the caller has no such app.
+	Repo(userSub, app string) (slug, ownerSub, handle string, ok bool)
+	// Tags lists the repo's tag names.
+	Tags(slug string) []string
+	// RunProvenance finds the caller's run (ts may be "latest") and returns its
+	// git sha and the ts it resolved to. Empty sha = run unknown or has no git.
+	RunGit(userSub, app, workflow, ts string) (sha, resolvedTS string, found bool)
+	// VersionRunSha: sha of the newest run that ran an experiment version.
+	VersionRunSha(userSub, app, version string) string
+	// Chat returns a chat's app and claude session.
+	Chat(userSub, id string) (app, session string, ok bool)
+}
+
+const studioBase = "https://lum.id/studio"
+
+var errRefNotFound = errors.New("not found")
+
+// latestPublishedTag picks the highest vX.Y.Z tag; "" when none.
+func latestPublishedTag(tags []string) string {
+	type vt struct {
+		name string
+		n    [3]int
+	}
+	var all []vt
+	for _, t := range tags {
+		m := regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)$`).FindStringSubmatch(t)
+		if m == nil {
+			continue
+		}
+		var n [3]int
+		for i := 0; i < 3; i++ {
+			n[i], _ = strconv.Atoi(m[i+1])
+		}
+		all = append(all, vt{t, n})
+	}
+	if len(all) == 0 {
+		return ""
+	}
+	sort.Slice(all, func(i, j int) bool {
+		for k := 0; k < 3; k++ {
+			if all[i].n[k] != all[j].n[k] {
+				return all[i].n[k] > all[j].n[k]
+			}
+		}
+		return false
+	})
+	return all[0].name
+}
+
+func resolveRefWith(src refSource, userSub string, p parsedRef) (*resolvedRef, error) {
+	app := p.App
+	var chatSession string
+	if p.Kind == "chat" {
+		a, sess, ok := src.Chat(userSub, p.Thread)
+		if !ok {
+			return nil, errRefNotFound
+		}
+		app, chatSession = a, sess
+	}
+	out := &resolvedRef{Ref: p.canonical(), App: app, StudioURL: studioBase}
+	if app == "" { // a general chat has no repo
+		out.Checkout = refCheckout{"branch", "cc/" + p.Thread}
+		if chatSession != "" {
+			out.SessionID = &chatSession
+		}
+		return out, nil
+	}
+	slug, ownerSub, handle, ok := src.Repo(userSub, app)
+	if !ok {
+		return nil, errRefNotFound
+	}
+	out.Owner = handle
+	out.IsOwner = ownerSub == userSub
+	out.CloneURL = "https://xp.io/" + handle + "/" + app + ".git"
+	out.StudioURL = studioBase + "/apps/" + app
+
+	// Non-owners are pinned to published state: the latest tag.
+	published := ""
+	if !out.IsOwner {
+		if published = latestPublishedTag(src.Tags(slug)); published == "" {
+			return nil, errRefNotFound
+		}
+	}
+	main := refCheckout{"branch", "main"}
+	if !out.IsOwner {
+		main = refCheckout{"sha", published} // `git switch --detach <tag>` accepts a tag name
+	}
+	out.Checkout = main
+
+	switch p.Kind {
+	case "app":
+	case "workflow":
+		out.Path = "workflows/" + p.Workflow + ".yaml"
+		out.StudioURL += "/w/" + p.Workflow
+	case "experiment":
+		out.Path = "experiments/" + p.Experiment + ".yaml"
+		out.StudioURL = studioBase + "/library/experiments?app=" + app + "&id=" + p.Experiment
+	case "version":
+		out.Path = "experiments/" + p.Experiment + ".yaml"
+		out.StudioURL = studioBase + "/library/experiments?app=" + app + "&id=" + p.Experiment
+		if out.IsOwner {
+			if sha := src.VersionRunSha(userSub, app, p.Version); sha != "" {
+				out.Checkout = refCheckout{"sha", sha}
+			}
+		}
+	case "run":
+		sha, ts, found := src.RunGit(userSub, app, p.Workflow, p.TS)
+		if !found {
+			return nil, errRefNotFound
+		}
+		out.Path = "workflows/" + p.Workflow + ".yaml"
+		out.StudioURL += "/w/" + p.Workflow + "/r/" + ts
+		out.Ref = "run:" + app + "/" + p.Workflow + "@" + p.TS
+		if out.IsOwner && sha != "" {
+			out.Checkout = refCheckout{"sha", sha}
+		}
+	case "chat":
+		out.Checkout = refCheckout{"branch", "cc/" + p.Thread}
+		if !out.IsOwner {
+			return nil, errRefNotFound // a chat's draft branch is private to its owner
+		}
+		if chatSession != "" {
+			out.SessionID = &chatSession
+		}
+		out.StudioURL = studioBase + "/apps/" + app
+	}
+	return out, nil
+}
+
+// ── production source ────────────────────────────────────────────────────────
+
+type liveRefSource struct{}
+
+func (liveRefSource) Repo(userSub, app string) (string, string, string, bool) {
+	bearer, err := xpcloudUserJWT(userSub)
+	if err != nil {
+		return "", "", "", false
+	}
+	slug := userSub + "/" + app
+	code, meta, err := xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+slug, bearer, nil)
+	if err != nil || code != 200 {
+		// Not the caller's own repo: an installed copy points at its upstream.
+		slug = appUpstreamSlug(userSub, app)
+		code, meta, err = xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+slug, bearer, nil)
+		if err != nil || code != 200 {
+			return "", "", "", false
+		}
+	}
+	owner, _ := splitSlug(slug)
+	if v, _ := meta["owner_sub"].(string); v != "" {
+		owner = v
+	}
+	return slug, owner, handleOfSub(owner), true
+}
+
+// handleOfSub is the owner's username when chosen, else the sub.
+func handleOfSub(sub string) string {
+	if common.DB == nil {
+		return sub
+	}
+	var u models.User
+	if err := common.DB.Select("id", "username").Where("id = ?", sub).First(&u).Error; err == nil &&
+		u.Username != nil && *u.Username != "" {
+		return *u.Username
+	}
+	return sub
+}
+
+func (liveRefSource) Tags(slug string) []string {
+	code, resp, err := xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+slug+"/tags", "", nil)
+	if err != nil || code != 200 {
+		return nil
+	}
+	var out []string
+	if arr, ok := resp["tags"].([]any); ok {
+		for _, t := range arr {
+			switch v := t.(type) {
+			case string:
+				out = append(out, v)
+			case map[string]any:
+				if n, _ := v["name"].(string); n != "" {
+					out = append(out, n)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (liveRefSource) RunGit(userSub, app, wf, ts string) (string, string, bool) {
+	now := time.Now().UTC()
+	since, until := now.Add(-90*24*time.Hour), now.Add(time.Minute)
+	if ts != "latest" {
+		t, err := time.Parse("20060102T150405Z", ts)
+		if err != nil {
+			return "", "", false
+		}
+		since, until = t.Add(-2*time.Minute), t.Add(2*time.Minute)
+	}
+	store, _, _ := runRowsFromDBScan(userSub, since, until)
+	rows := mergeRunRows(journalRuns(userSub, since, until), store)
+	var best *RunRow
+	for i := range rows {
+		r := &rows[i]
+		if r.App != app || r.Name != wf {
+			continue
+		}
+		if ts != "latest" && r.StartedISO != ts {
+			continue
+		}
+		if best == nil || r.StartedAt > best.StartedAt {
+			best = r
+		}
+	}
+	if best == nil {
+		return "", "", false
+	}
+	sha, _ := best.Git["sha"].(string)
+	return sha, best.StartedISO, true
+}
+
+func (liveRefSource) VersionRunSha(userSub, app, version string) string {
+	now := time.Now().UTC()
+	since := now.Add(-90 * 24 * time.Hour)
+	store, _, _ := runRowsFromDBScan(userSub, since, now.Add(time.Minute))
+	rows := mergeRunRows(journalRuns(userSub, since, now.Add(time.Minute)), store)
+	var best float64
+	sha := ""
+	for _, r := range rows {
+		if r.App == app && r.Version == version && r.StartedAt >= best {
+			if s, _ := r.Git["sha"].(string); s != "" {
+				best, sha = r.StartedAt, s
+			}
+		}
+	}
+	return sha
+}
+
+func (liveRefSource) Chat(userSub, id string) (string, string, bool) {
+	rec, err := chatStoreGet(userSub, id)
+	if err != nil || rec == nil {
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", "", false
+		}
+		return "", "", false
+	}
+	return rec.App, rec.ClaudeSessionID, true
+}
+
+// MeRefsResolve — GET /me/refs/resolve?ref=
+func MeRefsResolve(c *gin.Context) {
+	userSub, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	p, err := parseRef(c.Query("ref"))
+	if err != nil {
+		fail(c, http.StatusBadRequest, 1400, err.Error())
+		return
+	}
+	res, err := resolveRefWith(liveRefSource{}, userSub, p)
+	if err != nil {
+		fail(c, http.StatusNotFound, 1404, "ref not found (or not published)")
+		return
+	}
+	c.JSON(http.StatusOK, res)
+}

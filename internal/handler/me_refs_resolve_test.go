@@ -1,0 +1,121 @@
+package handler
+
+import "testing"
+
+type fakeRefs struct {
+	ownerSub string
+	tags     []string
+	runSha   string
+	verSha   string
+	chatApp  string
+}
+
+func (f fakeRefs) Repo(u, app string) (string, string, string, bool) {
+	if app == "ghost" {
+		return "", "", "", false
+	}
+	return f.ownerSub + "/" + app, f.ownerSub, "h-" + f.ownerSub, true
+}
+func (f fakeRefs) Tags(string) []string { return f.tags }
+func (f fakeRefs) RunGit(u, a, w, ts string) (string, string, bool) {
+	if ts == "latest" {
+		return f.runSha, "20261212T160841Z", true
+	}
+	return f.runSha, ts, ts == "20261212T160841Z"
+}
+func (f fakeRefs) VersionRunSha(string, string, string) string { return f.verSha }
+func (f fakeRefs) Chat(u, id string) (string, string, bool) {
+	if id == "nochat" {
+		return "", "", false
+	}
+	return f.chatApp, "sess-1", true
+}
+
+func resolve(t *testing.T, f fakeRefs, user, ref string) *resolvedRef {
+	t.Helper()
+	p, err := parseRef(ref)
+	if err != nil {
+		t.Fatalf("parse %q: %v", ref, err)
+	}
+	r, err := resolveRefWith(f, user, p)
+	if err != nil {
+		return nil
+	}
+	return r
+}
+
+func TestParseRefForms(t *testing.T) {
+	cases := map[string]string{
+		"demo":                                   "app:demo",
+		"app:demo":                               "app:demo",
+		"demo:screen":                            "workflow:demo/screen",
+		"demo/screen":                            "workflow:demo/screen",
+		"workflow:demo/screen":                   "workflow:demo/screen",
+		"scheduled:demo:screen:20261212T160841Z": "run:demo/screen@20261212T160841Z",
+		"run:demo/screen@latest":                 "run:demo/screen@latest",
+		"study:demo/exp1":                        "experiment:demo/exp1",
+		"experiment:demo/exp1#v2":                "experiment:demo/exp1#v2",
+		"chat:abc_1":                             "chat:abc_1",
+	}
+	for in, want := range cases {
+		p, err := parseRef(in)
+		if err != nil || p.canonical() != want {
+			t.Errorf("%q -> %q,%v want %q", in, p.canonical(), err, want)
+		}
+	}
+	for _, bad := range []string{"", "run:demo/screen@yesterday", "Bad Slug", "chat:a b", "experiment:demo/x#"} {
+		if _, err := parseRef(bad); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+func TestResolveOwner(t *testing.T) {
+	f := fakeRefs{ownerSub: "u1", runSha: "a1", verSha: "b2", chatApp: "demo"}
+	r := resolve(t, f, "u1", "workflow:demo/screen")
+	if r == nil || !r.IsOwner || r.Checkout != (refCheckout{"branch", "main"}) || r.Path != "workflows/screen.yaml" ||
+		r.CloneURL != "https://xp.io/h-u1/demo.git" {
+		t.Fatalf("workflow = %+v", r)
+	}
+	r = resolve(t, f, "u1", "run:demo/screen@20261212T160841Z")
+	if r.Checkout != (refCheckout{"sha", "a1"}) || r.StudioURL != "https://lum.id/studio/apps/demo/w/screen/r/20261212T160841Z" {
+		t.Fatalf("run = %+v", r)
+	}
+	if r = resolve(t, f, "u1", "run:demo/screen@20200101T000000Z"); r != nil {
+		t.Fatal("unknown run resolved")
+	}
+	r = resolve(t, f, "u1", "experiment:demo/e#v2")
+	if r.Checkout.Value != "b2" || r.Path != "experiments/e.yaml" {
+		t.Fatalf("version = %+v", r)
+	}
+	f.verSha = ""
+	if r = resolve(t, f, "u1", "experiment:demo/e#v2"); r.Checkout != (refCheckout{"branch", "main"}) {
+		t.Fatalf("never-ran version = %+v", r)
+	}
+	r = resolve(t, f, "u1", "chat:t1")
+	if r.Checkout != (refCheckout{"branch", "cc/t1"}) || r.SessionID == nil || *r.SessionID != "sess-1" {
+		t.Fatalf("chat = %+v", r)
+	}
+	if resolve(t, f, "u1", "app:ghost") != nil || resolve(t, f, "u1", "chat:nochat") != nil {
+		t.Fatal("missing app/chat resolved")
+	}
+}
+
+func TestResolveNonOwnerSeesPublishedOnly(t *testing.T) {
+	f := fakeRefs{ownerSub: "other", tags: []string{"v1.2.0", "v1.10.0", "v1.9.9", "junk"}, runSha: "a1", chatApp: "demo"}
+	r := resolve(t, f, "me", "workflow:demo/screen")
+	if r.IsOwner || r.Checkout != (refCheckout{"sha", "v1.10.0"}) {
+		t.Fatalf("non-owner workflow = %+v", r)
+	}
+	r = resolve(t, f, "me", "run:demo/screen@20261212T160841Z")
+	if r.Checkout.Value != "v1.10.0" {
+		t.Fatalf("non-owner run leaked a private sha: %+v", r)
+	}
+	if resolve(t, f, "me", "chat:t1") != nil {
+		t.Fatal("non-owner resolved a chat branch")
+	}
+	f.tags = nil
+	if resolve(t, f, "me", "app:demo") != nil {
+		t.Fatal("unpublished app visible to non-owner")
+	}
+}

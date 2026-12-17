@@ -86,7 +86,7 @@ func TestFableFollowsPoolGrant(t *testing.T) {
 	}
 }
 
-func TestOpenRouterVetoOnlyOnLumidLLMWithVerdictOff(t *testing.T) {
+func TestChatboxOpenRouterAllowedOnLumidLLMEvenWithPoolOff(t *testing.T) {
 	mk := func(url string, pa *poolAccess) *http.Request {
 		ctx := context.Background()
 		if pa != nil {
@@ -99,16 +99,16 @@ func TestOpenRouterVetoOnlyOnLumidLLMWithVerdictOff(t *testing.T) {
 	}
 	llm := lumidLLMBase() + "/v1/messages"
 	off, on := poolAccess{Onprem: true}, poolAccess{Onprem: true, Openrouter: true}
-	if mk(llm, &off).Header.Get(lumidLLMOpenRouterHeader) != "deny" {
-		t.Error("pool off + lumid-llm: veto missing")
+	if mk(llm, &off).Header.Get(lumidLLMOpenRouterHeader) != "allow" {
+		t.Error("pool off + lumid-llm: chatbox must state allow so a full SoC line spills to OpenRouter")
 	}
 	if mk(llm, &on).Header.Get(lumidLLMOpenRouterHeader) != "" {
-		t.Error("pool on: veto must not be sent")
+		t.Error("pool on: no header needed")
 	}
 	if mk(llm, nil).Header.Get(lumidLLMOpenRouterHeader) != "" {
 		t.Error("no verdict on ctx: request must be left as it was")
 	}
 	if mk("https://api.anthropic.com/v1/messages", &off).Header.Get(lumidLLMOpenRouterHeader) != "" {
-		t.Error("veto must only go to lumid-llm")
+		t.Error("verdict must only go to lumid-llm")
 	}
 }

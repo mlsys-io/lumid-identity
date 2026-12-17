@@ -271,6 +271,10 @@ func Register(r *gin.Engine) {
 			// (me_compute_summary.go). Read server-side as an operator
 			// principal because the merged fleet read is admin-gated.
 			me.GET("/compute", MeCompute)
+			// lum.id/code for every signed-in user — redacted (me_code_public.go).
+			me.GET("/code/quota", MeCodeQuota)
+			me.GET("/code/model-usage", MeCodeModelUsage)
+			me.GET("/code/token-totals", MeCodeTokenTotals)
 			// Job status for the workflow canvas. The browser cannot reach
 			// Lumilake directly — /ll/<site>/ wants a PAT, the SPA carries a
 			// session, and session-bearer rejects PATs — so the hop is here.

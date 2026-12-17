@@ -912,10 +912,26 @@ func fillFromSnap(res *quotaResult, snap *models.ClaudeQuotaSnapshot) {
 
 // GET /api/v1/admin/claude-quota  (RequireSuperAdmin)
 func AdminClaudeQuota(c *gin.Context) {
-	var rows []models.ClaudeQuotaToken
-	if err := common.DB.Order("updated_at DESC").Find(&rows).Error; err != nil {
+	results, err := collectClaudeQuota()
+	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "query tokens: "+err.Error())
 		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"ret_code": 0, "message": "ok",
+		"data": gin.H{
+			"accounts": results,
+			"count":    len(results),
+		},
+	})
+}
+
+// collectClaudeQuota is the body of AdminClaudeQuota, shared with the redacted
+// read-only view every signed-in user gets (me_code_public.go).
+func collectClaudeQuota() ([]quotaResult, error) {
+	var rows []models.ClaudeQuotaToken
+	if err := common.DB.Order("updated_at DESC").Find(&rows).Error; err != nil {
+		return nil, err
 	}
 
 	results := make([]quotaResult, len(rows))
@@ -990,14 +1006,7 @@ func AdminClaudeQuota(c *gin.Context) {
 		}(i, row)
 	}
 	wg.Wait()
-
-	c.JSON(http.StatusOK, gin.H{
-		"ret_code": 0, "message": "ok",
-		"data": gin.H{
-			"accounts": results,
-			"count":    len(rows),
-		},
-	})
+	return results, nil
 }
 
 // claudeTokenReAddColumns is the ON DUPLICATE KEY UPDATE set a re-add writes.

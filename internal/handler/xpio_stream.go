@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -18,6 +20,15 @@ import (
 )
 
 const xpioHeadPollEvery = 60 * time.Second
+
+// xpioHeadPollInterval is the fallback poll period: 60 s, or XPIO_HEAD_POLL_SEC
+// (1..3600) so an integration run can exercise the fallback in seconds.
+func xpioHeadPollInterval() time.Duration {
+	if n, err := strconv.Atoi(os.Getenv("XPIO_HEAD_POLL_SEC")); err == nil && n >= 1 && n <= 3600 {
+		return time.Duration(n) * time.Second
+	}
+	return xpioHeadPollEvery
+}
 
 // syncStateOfIntent maps a sync_install intent status to the wire state.
 func syncStateOfIntent(status string) string {
@@ -175,7 +186,7 @@ func startAppGit(ctx context.Context, userSub string) <-chan xpioBusMsg {
 		return bus
 	}
 	direct := make(chan xpioBusMsg, 8)
-	go runHeadPoll(ctx, liveHeadPoll{}, userSub, xpioHeadPollEvery, func(ev xpioEvent) {
+	go runHeadPoll(ctx, liveHeadPoll{}, userSub, xpioHeadPollInterval(), func(ev xpioEvent) {
 		if _, _, err := processXpioEvent(liveXpioDeps{}, ev); err != nil {
 			return
 		}

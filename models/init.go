@@ -64,6 +64,8 @@ var AllTables = []interface{}{
 	&ClaudeFingerprintObservation{},
 	&ClaudeFieldPresenting{},
 	&MeChat{},
+	&XpioEvent{},
+	&XpioAppHead{},
 	&MeDraft{},
 	&MePersona{},
 	&ClaudePool{},

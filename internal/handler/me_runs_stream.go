@@ -52,10 +52,19 @@ func MeRunsStream(c *gin.Context) {
 	heartbeat := time.NewTicker(20 * time.Second)
 	defer heartbeat.Stop()
 
+	// app_git: pushes to the caller's apps (Redis) + the 60 s head-poll fallback.
+	appGitCh := startAppGit(c.Request.Context(), userID)
+
 	for {
 		select {
 		case <-c.Request.Context().Done():
 			return
+		case m, ok := <-appGitCh:
+			if !ok {
+				appGitCh = nil // subscription ended; keep the run stream alive
+				continue
+			}
+			writeAppGit(c, userID, m)
 		case <-heartbeat.C:
 			// Keep proxies happy.
 			fmt.Fprintf(c.Writer, ": heartbeat %s\n\n", time.Now().UTC().Format(time.RFC3339))

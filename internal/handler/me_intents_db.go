@@ -42,6 +42,7 @@ var actionsNeedingBearer = map[string]bool{
 	"publish_app":    true,
 	"subscribe_bank": true,
 	"add_skill":      true,
+	"sync_install":   true, // clones main or the published tag of the installed repo
 	"run_loop":       true, // cycle's auto_publish pushes to the user's xpcloud repo
 }
 

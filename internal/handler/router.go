@@ -727,6 +727,8 @@ func Register(r *gin.Engine) {
 			// The scheduler daemon mints each TENANT cycle a per-run refresh
 			// credential (run_credential.go) so the cycle never holds this secret.
 			internal.POST("/run-credential", InternalRunCredentialMint)
+			// xpcloud git events (CLAUDE-CODE.md section 8).
+			internal.POST("/xpio/events", InternalXpioEvent)
 			// The lum.id/data hub reports its job line; the answer carries the
 			// line's supply and Services-page cancels (warehouse_line.go).
 			internal.POST("/warehouse-line", InternalWarehouseLine)

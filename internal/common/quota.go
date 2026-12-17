@@ -1121,11 +1121,34 @@ type poolSumRow struct {
 type poolSumEntry struct {
 	done chan struct{}
 	at   time.Time
+	dur  time.Duration // how long compute() took
 	row  poolSumRow
 	err  error
 }
 
-const poolSumTTL = 5 * time.Second
+const (
+	poolSumTTL = 5 * time.Second
+	// A fixed 5 s TTL is shorter than the sum itself for a heavy user (97k rows
+	// in 7 d took ~7 s on a 128 MB buffer pool), so that user's query ran back
+	// to back and pinned ~1 core of mysql-identity. The TTL therefore scales
+	// with the measured cost: poolSumTTLCostFactor x the last compute time, so a
+	// key never occupies more than ~1/factor of a DB thread. Cheap sums keep the
+	// 5 s floor; staleness is capped at poolSumTTLMax.
+	poolSumTTLCostFactor = 10
+	poolSumTTLMax        = 60 * time.Second
+)
+
+// poolSumTTLFor is how long a finished entry may be served.
+func poolSumTTLFor(dur time.Duration) time.Duration {
+	ttl := poolSumTTL
+	if scaled := dur * poolSumTTLCostFactor; scaled > ttl {
+		ttl = scaled
+	}
+	if ttl > poolSumTTLMax {
+		ttl = poolSumTTLMax
+	}
+	return ttl
+}
 
 var (
 	poolSumMu sync.Mutex
@@ -1137,7 +1160,7 @@ func cachedPoolSum(key string, compute func() (poolSumRow, error)) (poolSumRow, 
 	if e, ok := poolSums[key]; ok {
 		select {
 		case <-e.done:
-			if e.err == nil && time.Since(e.at) < poolSumTTL {
+			if e.err == nil && time.Since(e.at) < poolSumTTLFor(e.dur) {
 				poolSumMu.Unlock()
 				return e.row, nil
 			}
@@ -1153,7 +1176,7 @@ func cachedPoolSum(key string, compute func() (poolSumRow, error)) (poolSumRow, 
 		for k, old := range poolSums {
 			select {
 			case <-old.done:
-				if time.Since(old.at) >= poolSumTTL {
+				if time.Since(old.at) >= poolSumTTLFor(old.dur) {
 					delete(poolSums, k)
 				}
 			default:
@@ -1162,8 +1185,10 @@ func cachedPoolSum(key string, compute func() (poolSumRow, error)) (poolSumRow, 
 	}
 	poolSumMu.Unlock()
 
+	start := time.Now()
 	e.row, e.err = compute()
 	e.at = time.Now()
+	e.dur = e.at.Sub(start)
 	close(e.done)
 	if e.err != nil {
 		poolSumMu.Lock()

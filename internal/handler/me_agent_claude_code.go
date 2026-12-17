@@ -316,6 +316,17 @@ func InterruptClaudeTurn(ctx context.Context, turnID, userID string) error {
 // Fail toward the RESTRICTIVE-looking answer being explicit: a typo'd "Plan"
 // silently runs an ordinary, fully-privileged turn, which is why the response
 // header is read back below instead of trusting that this was honoured.
+func chatToolProfile() string {
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("CHAT_TOOL_PROFILE"))); v {
+	case "", "core":
+		return "core"
+	case "safe", "all":
+		return v
+	default: // "off" or anything unrecognised: let the sandbox pick its default
+		return ""
+	}
+}
+
 func planOnly(mode string) string {
 	if mode == "plan" {
 		return "plan"
@@ -363,7 +374,7 @@ func streamClaudeCodeViaProxy(
 		recordClaudeSession(userID, newSessionID)
 	}
 	tm.mark("session_record")
-	body, _ := json.Marshal(map[string]any{
+	reqBody := map[string]any{
 		"messages":        proxyMessages(messages),
 		"model":           model,
 		"system":          systemPrompt,
@@ -376,7 +387,15 @@ func streamClaudeCodeViaProxy(
 		"cluster_id":      scope.ClusterID,
 		"data_app":        scope.DataApp,
 		"permission_mode": planOnly(permissionMode),
-	})
+	}
+	// Default MCP tool set for a chat turn: a small core (~2.6k tokens instead
+	// of ~11k) with lumid_more_tools to widen it. Older sandbox images ignore
+	// the field (they run the full safe set), so rollout order does not matter.
+	// CHAT_TOOL_PROFILE=safe|all overrides it; "off" omits the field entirely.
+	if tp := chatToolProfile(); tp != "" {
+		reqBody["tool_profile"] = tp
+	}
+	body, _ := json.Marshal(reqBody)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		claudeSandboxURL()+"/claude/stream", bytes.NewReader(body))

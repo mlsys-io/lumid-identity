@@ -653,6 +653,12 @@ var capabilityScopes = map[string]bool{
 	// Code requests through the pooled org accounts; it confers no platform
 	// access here.
 	"claude:proxy": true,
+	// Claude Code integration (docs/architecture/CLAUDE-CODE.md section 9).
+	// `mcp` authorizes lum.id/mcp/ and claude-proxy's non-model routes
+	// (/xp /fm /ll /data); `xp:git` authorizes xp.io smart-HTTP git (private
+	// reads and push). Both are opaque tags here: no platform access.
+	"mcp":    true,
+	"xp:git": true,
 	// Lumilake jobs — authorizes submitting and reading HALO-optimised jobs on
 	// the Lumilake control planes (cloud, home, office; per-site via /ll/<site>/).
 	//
@@ -786,6 +792,10 @@ type capabilityInfo struct {
 var capabilityCatalog = []capabilityInfo{
 	{"claude:proxy", "Claude proxy",
 		"Route Claude Code through the org account pool at lum.id/claude."},
+	{"mcp", "Lumid MCP",
+		"Use lum.id/mcp/ (Studio and sandbox tools) and the non-model routes of the Claude proxy from Claude Code. No model access."},
+	{"xp:git", "xp.io git",
+		"Read and push your apps' git repos on xp.io, including private ones."},
 	{"lqt:strategy", "LQT strategy deploy",
 		"Submit and deploy your own LQT strategies (the strategy.deploy mailbox topic). Confers no admin and no real-trade — live trading is gated separately."},
 	{"lqt:universe:refresh", "LQT universe refresh",

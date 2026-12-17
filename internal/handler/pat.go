@@ -52,6 +52,32 @@ type patMintReq struct {
 	Name    string   `json:"name"`
 	Scopes  []string `json:"scopes"`
 	TTLDays int      `json:"ttl_days"` // 0 = no expiry
+	// Preset names a server-side token recipe. "claude_code" mints mcp + xp:git
+	// with a 90-day expiry and source=claude_code; Name stays the user's label.
+	Preset string `json:"preset,omitempty"`
+}
+
+const (
+	patPresetClaudeCode  = "claude_code"
+	claudeCodePATSource  = "claude_code"
+	claudeCodePATTTLDays = 90
+)
+
+// applyPATPreset expands req.Preset into scopes/TTL and returns the token
+// source. An unknown preset is an error; no preset returns "native".
+func applyPATPreset(req *patMintReq) (string, error) {
+	switch req.Preset {
+	case "":
+		return "native", nil
+	case patPresetClaudeCode:
+		req.Scopes = []string{"mcp", "xp:git"}
+		req.TTLDays = claudeCodePATTTLDays
+		if strings.TrimSpace(req.Name) == "" {
+			req.Name = "Claude Code " + time.Now().Format("2006-01-02")
+		}
+		return claudeCodePATSource, nil
+	}
+	return "", fmt.Errorf("unknown preset %q", req.Preset)
 }
 
 type patMintResp struct {
@@ -228,6 +254,11 @@ func PATMintHandler(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1001, "invalid body")
 		return
 	}
+	source, perr := applyPATPreset(&req)
+	if perr != nil {
+		fail(c, http.StatusBadRequest, 1001, perr.Error())
+		return
+	}
 	if len(req.Scopes) == 0 {
 		fail(c, http.StatusBadRequest, 1001, "scopes required")
 		return
@@ -278,7 +309,7 @@ func PATMintHandler(c *gin.Context) {
 		t := time.Now().AddDate(0, 0, req.TTLDays)
 		expAt = &t
 	}
-	cleartext, row, err := mintPATForUser(userID, req.Name, req.Scopes, expAt, "native")
+	cleartext, row, err := mintPATForUser(userID, req.Name, req.Scopes, expAt, source)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, err.Error())
 		return

@@ -325,7 +325,7 @@ func MeAgentChatStream(c *gin.Context) {
 	// this path. The system prompt IS used (passed as context).
 	if isClaudeCodeProvider(provider) {
 		basePrompt, _, _ := resolvePromptAndTools(userID, role, body, false)
-		systemPrompt := basePrompt + modeSystemSuffix(body.Mode) + stagedNote
+		systemPrompt := basePrompt + modeSystemSuffixFor(body.Mode, true) + stagedNote
 		tm.mark("prompt")
 		// Liveness before the first upstream byte: the PAT mint (argon2id)
 		// + a sandbox cold-start precede any NDJSON.

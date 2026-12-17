@@ -5,6 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"lumid_identity/internal/common"
 )
 
 func TestMemoCacheVersionTTLAndOneBuild(t *testing.T) {
@@ -61,6 +63,10 @@ func TestMemoCacheVersionTTLAndOneBuild(t *testing.T) {
 }
 
 func TestWorkflowsVersionWithoutDatabaseMeansNoCache(t *testing.T) {
+	// other tests leave a database in common.DB: this one must not depend on test order
+	prev := common.DB
+	common.DB = nil
+	defer func() { common.DB = prev }()
 	if _, ok := workflowsVersion("u"); ok {
 		t.Fatal("no database must mean no cache")
 	}

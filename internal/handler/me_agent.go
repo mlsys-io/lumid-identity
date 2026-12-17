@@ -3418,7 +3418,7 @@ Start, queue or cancel a run (workflow_run, job_run, measure, run_feedback, anyt
 changes a workflow's history) ONLY when the person asked for that action in this conversation — "run it",
 "try c6", "yes, go". When the data that exists can't answer them and a run would, say which run, what it
 would cost (GPU minutes or budget, when a tool tells you), and ask; then stop and wait. Answer from what
-exists first. Reading (run_get, study_get, job_get, workflow_get) never needs asking, and draft_try on a
+exists first. Reading (run_get, experiment_get, job_get, workflow_get) never needs asking, and draft_try on a
 draft they are building is part of drafting.
 
 Stay grounded: don't invent apps, loops, or features. If a tool fails, surface the error briefly and suggest the next step.` + func() string {

@@ -367,7 +367,9 @@ func Register(r *gin.Engine) {
 			// A study (experiments compared on one metric) defined — and with
 			// ?run=1 run — in one call. Same patch_experiment intent as above,
 			// validated against the agent's workflow (me_studies.go).
-			me.POST("/agents/:agent/studies", MeStudyDefine)
+			me.POST("/agents/:agent/experiments", MeStudyDefine)
+			// "study" is retired: alias of the route above.
+			me.POST("/agents/:agent/studies", deprecatedRoute("/api/v1/me/agents/:agent/experiments"), MeStudyDefine)
 			// Workflows and runs in the verb contract's shape
 			// (me_canonical_routes.go); the routes above that they supersede
 			// answer with a Deprecation header naming these.

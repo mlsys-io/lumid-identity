@@ -50,12 +50,15 @@ type studyBody struct {
 	DatasetID   string            `json:"dataset_id,omitempty"`
 	Cases       []string          `json:"cases,omitempty"`
 	Experiments []studyExperiment `json:"experiments"`
-	MinSamples  *int              `json:"min_samples,omitempty"`
-	Criteria    string            `json:"success_criteria,omitempty"`
-	Baseline    map[string]any    `json:"baseline,omitempty"`
-	Run         bool              `json:"run,omitempty"`
-	Samples     int               `json:"samples,omitempty"`
-	Args        map[string]any    `json:"args,omitempty"`
+	// Versions is the contract name for Experiments (CLAUDE-CODE.md section 2:
+	// a version is one configured variant of an experiment).
+	Versions   []studyExperiment `json:"versions,omitempty"`
+	MinSamples *int              `json:"min_samples,omitempty"`
+	Criteria   string            `json:"success_criteria,omitempty"`
+	Baseline   map[string]any    `json:"baseline,omitempty"`
+	Run        bool              `json:"run,omitempty"`
+	Samples    int               `json:"samples,omitempty"`
+	Args       map[string]any    `json:"args,omitempty"`
 }
 
 // studyWorkflow is what the define-time checks need to know about a loop.
@@ -182,7 +185,8 @@ func metricName(b *studyBody) string {
 	return b.Metric.Name
 }
 
-// MeStudyDefine — POST /me/agents/:agent/studies[?run=1].
+// MeStudyDefine — POST /me/agents/:agent/experiments[?run=1] (alias: /studies,
+// deprecated). The body's `versions` is an alias of `experiments`.
 func MeStudyDefine(c *gin.Context) {
 	userID, authed := currentUserID(c)
 	if !authed {
@@ -198,6 +202,9 @@ func MeStudyDefine(c *gin.Context) {
 	if err := c.ShouldBindJSON(&b); err != nil {
 		fail(c, http.StatusBadRequest, 1400, "invalid body: "+err.Error())
 		return
+	}
+	if len(b.Experiments) == 0 && len(b.Versions) > 0 {
+		b.Experiments = b.Versions
 	}
 	if q := c.Query("run"); q == "1" || q == "true" {
 		b.Run = true
@@ -287,9 +294,9 @@ func MeStudyDefine(c *gin.Context) {
 		status = "defining_and_queuing"
 	}
 	c.JSON(http.StatusAccepted, gin.H{
-		"ret_code": 0, "message": "study queued",
+		"ret_code": 0, "message": "experiment queued",
 		"data": gin.H{
-			"intent_id": id, "agent": agent, "study": b.ID, "workflow": b.Workflow,
+			"intent_id": id, "agent": agent, "experiment": b.ID, "study": b.ID, "workflow": b.Workflow,
 			"status": status, "experiments": experiments, "warnings": warnings,
 		},
 	})

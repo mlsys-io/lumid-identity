@@ -23,11 +23,14 @@ package handler
 // legacy apps take no risk from this.
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,15 +42,78 @@ var specV2SafeInput = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // it is safe to use wherever a spec MIGHT be read. Never use it where the raw
 // bytes matter (the config editor, base_sha checks, text patches).
 func readSpecAware(path string) ([]byte, error) {
+	switch filepath.Base(path) {
+	case SpecDotfile, "xpcloud.yaml":
+		return readSpecNormalisedCached(path)
+	}
+	return os.ReadFile(path)
+}
+
+// A big spec (Serving Lab: 522 KB) was read and normalised (parse, rewrite, marshal) by every one of the ~10 readers
+// a request calls — /me/workflows, /me/apps, the queue and config views — each again on its own, ~0.5 s per app per
+// request on a fast machine and seconds on a loaded node (2026-12-17, "serving lab app load slow"). The normalised
+// bytes are kept per file (path, mtime, size); the short TTL covers the notes files the normaliser reads beside it.
+// Callers get their own copy, so none can change another's.
+const specNormTTL = 15 * time.Second
+const specCacheMaxBytes = 8 << 20 // a pathological spec is not worth keeping
+
+var specLoadLocks sync.Map // key -> *sync.Mutex
+
+// lockSpecLoad serialises the (re)build of one cached spec read and returns its unlock.
+func lockSpecLoad(key string) func() {
+	mu, _ := specLoadLocks.LoadOrStore(key, &sync.Mutex{})
+	m := mu.(*sync.Mutex)
+	m.Lock()
+	return m.Unlock
+}
+
+type specNormKept struct {
+	mod  time.Time
+	size int64
+	at   time.Time
+	out  []byte
+}
+
+var (
+	specNormMu    sync.Mutex
+	specNormCache = map[string]specNormKept{}
+)
+
+func readSpecNormalisedCached(path string) ([]byte, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	fresh := func() ([]byte, bool) {
+		specNormMu.Lock()
+		k, hit := specNormCache[path]
+		specNormMu.Unlock()
+		if hit && k.mod.Equal(st.ModTime()) && k.size == st.Size() && time.Since(k.at) < specNormTTL {
+			return append([]byte(nil), k.out...), true
+		}
+		return nil, false
+	}
+	if out, ok := fresh(); ok {
+		return out, nil
+	}
+	defer lockSpecLoad("norm:" + path)() // one normalise per file; parallel callers wait for it
+	if out, ok := fresh(); ok {
+		return out, nil
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return b, err
 	}
-	switch filepath.Base(path) {
-	case SpecDotfile, "xpcloud.yaml":
-		return normalizeSpecBytes(b, filepath.Dir(path)), nil
+	out := normalizeSpecBytes(b, filepath.Dir(path))
+	if len(out) <= specCacheMaxBytes {
+		specNormMu.Lock()
+		if len(specNormCache) >= 128 { // bounded: one entry per app file
+			specNormCache = map[string]specNormKept{}
+		}
+		specNormCache[path] = specNormKept{mod: st.ModTime(), size: st.Size(), at: time.Now(), out: out}
+		specNormMu.Unlock()
 	}
-	return b, nil
+	return append([]byte(nil), out...), nil
 }
 
 func isV2Workflow(w map[string]any) bool {
@@ -137,6 +203,39 @@ func specNeedsV2(doc map[string]any) bool {
 // normalizeSpecBytes translates v2 keys; appDir (may be "") lets `notes:` be
 // read into the loop description. On any failure it returns b unchanged.
 func normalizeSpecBytes(b []byte, appDir string) []byte {
+	// With no appDir it is a pure function of the bytes, and the …Bytes readers each call it again on bytes
+	// readSpecAware already normalised: keep the result of a large input by its hash (a small one parses in
+	// microseconds). The returned slice is shared and read-only — every caller only unmarshals it.
+	if appDir == "" && len(b) >= normCacheMinBytes {
+		key := sha256.Sum256(b)
+		normHashMu.Lock()
+		out, hit := normHashCache[key]
+		normHashMu.Unlock()
+		if hit {
+			return out
+		}
+		out = normalizeSpecBytesUncached(b, appDir)
+		if len(out) <= specCacheMaxBytes {
+			normHashMu.Lock()
+			if len(normHashCache) >= 32 {
+				normHashCache = map[[32]byte][]byte{}
+			}
+			normHashCache[key] = out
+			normHashMu.Unlock()
+		}
+		return out
+	}
+	return normalizeSpecBytesUncached(b, appDir)
+}
+
+const normCacheMinBytes = 16 << 10
+
+var (
+	normHashMu    sync.Mutex
+	normHashCache = map[[32]byte][]byte{}
+)
+
+func normalizeSpecBytesUncached(b []byte, appDir string) []byte {
 	var doc map[string]any
 	if err := yaml.Unmarshal(b, &doc); err != nil || doc == nil {
 		return b

@@ -142,11 +142,23 @@ func readExpManifestCached(specPath string) expManifest {
 	if err != nil {
 		return expManifest{}
 	}
-	expManifestMu.Lock()
-	k, hit := expManifestCache[specPath]
-	expManifestMu.Unlock()
-	if hit && k.mod.Equal(st.ModTime()) && k.size == st.Size() && time.Since(k.at) < expManifestTTL {
-		return copyExpManifest(k.m)
+	fresh := func() (expManifest, bool) {
+		expManifestMu.Lock()
+		k, hit := expManifestCache[specPath]
+		expManifestMu.Unlock()
+		if hit && k.mod.Equal(st.ModTime()) && k.size == st.Size() && time.Since(k.at) < expManifestTTL {
+			return copyExpManifest(k.m), true
+		}
+		return expManifest{}, false
+	}
+	if m, ok := fresh(); ok {
+		return m
+	}
+	// One parse, the rest wait for it: when the TTL lapsed every parallel read of a page missed at once and each
+	// parsed the spec itself (15 at a time on a 2-CPU node: ~1-3 s each; 2026-12-17, warm Serving Lab reloads).
+	defer lockSpecLoad("manifest:" + specPath)()
+	if m, ok := fresh(); ok {
+		return m
 	}
 	b, err := readSpecAware(specPath)
 	if err != nil {

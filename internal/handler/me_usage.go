@@ -756,6 +756,19 @@ func MeUsage(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid app name")
 		return
 	}
+	// The same answer for a few seconds: a poll, two tabs, and the page's own several reads all ask for it, and it
+	// joins and scans every measurement of the app (Serving Lab: 18k rows, ~3 s a call on a CPU-capped pod).
+	// Budget ENFORCEMENT does not read this; it calls usageSpent itself.
+	cacheKey := sub + "\x00" + app + "\x00" + c.Query("since")
+	if v, hit := usageCache.get(cacheKey, ""); hit {
+		c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "", "data": v})
+		return
+	}
+	defer usageCache.lock(cacheKey)()
+	if v, hit := usageCache.get(cacheKey, ""); hit {
+		c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "", "data": v})
+		return
+	}
 	sb := appBudgets(sub, app)
 	since := sb.App.since(time.Now())
 	if raw := c.Query("since"); raw != "" {
@@ -818,8 +831,14 @@ func MeUsage(c *gin.Context) {
 		}
 	}
 	out["estimates"] = ests
+	usageCache.put(cacheKey, "", out)
 	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "", "data": out})
 }
+
+// usageCache: MeUsage's answer per (user, app, since) for usageCacheTTL.
+const usageCacheTTL = 8 * time.Second
+
+var usageCache = newMemoCache(usageCacheTTL, 512)
 
 // MeUsageRates: the platform's per-device rates (notional).
 func MeUsageRates(c *gin.Context) {

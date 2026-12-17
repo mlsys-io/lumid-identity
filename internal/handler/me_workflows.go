@@ -557,7 +557,7 @@ func MeWorkflows(c *gin.Context) {
 	// 1. Scheduled — the caller's tenant tree + operator-shared xpio loops.
 	if kindFilter == "" || kindFilter == "scheduled" {
 		wg.Add(1)
-		go func() { defer wg.Done(); sched = scheduledWorkflows(userID) }()
+		go func() { defer wg.Done(); sched = scheduledWorkflowsCached(userID) }()
 	}
 	// 2. Visual — n8n. Soft-fail on unauthenticated (W1 norm); empty until the
 	//    user signs into n8n directly.

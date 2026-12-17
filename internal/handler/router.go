@@ -479,6 +479,8 @@ func Register(r *gin.Engine) {
 			// to render text deltas + tool-call events as they arrive,
 			// instead of waiting 5-10s for a synchronous reply.
 			me.POST("/agent/chat/stream", MeAgentChatStream)
+			// Composer focus: best-effort resume of a paused sandbox (always 204).
+			me.POST("/agent/chat/prewarm", MeAgentChatPrewarm)
 			// Tool approval — unblocks a destructive tool pending user consent.
 			me.POST("/agent/chat/tool-approve", MeAgentToolApprove)
 			// Studio surface interactions (closed vocabulary, no payload

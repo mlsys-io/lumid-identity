@@ -155,9 +155,9 @@ func TestServiceLineQuotaThenFirstComeFirstServed(t *testing.T) {
 	if bt == nil || bt["capacity"] != float64(2) || bt["can_manage"] != false || you["daily_quota"] != float64(3) {
 		t.Fatalf("list = %v", bt)
 	}
-	// Fleet, Data Warehouse, LLM (their own systems, no line), the two Fleet
+	// Fleet, Data Warehouse, LLM (their own systems, no line), the Fleet
 	// GPU lines (fleet_line.go) and the two GPU sandbox lines (sandbox_line.go),
-	// which carry their supply.
+	// which carry their supply; plus the amd site's fleet and sandbox lines.
 	plat, _ := list["platform"].([]any)
 	lined := 0
 	for _, x := range plat {
@@ -165,7 +165,7 @@ func TestServiceLineQuotaThenFirstComeFirstServed(t *testing.T) {
 			lined++
 		}
 	}
-	if len(plat) != 8 || lined != 5 {
+	if len(plat) != 10 || lined != 7 {
 		t.Errorf("platform services = %v", plat)
 	}
 	_ = aSub

@@ -183,6 +183,7 @@ func MeCyclesList(c *gin.Context) {
 	rows = mergeCycleRows(rows, cycleRowsFromDB(userID, appFilter, loopFilter))
 	// Runs pressed but not yet finished: the store has them only at the end.
 	rows = append(rows, inFlightCycleRows(userID, appFilter, loopFilter, rows, time.Now())...)
+	rows = filterCyclesOfStudy(rows, c.Query("study"), c.Query("branches"))
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Ts != rows[j].Ts {
 			return rows[i].Ts > rows[j].Ts
@@ -666,4 +667,32 @@ func cyclesLimit(raw string) int {
 		return 1000
 	}
 	return n
+}
+
+// filterCyclesOfStudy keeps one experiment's runs (?study=<id>&branches=a,b,c): a run whose args.study is that id,
+// or one that names no study and whose branch label is one of the experiment's versions. It runs before the limit,
+// so an experiment whose runs sit behind a thousand newer ones of the same workflow is still found.
+func filterCyclesOfStudy(rows []cycleListItem, study, branches string) []cycleListItem {
+	if study == "" {
+		return rows
+	}
+	ids := map[string]bool{}
+	for _, b := range strings.Split(branches, ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			ids[b] = true
+		}
+	}
+	out := rows[:0:0]
+	for _, r := range rows {
+		if s, _ := r.Args["study"].(string); s != "" {
+			if s == study {
+				out = append(out, r)
+			}
+			continue
+		}
+		if r.BranchLabel != "" && ids[r.BranchLabel] {
+			out = append(out, r)
+		}
+	}
+	return out
 }

@@ -339,6 +339,7 @@ func streamClaudeCodeViaProxy(
 	if model == "" {
 		model = "sonnet"
 	}
+	tm := chatTimerFrom(ctx) // nil off the stream path; methods are nil-safe
 	// Session continuity: resume the prior claude CLI session when the
 	// client passes one back. Only sessions THIS user was previously
 	// issued (recorded by recordClaudeSession below) are honored —
@@ -347,10 +348,13 @@ func streamClaudeCodeViaProxy(
 	if sessionID != "" && !userOwnsClaudeSession(userID, sessionID) {
 		sessionID = ""
 	}
+	tm.mark("session_check")
 	pat, err := claudeSandboxPAT(userID)
 	if err != nil {
+		tm.report("sandbox_pat_error")
 		return fmt.Errorf("sandbox credential mint failed: %w", err)
 	}
+	tm.mark("sandbox_pat")
 	// Pre-assign the session UUID on a fresh run so the id is known BEFORE the
 	// stream starts, instead of being scraped out of system/init.
 	newSessionID := ""
@@ -358,6 +362,7 @@ func streamClaudeCodeViaProxy(
 		newSessionID = uuid.NewString()
 		recordClaudeSession(userID, newSessionID)
 	}
+	tm.mark("session_record")
 	body, _ := json.Marshal(map[string]any{
 		"messages":        proxyMessages(messages),
 		"model":           model,
@@ -408,12 +413,16 @@ func streamClaudeCodeViaProxy(
 
 	// No client-level timeout — the stream runs until claude finishes
 	// (the sandbox enforces its own per-session hard timeout).
+	tm.mark("encode")
 	resp, err := http.DefaultClient.Do(req)
 	close(headersDone)
 	<-pingerDone
+	tm.mark("sandbox_hdr")
 	if err != nil {
+		tm.report("sandbox_unreachable")
 		return fmt.Errorf("claude sandbox unreachable at %s: %w", claudeSandboxURL(), err)
 	}
+	tm.report(fmt.Sprintf("sandbox_%d", resp.StatusCode))
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		// Typed so the client can back off and auto-retry instead of

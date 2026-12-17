@@ -14,8 +14,8 @@ type UsageEvent struct {
 	ID           uint64    `gorm:"primaryKey;autoIncrement"            json:"id"`
 	UserSub      string    `gorm:"column:user_sub;size:36;index:idx_usage_user_ts,priority:1;index:idx_usage_kind_ts_user,priority:3;not null" json:"user_sub"`
 	Ts           time.Time `gorm:"column:ts;index:idx_usage_user_ts,priority:2;index:idx_usage_kind_ts_user,priority:2;autoCreateTime" json:"ts"`
-	Kind         string    `gorm:"column:kind;size:32;not null;index:idx_usage_kind_ts_user,priority:1" json:"kind"`     // "chat" | "cycle_llm" | ...
-	Endpoint     string    `gorm:"column:endpoint;size:128"            json:"endpoint"` // "/me/agent/chat" | "<app>.<loop>"
+	Kind         string    `gorm:"column:kind;size:32;not null;index:idx_usage_kind_ts_user,priority:1" json:"kind"` // "chat" | "cycle_llm" | ...
+	Endpoint     string    `gorm:"column:endpoint;size:128"            json:"endpoint"`                              // "/me/agent/chat" | "<app>.<loop>"
 	Model        string    `gorm:"column:model;size:64"                json:"model"`
 	InputTokens  int       `gorm:"column:input_tokens;not null;default:0"  json:"input_tokens"`
 	OutputTokens int       `gorm:"column:output_tokens;not null;default:0" json:"output_tokens"`

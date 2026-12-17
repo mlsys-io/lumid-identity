@@ -14,6 +14,9 @@ import (
 // flight) is applied fresh after, in MeWorkflows.
 const wfCacheTTL = 30 * time.Second
 
+// wfStaleMax: how long an unchanged entry may be answered from while it refreshes behind the request.
+const wfStaleMax = 15 * time.Minute
+
 var wfCache = newMemoCache(wfCacheTTL, 512)
 
 // workflowsVersion is a token for "has anything the rows are built from changed": how many intents the user has (one is
@@ -47,7 +50,12 @@ func scheduledWorkflowsCached(userSub string) []WorkflowRow {
 	if !ok {
 		return scheduledWorkflows(userSub)
 	}
-	if v, hit := wfCache.get(userSub, ver); hit {
+	// Nothing that feeds it changed (same ver) but the entry is past its ttl: answer with it now and rebuild behind
+	// the request. A change moves ver, and that always rebuilds before answering.
+	if v, fresh, ok := wfCache.getAny(userSub, ver, wfStaleMax); ok {
+		if !fresh {
+			wfCache.refresh(userSub, ver, func() any { return scheduledWorkflows(userSub) })
+		}
 		return append([]WorkflowRow(nil), v.([]WorkflowRow)...)
 	}
 	defer wfCache.lock(userSub)() // one rebuild; parallel callers wait for it

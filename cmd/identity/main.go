@@ -117,6 +117,9 @@ func main() {
 	// After InitBlobStore: it reads the usage_events archive.
 	handler.StartTokenLifetimeArchiveBackfill(common.DB)
 
+	// A restarted pod's tenant bundle cache is empty; warm the recent apps in the background.
+	handler.StartTenantCachePrewarm()
+
 	if cfg.App.Mode == "release" {
 		gin.SetMode(gin.ReleaseMode)
 	}

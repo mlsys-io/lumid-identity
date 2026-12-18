@@ -673,6 +673,7 @@ func Register(r *gin.Engine) {
 			me.GET("/runs/stream", MeRunsStream)
 			me.GET("/refs/resolve", MeRefsResolve)
 			me.GET("/apps/:app/git", MeAppGit)
+			me.POST("/apps/:app/git/sync", MeAppGitSync)
 
 			// Fleet — P4. Cross-workflow rollup: per-workflow health +
 			// 30d cost/tokens/learning, plus fleet totals.

@@ -1,6 +1,9 @@
 package handler
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 type fakeRefs struct {
 	ownerSub string
@@ -134,5 +137,20 @@ func TestResolveReportsHeadAndPublishedVersion(t *testing.T) {
 	f = fakeRefs{ownerSub: "other", tags: []string{"v1.0.0"}}
 	if r = resolve(t, f, "me", "app:demo"); r.HeadSha != "" || r.PublishedVersion != "1.0.0" {
 		t.Fatalf("non-owner must not see head: %+v", r)
+	}
+}
+
+func TestResolveAppWithoutRepoIsDistinct(t *testing.T) {
+	p, err := parseRef("experiment:ghost/home_any_two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveRefWith(fakeRefs{ownerSub: "me"}, "me", p); !errors.Is(err, errRefNoRepo) {
+		t.Fatalf("an app with no xp.io repo = %v, want errRefNoRepo", err)
+	}
+	// A run that doesn't exist in a real repo stays a plain not-found.
+	p, _ = parseRef("run:demo/screen@20260101T000000Z")
+	if _, err := resolveRefWith(fakeRefs{ownerSub: "me", runSha: "a1"}, "me", p); !errors.Is(err, errRefNotFound) {
+		t.Fatalf("missing run = %v, want errRefNotFound", err)
 	}
 }

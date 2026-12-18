@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeXpcloud serves a branch list and records DELETEs.
@@ -61,27 +62,65 @@ func TestChatBranchAbsentOrListFailingDeletesNothing(t *testing.T) {
 	}
 }
 
+func TestMissingRepoIsReportedSoTheCallerCanLookItUp(t *testing.T) {
+	fakeXpcloud(t, `{}`, 404)
+	if deleteChatBranchOnXpcloud("o", "nope", "cc/chat-1") {
+		t.Fatal("a 404 for the repo must report false")
+	}
+}
+
 func TestCleanupChatBranchGating(t *testing.T) {
 	var calls []string
 	oldD, oldR := chatBranchDeleter, chatBranchRepoOf
-	chatBranchDeleter = func(o, n, b string) { calls = append(calls, o+"/"+n+" "+b) }
 	defer func() { chatBranchDeleter, chatBranchRepoOf = oldD, oldR }()
+	repoExists := true
+	chatBranchDeleter = func(o, n, b string) bool { calls = append(calls, o+"/"+n+" "+b); return repoExists }
+	lookups := 0
+	chatBranchRepoOf = func(u, a string) (string, string) { lookups++; return u, "other-name" }
 
-	chatBranchRepoOf = func(u, a string) (string, string) { return u, a }
 	cleanupChatBranch("u1", "", "chat-1") // a general chat: no app, nothing to do
 	if len(calls) != 0 {
 		t.Fatalf("no-app chat reached the deleter: %v", calls)
 	}
-	cleanupChatBranch("u1", "demo", "chat-1")
-	if len(calls) != 1 || calls[0] != "u1/demo cc/chat-1" {
-		t.Fatalf("own repo: %v", calls)
+	cleanupChatBranch("u1", "demo", "chat-1") // own repo named like the app: one call, no lookup
+	if len(calls) != 1 || calls[0] != "u1/demo cc/chat-1" || lookups != 0 {
+		t.Fatalf("fast path: %v lookups=%d", calls, lookups)
 	}
-	chatBranchRepoOf = func(u, a string) (string, string) { return "", "" } // not the caller's repo
+	calls, repoExists = nil, false // not there: fall back to the lookup and try its answer
 	cleanupChatBranch("u1", "demo", "chat-2")
-	if len(calls) != 1 {
-		t.Fatalf("non-owner reached the deleter: %v", calls)
+	if len(calls) != 2 || calls[1] != "u1/other-name cc/chat-2" || lookups != 1 {
+		t.Fatalf("fallback: %v lookups=%d", calls, lookups)
 	}
-	chatBranchDeleter = func(o, n, b string) { panic("boom") }
-	chatBranchRepoOf = func(u, a string) (string, string) { return u, a }
-	cleanupChatBranch("u1", "demo", "chat-3") // a panic must not escape
+	calls = nil
+	chatBranchRepoOf = func(u, a string) (string, string) { return "", "" } // someone else's repo
+	cleanupChatBranch("u1", "demo", "chat-3")
+	if len(calls) != 1 {
+		t.Fatalf("non-owner reached a second delete: %v", calls)
+	}
+	chatBranchDeleter = func(o, n, b string) bool { panic("boom") }
+	cleanupChatBranch("u1", "demo", "chat-4") // a panic must not escape
+}
+
+func TestChatBranchCleanupRunsAgainLater(t *testing.T) {
+	var mu sync.Mutex
+	n := 0
+	done := make(chan struct{})
+	oldD, oldA := chatBranchDeleter, chatBranchRetryAfter
+	defer func() { chatBranchDeleter, chatBranchRetryAfter = oldD, oldA }()
+	chatBranchRetryAfter = 10 * time.Millisecond
+	chatBranchDeleter = func(o, nm, b string) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		n++
+		if n == 2 {
+			close(done)
+		}
+		return true
+	}
+	scheduleChatBranchCleanup("u1", "demo", "chat-9")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no second pass")
+	}
 }

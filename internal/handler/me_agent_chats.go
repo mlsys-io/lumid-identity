@@ -324,7 +324,7 @@ func MeChatDelete(c *gin.Context) {
 		return
 	}
 	if n > 0 && branchApp != "" {
-		go cleanupChatBranch(userID, branchApp, id)
+		scheduleChatBranchCleanup(userID, branchApp, id)
 	}
 	// Deleting nothing is not success.
 	//

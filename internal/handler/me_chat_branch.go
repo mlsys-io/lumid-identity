@@ -38,7 +38,11 @@ var chatBranchRepoOf = func(userSub, app string) (string, string) {
 }
 
 // chatBranchDeleter is a var so tests can stub the final call.
-var chatBranchDeleter = deleteChatBranchOnXpcloud
+var chatBranchDeleter func(owner, name, branch string) bool = deleteChatBranchOnXpcloud
+
+// chatBranchRetryAfter: a "Continue in terminal" push can land after the chat is deleted (it takes up
+// to ~100 s), so the cleanup runs a second time later. A var so tests need not wait.
+var chatBranchRetryAfter = 3 * time.Minute
 
 // cleanupChatBranch runs after the chat row is gone, off the request path.
 func cleanupChatBranch(userSub, app, thread string) {
@@ -50,11 +54,26 @@ func cleanupChatBranch(userSub, app, thread string) {
 	if app == "" {
 		return
 	}
-	owner, name := chatBranchRepoOf(userSub, app)
-	if owner == "" {
+	branch := "cc/" + thread
+	// The common case: the app's repo is the user's own, named like the app. Try it directly (one
+	// call) before the slower lookup, which also covers an app installed under another name.
+	if chatBranchDeleter(userSub, app, branch) {
 		return
 	}
-	chatBranchDeleter(owner, name, "cc/"+thread)
+	owner, name := chatBranchRepoOf(userSub, app)
+	if owner == "" || (owner == userSub && name == app) {
+		return
+	}
+	chatBranchDeleter(owner, name, branch)
+}
+
+// scheduleChatBranchCleanup cleans now and once more later (see chatBranchRetryAfter).
+func scheduleChatBranchCleanup(userSub, app, thread string) {
+	go func() {
+		cleanupChatBranch(userSub, app, thread)
+		time.Sleep(chatBranchRetryAfter)
+		cleanupChatBranch(userSub, app, thread)
+	}()
 }
 
 func xpcloudDo(method, u, bearer string) (*http.Response, error) {
@@ -66,18 +85,19 @@ func xpcloudDo(method, u, bearer string) (*http.Response, error) {
 	return (&http.Client{Timeout: 10 * time.Second}).Do(req)
 }
 
-func deleteChatBranchOnXpcloud(owner, name, branch string) {
+// It reports whether the repo owner/name exists (and so whether to try anywhere else).
+func deleteChatBranchOnXpcloud(owner, name, branch string) bool {
 	bearer, err := xpcloudOwnerBearer(owner)
 	if err != nil {
 		log.Printf("[chat-branch] no bearer for %.8s: %v", owner, err)
-		return
+		return true
 	}
 	base := xpcloudBaseURL() + "/api/v1/repos/" + owner + "/" + name + "/branches"
 	// Look first: only a branch with nothing ahead of the default branch is safe to remove.
 	resp, err := xpcloudDo("GET", base, bearer)
 	if err != nil {
 		log.Printf("[chat-branch] list %s/%s: %v", owner, name, err)
-		return
+		return true
 	}
 	var doc struct {
 		Branches []struct {
@@ -87,9 +107,12 @@ func deleteChatBranchOnXpcloud(owner, name, branch string) {
 	}
 	ok := resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&doc) == nil
 	resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false // no such repo under this owner: let the caller look it up properly
+	}
 	if !ok {
 		log.Printf("[chat-branch] list %s/%s: HTTP %d; leaving %s", owner, name, resp.StatusCode, branch)
-		return
+		return true
 	}
 	found := false
 	for _, b := range doc.Branches {
@@ -99,19 +122,20 @@ func deleteChatBranchOnXpcloud(owner, name, branch string) {
 		found = true
 		if b.Ahead > 0 {
 			log.Printf("[chat-branch] %s/%s %s has %d unmerged commit(s); leaving it", owner, name, branch, b.Ahead)
-			return
+			return true
 		}
 	}
 	if !found {
-		return
+		return true
 	}
 	resp, err = xpcloudDo("DELETE", base+"/"+url.PathEscape(branch), bearer)
 	if err != nil {
 		log.Printf("[chat-branch] delete %s/%s %s: %v", owner, name, branch, err)
-		return
+		return true
 	}
 	resp.Body.Close()
-	if resp.StatusCode >= 300 {
+	if resp.StatusCode >= 300 && resp.StatusCode != http.StatusNotFound { // 404: gone already
 		log.Printf("[chat-branch] delete %s/%s %s: HTTP %d", owner, name, branch, resp.StatusCode)
 	}
+	return true
 }

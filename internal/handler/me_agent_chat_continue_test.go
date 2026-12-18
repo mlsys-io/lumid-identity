@@ -112,7 +112,7 @@ func TestContinueInTerminalPassesSandboxFieldsThrough(t *testing.T) {
 		t.Fatalf("no PAT handed to sandbox: %q", pat)
 	}
 	row, ok := lookupPAT(pat)
-	if !ok || row.Scopes != "xp:git" || row.UserID != owner || row.ExpiresAt == nil ||
+	if !ok || row.Scopes != "mcp xp:git" || row.UserID != owner || row.ExpiresAt == nil ||
 		time.Until(*row.ExpiresAt) > 11*time.Minute || row.Source != claudeSandboxSource {
 		t.Fatalf("PAT row %+v ok=%v", row, ok)
 	}

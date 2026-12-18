@@ -37,9 +37,10 @@ var (
 	continueInFlight sync.Map // userID+"/"+thread -> struct{}
 
 	// Seams for tests.
+	// mcp (not claude:proxy) is what claude-proxy's gateway needs for the /xp git route; xp:git is what xpcloud needs.
 	continueMintPAT = func(userID string) (string, error) {
 		exp := time.Now().Add(continuePATTTL)
-		tok, _, err := mintPATForUser(userID, "continue in terminal (auto)", []string{"xp:git"}, &exp, claudeSandboxSource)
+		tok, _, err := mintPATForUser(userID, "continue in terminal (auto)", []string{"mcp", "xp:git"}, &exp, claudeSandboxSource)
 		return tok, err
 	}
 	continueGateway = callGatewayRepoExport

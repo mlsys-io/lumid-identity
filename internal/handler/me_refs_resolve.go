@@ -177,6 +177,10 @@ const studioBase = "https://lum.id/studio"
 
 var errRefNotFound = errors.New("not found")
 
+// errRefNoRepo: the app exists only in Studio and has never been pushed to xp.io, so there is no
+// repository to clone yet. Distinct from errRefNotFound so the dialog can say what to do.
+var errRefNoRepo = errors.New("no repo")
+
 // latestPublishedTag picks the highest vX.Y.Z tag; "" when none.
 func latestPublishedTag(tags []string) string {
 	type vt struct {
@@ -229,7 +233,7 @@ func resolveRefWith(src refSource, userSub string, p parsedRef) (*resolvedRef, e
 	}
 	slug, ownerSub, handle, ok := src.Repo(userSub, app)
 	if !ok {
-		return nil, errRefNotFound
+		return nil, errRefNoRepo
 	}
 	out.Owner = handle
 	out.IsOwner = ownerSub == userSub
@@ -460,6 +464,10 @@ func MeRefsResolve(c *gin.Context) {
 		return
 	}
 	res, err := resolveRefWith(liveRefSource{}, userSub, p)
+	if errors.Is(err, errRefNoRepo) {
+		fail(c, http.StatusNotFound, 1405, "This app isn't on xp.io yet: it only exists in Studio. Publish it once from the app's menu to create its git repository, then open this again.")
+		return
+	}
 	if err != nil {
 		fail(c, http.StatusNotFound, 1404, "ref not found (or not published)")
 		return

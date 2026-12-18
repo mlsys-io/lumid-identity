@@ -138,6 +138,12 @@ func MeAgentChatContinueInTerminal(c *gin.Context) {
 		continueFail(c, http.StatusBadGateway, "sandbox unreachable")
 		return
 	}
+	if code == http.StatusNotFound {
+		// The route is missing: the site holding this chat's sandbox runs an older sandbox image
+		// (an on-prem overflow site, say), and nothing is wrong with the chat or its files.
+		continueFail(c, http.StatusBadGateway, continueOldSandboxMsg)
+		return
+	}
 	var out continueResp
 	if json.Unmarshal(raw, &out) != nil {
 		msg := "sandbox returned an unreadable answer"
@@ -156,6 +162,9 @@ func MeAgentChatContinueInTerminal(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, out)
 }
+
+// continueOldSandboxMsg is what the dialog shows when the sandbox has no repo-export route.
+const continueOldSandboxMsg = "this chat's sandbox runs on a site that can't hand over its files yet (it has an older sandbox image). Nothing is lost; start a new chat to get a current sandbox, or try again once the site is updated"
 
 // ── stream: what the sandbox needs to sync the working copy ─────────────────
 

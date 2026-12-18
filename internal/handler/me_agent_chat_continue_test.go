@@ -154,6 +154,12 @@ func TestContinueInTerminalErrors(t *testing.T) {
 	if w.Code != 502 || out["error"] != "no working copy for this app in the sandbox" {
 		t.Errorf("sandbox 500: %d %v", w.Code, out)
 	}
+	gw.status, gw.reply = 404, "404 page not found"
+	w = contDo(r, "POST", p, queueTestToken(t, owner), `{"app":"demo"}`)
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != 502 || out["error"] != continueOldSandboxMsg {
+		t.Errorf("sandbox 404: %d %v", w.Code, out)
+	}
 }
 
 func TestContinueInTerminalOneInFlightPerThread(t *testing.T) {

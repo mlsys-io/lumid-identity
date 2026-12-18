@@ -83,7 +83,7 @@ func TestExpRunPointsReadsEveryArmShape(t *testing.T) {
 	}{
 		{"top-level arm (app_runner._self_report_run)",
 			`{"arm":"musk_v1","experiment":"kol_alpha","realized_pnl_ticks":4.5}`,
-			[]expRunPoint{{runTs: 1, arm: "musk_v1", v: 4.5}}},
+			[]expRunPoint{{runTs: 1, arm: "musk_v1", v: 4.5, named: true}}},
 		{"U1 alias: experiment == arm is not a foreign study",
 			`{"arm":"musk_v1","experiment":"musk_v1","realized_pnl_ticks":2}`,
 			[]expRunPoint{{runTs: 1, arm: "musk_v1", v: 2}}},
@@ -95,7 +95,7 @@ func TestExpRunPointsReadsEveryArmShape(t *testing.T) {
 				{"arm":"current","realized_pnl_ticks":2},
 				{"arm":"elsewhere","experiment":"other","realized_pnl_ticks":3},
 				{"note":"no arm","realized_pnl_ticks":4}]}}`,
-			[]expRunPoint{{runTs: 1, arm: "tape_covered", v: 1}, {runTs: 1, arm: "current", v: 2}}},
+			[]expRunPoint{{runTs: 1, arm: "tape_covered", v: 1, named: true}, {runTs: 1, arm: "current", v: 2}}},
 		// No guessed arm: the run-level number is not what the ledger records
 		// (kol_alpha's guessed "current" read ~13M against evaluate()'s 122k).
 		{"no arm anywhere: not charted",
@@ -119,7 +119,7 @@ func TestExpSeriesFromRunsShapeAndCap(t *testing.T) {
 		seriesRun(1700000200, `{"realized_pnl_ticks":2}`),
 		seriesRun(1700000100, `{"arm":"musk_v1","realized_pnl_ticks":1}`),
 	}
-	series, total := expSeriesFromRuns(runs, "kol_alpha", "realized_pnl_ticks", 1, nil)
+	series, total := expSeriesFromRuns(runs, "kol_alpha", "realized_pnl_ticks", 1, nil, nil)
 	if total != 2 {
 		t.Fatalf("total = %d, want 2 (the arm-less run is not charted)", total)
 	}
@@ -427,12 +427,43 @@ func TestExpSeriesFromRunsKeepsOnlyDeclaredArms(t *testing.T) {
 		seriesRun(1700000300, `{"arm":"llm_1_7b","goodput_tok_s":22.4}`),    // sla_model_size's arm
 		seriesRun(1700000200, `{"arm":"concurrency_4","goodput_tok_s":30}`), // this experiment's
 	}
-	series, total := expSeriesFromRuns(runs, "sla_concurrency", "goodput_tok_s", 100, []string{"concurrency_1", "concurrency_4"})
+	series, total := expSeriesFromRuns(runs, "sla_concurrency", "goodput_tok_s", 100, []string{"concurrency_1", "concurrency_4"}, nil)
 	if total != 1 || len(series) != 1 || series[0]["variant_id"] != "concurrency_4" {
 		t.Fatalf("got total=%d series=%v, want only concurrency_4", total, series)
 	}
 	// No declared arms: nothing to filter against, keep every arm (old behaviour).
-	if _, n := expSeriesFromRuns(runs, "sla_concurrency", "goodput_tok_s", 100, nil); n != 2 {
+	if _, n := expSeriesFromRuns(runs, "sla_concurrency", "goodput_tok_s", 100, nil, nil); n != 2 {
 		t.Fatalf("undeclared: total=%d, want 2", n)
+	}
+}
+
+// Two experiments of one workflow reuse version names (a new experiment copying
+// "concurrency_4"). A run that names its arm but not its experiment belongs to
+// neither alone: the NEW, never-run experiment must not chart it (round 16, Tao
+// 17: "None of its versions has run yet" beside a 136-result chart).
+func TestExpSeriesFromRunsSkipsUnnamedRunsOfASharedArm(t *testing.T) {
+	runs := []models.MeAppRun{
+		seriesRun(1700000300, `{"arm":"concurrency_4","goodput_tok_s":22.4}`),                              // names no experiment
+		seriesRun(1700000200, `{"arm":"concurrency_4","experiment":"new_exp","goodput_tok_s":30}`),         // names this one
+		seriesRun(1700000100, `{"arm":"concurrency_4","experiment":"sla_concurrency","goodput_tok_s":99}`), // names the other
+		seriesRun(1700000050, `{"arm":"concurrency_8","goodput_tok_s":18}`),                                // arm only this one declares
+	}
+	declared := []string{"concurrency_4", "concurrency_8"}
+	rivals := []string{"concurrency_4"} // the other experiment of the workflow also declares it
+	series, total := expSeriesFromRuns(runs, "new_exp", "goodput_tok_s", 100, declared, rivals)
+	if total != 2 {
+		t.Fatalf("total=%d series=%v, want 2 (its own named run, and the arm only it declares)", total, series)
+	}
+	for _, s := range series {
+		if s["variant_id"] == "concurrency_4" {
+			pts := s["points"].([]gin.H)
+			if len(pts) != 1 || pts[0]["v"] != 30.0 {
+				t.Fatalf("concurrency_4 points=%v, want only the run that names new_exp", pts)
+			}
+		}
+	}
+	// No rivals: an arm-only run is still this experiment's (old behaviour).
+	if _, n := expSeriesFromRuns(runs, "new_exp", "goodput_tok_s", 100, declared, nil); n != 3 {
+		t.Fatalf("no rivals: total=%d, want 3", n)
 	}
 }

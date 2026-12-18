@@ -38,6 +38,9 @@ type expRunPoint struct {
 	runTs int64
 	arm   string
 	v     float64
+	// named: the run's own record says it belongs to THIS experiment. An arm-only
+	// run (named false) says nothing about which experiment of its workflow it fed.
+	named bool
 }
 
 // expRunPoints extracts this experiment's (arm, value) observations from one run.
@@ -70,7 +73,7 @@ func expRunPoints(r models.MeAppRun, expID, metricName string) []expRunPoint {
 			return nil
 		}
 		if v, _ := metricFromDocPath(m, metricName); v != nil {
-			return []expRunPoint{{runTs: r.RunTs, arm: topArm, v: *v}}
+			return []expRunPoint{{runTs: r.RunTs, arm: topArm, v: *v, named: topExp == expID}}
 		}
 		return nil
 	}
@@ -94,7 +97,7 @@ func expRunPoints(r models.MeAppRun, expID, metricName string) []expRunPoint {
 		}
 		armedHere = true
 		if v, _ := metricFromDocPath(rm, metricName); v != nil {
-			pts = append(pts, expRunPoint{runTs: r.RunTs, arm: arm, v: *v})
+			pts = append(pts, expRunPoint{runTs: r.RunTs, arm: arm, v: *v, named: strings.TrimSpace(exp) == expID})
 		}
 	}
 	if armedHere {
@@ -123,19 +126,38 @@ func expRunPoints(r models.MeAppRun, expID, metricName string) []expRunPoint {
 // feeds five; on 2026-11-25 "SLA concurrency" charted sla_model_size's
 // llm_1_7b as its best while none of its own arms had run). The `foreign`
 // check in expRunPoints can only catch runs that name another experiment.
-func expSeriesFromRuns(runs []models.MeAppRun, expID, metricName string, capN int, declared []string) ([]gin.H, int) {
+//
+// `rivals` is the arm ids declared by OTHER experiments fed by the same loops.
+// Version names are only unique inside an experiment: a new experiment that
+// reuses "concurrency 4" would otherwise chart every older run of that arm in
+// the workflow (round 16: a never-run experiment beside a 136-result chart).
+// A run that does not name its experiment is therefore this one's only when no
+// rival declares its arm — the scheduler's own rule (`_gate_ledger_target`: the
+// one experiment that declares the version). Ambiguous runs are left out: a
+// missing point is honest, a borrowed one is drawn as fact.
+func expSeriesFromRuns(runs []models.MeAppRun, expID, metricName string, capN int, declared, rivals []string) ([]gin.H, int) {
 	own := map[string]bool{}
 	for _, a := range declared {
 		if a = strings.TrimSpace(a); a != "" {
 			own[a] = true
 		}
 	}
+	shared := map[string]bool{}
+	for _, a := range rivals {
+		if a = strings.TrimSpace(a); a != "" {
+			shared[a] = true
+		}
+	}
 	var all []expRunPoint
 	for _, r := range runs {
 		for _, p := range expRunPoints(r, expID, metricName) {
-			if len(own) == 0 || own[p.arm] {
-				all = append(all, p)
+			if len(own) > 0 && !own[p.arm] {
+				continue
 			}
+			if !p.named && shared[p.arm] {
+				continue
+			}
+			all = append(all, p)
 		}
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].runTs < all[j].runTs })
@@ -163,7 +185,7 @@ func expSeriesFromRuns(runs []models.MeAppRun, expID, metricName string, capN in
 // builds the series. `total` is the points found in the runs read; `truncated`
 // is true when either cap (runs read, points kept) cut something off. (nil, 0,
 // false) when there is nothing to read or no DB.
-func expRunStoreSeries(userSub, app, expID, metricName string, loops, declared []string) ([]gin.H, int, bool) {
+func expRunStoreSeries(userSub, app, expID, metricName string, loops, declared, rivals []string) ([]gin.H, int, bool) {
 	if userSub == "" || app == "" || metricName == "" || len(loops) == 0 || common.DB == nil {
 		return nil, 0, false
 	}
@@ -175,7 +197,7 @@ func expRunStoreSeries(userSub, app, expID, metricName string, loops, declared [
 		Order("run_ts DESC").Limit(expRunSeriesCap).Find(&runs).Error; err != nil {
 		return nil, 0, false
 	}
-	series, total := expSeriesFromRuns(runs, expID, metricName, expRunSeriesCap, declared)
+	series, total := expSeriesFromRuns(runs, expID, metricName, expRunSeriesCap, declared, rivals)
 	return series, total, len(runs) >= expRunSeriesCap || total > expRunSeriesCap
 }
 

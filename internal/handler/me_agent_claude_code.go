@@ -392,6 +392,11 @@ func streamClaudeCodeViaProxy(
 		"data_app":        scope.DataApp,
 		"permission_mode": planOnly(permissionMode),
 	}
+	// repo_ref moves the sandbox's working copy to this thread's branch
+	// (cc/<thread>); only set for an app the caller owns (chatRepoRef).
+	if ref := repoRefFrom(ctx); ref != "" {
+		reqBody["repo_ref"] = ref
+	}
 	// Default MCP tool set for a chat turn: a small core (~2.6k tokens instead
 	// of ~11k) with lumid_more_tools to widen it. Older sandbox images ignore
 	// the field (they run the full safe set), so rollout order does not matter.

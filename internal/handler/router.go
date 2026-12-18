@@ -483,6 +483,10 @@ func Register(r *gin.Engine) {
 			me.POST("/agent/chat/stream", MeAgentChatStream)
 			// Composer focus: best-effort resume of a paused sandbox (always 204).
 			me.POST("/agent/chat/prewarm", MeAgentChatPrewarm)
+			// "Continue in terminal": sandbox commits + pushes cc/<thread> (me_agent_chat_continue.go).
+			me.POST("/agent/chat/:thread/continue-in-terminal", MeAgentChatContinueInTerminal)
+			// Session transcript as .jsonl for `claude --resume` on the user's machine.
+			me.GET("/claude-sessions/:conv/export", MeClaudeSessionExport)
 			// Tool approval — unblocks a destructive tool pending user consent.
 			me.POST("/agent/chat/tool-approve", MeAgentToolApprove)
 			// Studio surface interactions (closed vocabulary, no payload

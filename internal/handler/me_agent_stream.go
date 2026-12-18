@@ -333,7 +333,7 @@ func MeAgentChatStream(c *gin.Context) {
 			return
 		}
 		tm.mark("status")
-		if err := streamClaudeCodeViaProxy(ctx, c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
+		if err := streamClaudeCodeViaProxy(withRepoRef(ctx, chatRepoRef(userID, body.ThreadID, body.XpioRepo)), c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
 			emit(map[string]any{"type": "error", "message": err.Error()})
 		}
 		emit(map[string]any{"type": "done"})

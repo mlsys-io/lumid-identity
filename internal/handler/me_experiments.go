@@ -540,6 +540,44 @@ func markZeroReasons(row gin.H, userSub, app string, d *expDecl, st map[string]a
 // passed, and the card said "0 results" while case_eval had failed its last
 // twenty runs with "analyst call failed: HTTP Error 503". Reading the dispatch
 // loop's runs turns that into the sentence the operator needs.
+// rivalArms is the arm ids that OTHER experiments sharing a feeding loop with d
+// also declare: the names under which an arm-only run cannot be told apart.
+func rivalArms(m expManifest, d *expDecl, feeding []string) []string {
+	if d == nil {
+		return nil
+	}
+	loops := map[string]bool{}
+	for _, l := range feeding {
+		loops[l] = true
+	}
+	loopsOf := expLoops(m)
+	seen := map[string]bool{}
+	var out []string
+	for i := range m.Experiments {
+		o := &m.Experiments[i]
+		if o.ID == d.ID {
+			continue
+		}
+		shares := false
+		for _, l := range feederLoops(o, loopsOf[o.ID]) {
+			if loops[l] {
+				shares = true
+				break
+			}
+		}
+		if !shares {
+			continue
+		}
+		for _, a := range o.Arms {
+			if id, _ := a["id"].(string); id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
 func feederLoops(d *expDecl, feeding []string) []string {
 	if d == nil {
 		return feeding
@@ -1044,7 +1082,7 @@ func loadExperimentDetailFor(userSub, app, appDir, id string) (gin.H, bool) {
 					declared = append(declared, id)
 				}
 			}
-			if s, n, tr := expRunStoreSeries(userSub, app, decl.ID, metricName, feeding, declared); len(s) > 0 {
+			if s, n, tr := expRunStoreSeries(userSub, app, decl.ID, metricName, feeding, declared, rivalArms(m, decl, feeding)); len(s) > 0 {
 				series, seriesTotal, seriesTruncated, seriesSource = s, n, tr, "run_store"
 			}
 		}

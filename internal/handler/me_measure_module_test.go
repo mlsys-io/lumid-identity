@@ -538,3 +538,57 @@ func TestModuleNamesItsStepsBefore(t *testing.T) {
 		}
 	}
 }
+
+// R16 (Tao 9/16, Yang 3): a knob declares what it takes, and the platform refuses the
+// rest before a run is queued, for any module — not from a table about one app.
+func TestModuleKnobRulesAreDeclaredAndChecked(t *testing.T) {
+	head := "id: simulate\nimage: " + testModuleImage + "\nrun: python -m mlab.service design\n" +
+		"inputs: {task: the exercise, overrides: decision -> value, workload: which trace}\n"
+	m, err := parseModuleEntry(moduleEntry(t, head+
+		"knobs:\n- {name: serving.max_concurrency, title: Max concurrency, in: overrides, min: 1, max: 64, integer: true}\n"+
+		"- {name: workload, title: Workload, values: [development, holdout], strict: true}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for in, want := range map[string]string{
+		`{"overrides": {"serving.max_concurrency": 12}}`:     "",
+		`{"overrides": {"serving.max_concurrency": 24}}`:     "",
+		`{"overrides": "{\"serving.max_concurrency\": 64}"}`: "",
+		`{"overrides": {"serving.max_concurrency": "16"}}`:   "",
+		`{"overrides": {"serving.max_concurrency": 0}}`:      "Max concurrency must be 1 to 64",
+		`{"overrides": {"serving.max_concurrency": 65}}`:     "Max concurrency must be 1 to 64",
+		`{"overrides": {"serving.max_concurrency": 999}}`:    "Max concurrency must be 1 to 64",
+		`{"overrides": {"serving.max_concurrency": 2.5}}`:    "Max concurrency takes a whole number",
+		`{"overrides": {"serving.max_concurrency": "abc"}}`:  "Max concurrency takes a number",
+		`{"workload": "development"}`:                        "",
+		`{"workload": "abc"}`:                                "Workload takes one of development, holdout",
+		`{"task": "9.2"}`:                                    "",
+	} {
+		var inputs map[string]any
+		if err := json.Unmarshal([]byte(in), &inputs); err != nil {
+			t.Fatal(err)
+		}
+		got := ""
+		if err := checkKnobInputs(m.Knobs, inputs); err != nil {
+			got = err.Error()
+		}
+		if got != want {
+			t.Errorf("%s: got %q, want %q", in, got, want)
+		}
+	}
+	// The listing carries the declaration so a form can say it before submit.
+	b, _ := json.Marshal(moduleListItem("o/a.simulate", m)["knobs"])
+	if !strings.Contains(string(b), `"min":1`) || !strings.Contains(string(b), `"integer":true`) || !strings.Contains(string(b), `"strict":true`) {
+		t.Errorf("listing = %s", b)
+	}
+	for name, y := range map[string]string{
+		"min not a number": "knobs: [{name: task, min: lots}]",
+		"min above max":    "knobs: [{name: task, min: 5, max: 1}]",
+		"integer not bool": "knobs: [{name: task, integer: yes please}]",
+		"strict no values": "knobs: [{name: task, strict: true}]",
+	} {
+		if _, err := parseModuleEntry(moduleEntry(t, head+y)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

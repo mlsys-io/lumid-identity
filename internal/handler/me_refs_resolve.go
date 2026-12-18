@@ -139,6 +139,14 @@ type resolvedRef struct {
 	HeadSha          string `json:"head_sha"`
 	PublishedVersion string `json:"published_version"`
 	PublishedTag     string `json:"published_tag"`
+	// Chat refs only: whether branch cc/<thread> exists on xp.io yet (set when
+	// the source can tell; absent otherwise).
+	Pushed *bool `json:"pushed,omitempty"`
+}
+
+// branchPusher is an optional refSource capability.
+type branchPusher interface {
+	BranchPushed(slug, branch string) bool
 }
 
 type refCheckout struct {
@@ -280,6 +288,10 @@ func resolveRefWith(src refSource, userSub string, p parsedRef) (*resolvedRef, e
 			out.SessionID = &chatSession
 		}
 		out.StudioURL = studioBase + "/apps/" + app
+		if bp, ok := src.(branchPusher); ok {
+			v := bp.BranchPushed(slug, out.Checkout.Value)
+			out.Pushed = &v
+		}
 	}
 	return out, nil
 }
@@ -334,6 +346,16 @@ func (liveRefSource) Head(slug string) string {
 		}
 	}
 	return ""
+}
+
+func (liveRefSource) BranchPushed(slug, branch string) bool {
+	owner, name := splitSlug(slug)
+	for _, b := range xpcloudBranchesOwned(owner, name) {
+		if b.Name == branch {
+			return true
+		}
+	}
+	return false
 }
 
 func (liveRefSource) Tags(slug string) []string {

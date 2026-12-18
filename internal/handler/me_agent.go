@@ -2175,7 +2175,11 @@ type meAgentChatBody struct {
 	// Optional working-context scope (like picking a git repo) — which xpio repo
 	// / FlowMesh cluster / lumid-data app the LumidOS MCP tools default to. Threaded
 	// to the sandbox → .mcp.json env (claude-code provider only). All optional.
-	XpioRepo  string `json:"xpio_repo,omitempty"`
+	XpioRepo string `json:"xpio_repo,omitempty"`
+	// Optional: the saved chat thread this turn belongs to. With xpio_repo it
+	// lets the sandbox keep the app's working copy on branch cc/<thread>
+	// (chatRepoRef); absent or unsaved = the app's main branch.
+	ThreadID  string `json:"thread_id,omitempty"`
 	ClusterID string `json:"cluster_id,omitempty"`
 	DataApp   string `json:"data_app,omitempty"`
 	// Optional, claude-code provider only: "plan" runs this turn under the
@@ -2509,7 +2513,7 @@ func MeAgentChat(c *gin.Context) {
 			}
 			return true
 		}
-		if err := streamClaudeCodeViaProxy(ccCtx, c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
+		if err := streamClaudeCodeViaProxy(withRepoRef(ccCtx, chatRepoRef(userID, body.ThreadID, body.XpioRepo)), c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
 			fail(c, http.StatusBadGateway, 1502, "llm call: "+err.Error())
 			return
 		}

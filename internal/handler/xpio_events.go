@@ -54,6 +54,8 @@ type appGit struct {
 	PushedAt  string  `json:"pushed_at"`
 	Client    string  `json:"client"`
 	Sync      string  `json:"sync"` // pending | synced | conflict
+	// Conflict says what a "conflict" is made of, when the install's last sync reported one.
+	Conflict *syncConflict `json:"conflict,omitempty"`
 }
 
 // xpioBusMsg is what travels over Redis.

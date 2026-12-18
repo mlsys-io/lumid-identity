@@ -4,6 +4,7 @@ package handler
 // the Studio badge shows on page load before any push event arrives.
 
 import (
+	"encoding/json"
 	"net/http"
 	"sort"
 	"strings"
@@ -98,5 +99,101 @@ func MeAppGit(c *gin.Context) {
 		fail(c, http.StatusNotFound, 1404, "no git head recorded")
 		return
 	}
-	ok_(c, "ok", headAppGit(*h, owner, liveAppSync(userSub, app, h.HeadSha)))
+	out := headAppGit(*h, owner, liveAppSync(userSub, app, h.HeadSha))
+	if out.Sync == "conflict" {
+		out.Conflict = liveSyncConflict(userSub, app)
+	}
+	ok_(c, "ok", out)
+}
+
+// syncConflict is what the scheduler's sync_install reported for a diverged install.
+type syncConflict struct {
+	Error         string            `json:"error,omitempty"`
+	LocalCommits  []syncLocalCommit `json:"local_commits"`
+	ConflictFiles []string          `json:"conflict_files"`
+	LocalFiles    []string          `json:"local_files"`
+}
+
+type syncLocalCommit struct {
+	Sha     string `json:"sha"`
+	Subject string `json:"subject"`
+}
+
+// parseSyncConflict reads a sync_install result envelope; nil when it holds no conflict.
+func parseSyncConflict(result string) *syncConflict {
+	var env struct {
+		Data struct {
+			Sync string `json:"sync"`
+			syncConflict
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(result), &env) != nil || env.Data.Sync != "conflict" {
+		return nil
+	}
+	c := env.Data.syncConflict
+	if c.LocalCommits == nil {
+		c.LocalCommits = []syncLocalCommit{}
+	}
+	if c.ConflictFiles == nil {
+		c.ConflictFiles = []string{}
+	}
+	if c.LocalFiles == nil {
+		c.LocalFiles = []string{}
+	}
+	return &c
+}
+
+// liveSyncConflict: the newest sync_install result for this app, if it was a conflict.
+func liveSyncConflict(userSub, app string) *syncConflict {
+	var row models.MeAppIntent
+	err := common.DB.Select("result").
+		Where("user_sub = ? AND action = ? AND payload LIKE ?", userSub, "sync_install", "%\"app\":\""+app+"\"%").
+		Order("created_at desc").First(&row).Error
+	if err != nil {
+		return nil
+	}
+	return parseSyncConflict(row.Result)
+}
+
+// MeAppGitSync — POST /me/apps/:app/git/sync {"drop_local": bool}
+// Queues a sync_install for the caller's install. With drop_local the scheduler moves the install
+// onto xp.io's head (the owner's main, or the newest published tag) and keeps what it discards
+// under refs/lumid/dropped/*; without it a diverged install is only reported.
+func MeAppGitSync(c *gin.Context) {
+	userSub, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	app := c.Param("app")
+	if !slugRe.MatchString(app) {
+		fail(c, http.StatusBadRequest, 1400, "invalid app")
+		return
+	}
+	var body struct {
+		DropLocal bool `json:"drop_local"`
+	}
+	_ = c.ShouldBindJSON(&body)
+	slug, ownerSub, _, found := liveRefSource{}.Repo(userSub, app)
+	if !found {
+		fail(c, http.StatusNotFound, 1404, "app not found")
+		return
+	}
+	owner := ownerSub == userSub
+	var rows []models.XpioAppHead
+	common.DB.Where("repo = ?", slug).Find(&rows)
+	h := pickHead(rows, owner)
+	payload := map[string]any{"app": app, "slug": slug, "as": app, "drop_local": body.DropLocal}
+	if h != nil {
+		payload["ref"], payload["sha"] = h.Ref, h.HeadSha
+		if strings.HasPrefix(h.Ref, "refs/tags/") {
+			payload["tag"] = strings.TrimPrefix(h.Ref, "refs/tags/")
+		}
+	}
+	id := writeIntent(c, "sync_install", userSub, payload)
+	if id == "" {
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{"ret_code": 0, "message": "sync queued",
+		"data": gin.H{"intent_id": id, "status": "pending", "drop_local": body.DropLocal}})
 }

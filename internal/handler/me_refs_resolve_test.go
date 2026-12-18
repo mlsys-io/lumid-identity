@@ -78,7 +78,7 @@ func TestResolveOwner(t *testing.T) {
 	f := fakeRefs{ownerSub: "u1", runSha: "a1", verSha: "b2", chatApp: "demo"}
 	r := resolve(t, f, "u1", "workflow:demo/screen")
 	if r == nil || !r.IsOwner || r.Checkout != (refCheckout{"branch", "main"}) || r.Path != "workflows/screen.yaml" ||
-		r.CloneURL != "https://xp.io/h-u1/demo.git" {
+		r.CloneURL != "https://xp.io/u1/demo.git" {
 		t.Fatalf("workflow = %+v", r)
 	}
 	r = resolve(t, f, "u1", "run:demo/screen@20261212T160841Z")

@@ -237,7 +237,9 @@ func resolveRefWith(src refSource, userSub string, p parsedRef) (*resolvedRef, e
 	}
 	out.Owner = handle
 	out.IsOwner = ownerSub == userSub
-	out.CloneURL = "https://xp.io/" + handle + "/" + app + ".git"
+	// The owner's sub, not the username: xpcloud's git routes resolve a handle only when
+	// XPCLOUD_HANDLE_RESOLVER_URL is set (it isn't), so a username URL answered "not found".
+	out.CloneURL = "https://xp.io/" + ownerSub + "/" + app + ".git"
 	out.StudioURL = studioBase + "/apps/" + app
 
 	// Non-owners are pinned to published state: the latest tag.

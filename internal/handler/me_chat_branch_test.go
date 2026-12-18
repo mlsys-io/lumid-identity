@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -23,8 +24,13 @@ func fakeXpcloud(t *testing.T, branches string, listStatus int) (deleted *[]stri
 			_, _ = w.Write([]byte(branches))
 			return
 		}
+		entry := r.Method + " " + r.URL.EscapedPath()
+		if r.Method == "POST" {
+			b, _ := io.ReadAll(r.Body)
+			entry += " " + string(b)
+		}
 		mu.Lock()
-		got = append(got, r.Method+" "+r.URL.EscapedPath())
+		got = append(got, entry)
 		mu.Unlock()
 		w.WriteHeader(200)
 	}))
@@ -44,11 +50,11 @@ func TestChatBranchRemovedWhenNothingIsAheadOfMain(t *testing.T) {
 	}
 }
 
-func TestChatBranchWithUnmergedCommitsIsKept(t *testing.T) {
+func TestChatBranchWithUnmergedCommitsIsArchivedNotDeleted(t *testing.T) {
 	d := fakeXpcloud(t, `{"branches":[{"name":"main","ahead":0},{"name":"cc/chat-1","ahead":3}]}`, 200)
 	deleteChatBranchOnXpcloud("o", "demo", "cc/chat-1")
-	if len(*d) != 0 {
-		t.Fatalf("an unmerged branch was deleted: %v", *d)
+	if len(*d) != 1 || (*d)[0] != `POST /api/v1/repos/o/demo/archive-branch {"branch":"cc/chat-1"}` {
+		t.Fatalf("unmerged work must go through archive-branch, got %v", *d)
 	}
 }
 
@@ -122,5 +128,38 @@ func TestChatBranchCleanupRunsAgainLater(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("no second pass")
+	}
+}
+
+func TestSweepArchivesOnlyStaleBranchesOfIdleChats(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-40 * 24 * time.Hour).Format(time.RFC3339)
+	recent := now.Add(-3 * 24 * time.Hour).Format(time.RFC3339)
+	list := `{"branches":[` +
+		`{"name":"main","ahead":0,"last_commit":{"date":"` + old + `"}},` +
+		`{"name":"cc/chat-aaaaaaaaaaaaaaaa","ahead":2,"last_commit":{"date":"` + old + `"}},` + // stale, work: archive
+		`{"name":"cc/chat-bbbbbbbbbbbbbbbb","ahead":0,"last_commit":{"date":"` + old + `"}},` + // stale, empty: delete
+		`{"name":"cc/chat-cccccccccccccccc","ahead":1,"last_commit":{"date":"` + recent + `"}},` + // recent commit: keep
+		`{"name":"cc/chat-dddddddddddddddd","ahead":1,"last_commit":{"date":"` + old + `"}},` + // chat still in use: keep
+		`{"name":"feature/x","ahead":4,"last_commit":{"date":"` + old + `"}}]}` // not a chat branch: never touched
+	d := fakeXpcloud(t, list, 200)
+	oldP, oldT := chatBranchPairs, chatTouchedAt
+	defer func() { chatBranchPairs, chatTouchedAt = oldP, oldT }()
+	chatBranchPairs = func() []chatAppPair { return []chatAppPair{{"o", "demo"}} }
+	chatTouchedAt = func(u, thread string) (time.Time, bool) {
+		if thread == "chat-dddddddddddddddd" {
+			return now.Add(-time.Hour), true
+		}
+		return time.Time{}, false
+	}
+	if n := sweepChatBranches(now); n != 2 {
+		t.Fatalf("removed %d, want 2; calls %v", n, *d)
+	}
+	want := []string{
+		`POST /api/v1/repos/o/demo/archive-branch {"branch":"cc/chat-aaaaaaaaaaaaaaaa"}`,
+		`DELETE /api/v1/repos/o/demo/branches/cc%2Fchat-bbbbbbbbbbbbbbbb`,
+	}
+	if len(*d) != 2 || (*d)[0] != want[0] || (*d)[1] != want[1] {
+		t.Fatalf("got %v", *d)
 	}
 }

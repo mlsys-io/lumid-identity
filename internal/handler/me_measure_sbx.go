@@ -81,7 +81,10 @@ func msbxEligible(row *models.MeasureResult, plan measurePlan) bool {
 	if msbxKey() == "" || strings.EqualFold(os.Getenv("MEASURE_BACKEND"), "fleet") {
 		return false
 	}
-	if row.Instrument != "mlsys-simulator" || plan.label != msbxTag() {
+	// The tool tag comes from the row's version (the image digest), not plan.label: the service line
+	// rebuilds a queued row's plan without a label (service_line.go serviceAdmit), and every managed
+	// measurement is admitted that way.
+	if row.Instrument != "mlsys-simulator" || msbxTagOf(row.Version) != msbxTag() {
 		return false
 	}
 	if job, _ := plan.material["job"].(string); job != "evaluate" {
@@ -94,6 +97,19 @@ func msbxEligible(row *models.MeasureResult, plan measurePlan) bool {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(row.Key))
 	return int(h.Sum32()%100) < pct
+}
+
+// msbxTagOf: the accepted tool tag whose image digest is `version` ("sha256:...").
+func msbxTagOf(version string) string {
+	if version == "" {
+		return ""
+	}
+	for ref, tag := range mlsysImages() {
+		if strings.HasSuffix(ref, version) {
+			return tag
+		}
+	}
+	return ""
 }
 
 // msbxSubmit marks the row running on the sandbox executor and runs it in the

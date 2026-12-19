@@ -500,11 +500,30 @@ func refuse(c *gin.Context, status int, slug, words string) {
 	c.JSON(status, gin.H{"ret_code": 1000 + status, "message": words, "error": slug, "words": words})
 }
 
+// sessionsGate: the caller, or a refusal already sent. A command service's
+// bearer (aud lumid-measure: a grader running AS the caller) is let in too, but
+// only while its measurement is queued or running, and only to its own
+// sandboxes (commandRunOf): a grader that must run untrusted work, such as the
+// patch it scores, does so in a sandbox of the caller's, never on the
+// scheduler. Its sandboxes carry run id "cmd:<key>", so the reaper ends them
+// once the measurement settles (runEnded).
 func sessionsGate(c *gin.Context) (string, bool) {
-	sub, authed := currentUserID(c)
+	sub, authed := measureCaller(c)
 	if !authed {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return "", false
+	}
+	run := commandRunOf(c)
+	if run == "" && !isIdentityCaller(c) {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return "", false
+	}
+	if run != "" {
+		if why := commandSpendRefusal(run); why != "" {
+			refuse(c, http.StatusUnauthorized, "ended", "This command's measurement has ended, so it may not use "+
+				"sandboxes as its caller any more.")
+			return "", false
+		}
 	}
 	if !sandboxSessionsOn() {
 		refuse(c, http.StatusServiceUnavailable, "disabled", "Sandbox sessions are not turned on here yet.")
@@ -562,7 +581,11 @@ func MeSandboxCreate(c *gin.Context) {
 		return
 	}
 	workflow := ""
-	if rc := callerRunClaims(c); rc != nil {
+	if cl := commandBearerClaims(c); cl != nil {
+		// A grader's sandbox is its measurement's: run id "cmd:<key>" (the reaper
+		// ends it with the measurement), on the caller's app and workflow budget.
+		b.RunID, b.App, workflow = cl.RunID, cl.App, cl.Loop
+	} else if rc := callerRunClaims(c); rc != nil {
 		// The run's own bearer: the session is that run's, whatever the body says.
 		if rc.RunID != "" {
 			b.RunID = rc.RunID
@@ -808,12 +831,32 @@ func sessionGPUStart(row models.SandboxSession, site sbxctlSite, startCmd, token
 	common.DB.Model(&models.SandboxSession{}).Where("id = ? AND ended_at IS NULL", row.ID).Update("status", "ready")
 }
 
+// commandRunOf: "cmd:<key>" when the request carries a command service's
+// bearer, else "". Such a bearer reaches only the sandboxes it made.
+func commandRunOf(c *gin.Context) string {
+	if cl := commandBearerClaims(c); cl != nil {
+		return cl.RunID
+	}
+	return ""
+}
+
+// isIdentityCaller: the bearer is one of lum.id's own credentials (session,
+// JWT of an identity audience, PAT) — what these routes took before graders.
+func isIdentityCaller(c *gin.Context) bool {
+	_, ok := currentUserID(c)
+	return ok
+}
+
 // sessionOwned: the caller's own session by id (a measurement's is nobody's here).
+// A command bearer's: only one it made.
 func sessionOwned(c *gin.Context, sub string) (*models.SandboxSession, bool) {
 	id := c.Param("id")
 	var row models.SandboxSession
-	if !sandboxSessionIDRe.MatchString(id) ||
-		common.DB.Where("id = ? AND user_sub = ? AND measure = ''", id, sub).First(&row).Error != nil {
+	q := common.DB.Where("id = ? AND user_sub = ? AND measure = ''", id, sub)
+	if run := commandRunOf(c); run != "" {
+		q = q.Where("run_id = ?", run)
+	}
+	if !sandboxSessionIDRe.MatchString(id) || q.First(&row).Error != nil {
 		refuse(c, http.StatusNotFound, "not_found", "You have no sandbox with that id.")
 		return nil, false
 	}
@@ -828,7 +871,11 @@ func MeSandboxList(c *gin.Context) {
 	}
 	sessionReap(sub)
 	var rows []models.SandboxSession
-	common.DB.Where("user_sub = ? AND measure = '' AND ended_at IS NULL", sub).Order("created_at").Find(&rows)
+	q := common.DB.Where("user_sub = ? AND measure = '' AND ended_at IS NULL", sub)
+	if run := commandRunOf(c); run != "" {
+		q = q.Where("run_id = ?", run)
+	}
+	q.Order("created_at").Find(&rows)
 	out := make([]gin.H, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, gin.H{"id": r.ID, "kind": r.Kind, "app": r.App, "run_id": r.RunID, "purpose": r.Purpose,

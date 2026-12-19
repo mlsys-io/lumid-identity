@@ -398,3 +398,26 @@ func TestLLMSpentAllTimeStartsAtAttribution(t *testing.T) {
 		t.Fatalf("all time should read from the attribution floor: ok=%v calls=%d usd=%v", ok, l.Calls, l.CostUSD)
 	}
 }
+
+func TestBudgetForDevicesSkipsADeviceTheInstrumentNeverUses(t *testing.T) {
+	b := computeBudget{GPUMinutes: 240, CPUMinutes: 600}
+	spent := budgetSpend{GPUS: 240 * 60, CPUS: 10}
+	// A CPU-only instrument (its last runs metered cpu, no gpu) is not refused by a spent GPU budget.
+	cpuOnly := budgetForDevices(b, 0, 4, 20)
+	if why := budgetWords(cpuOnly, spent, budgetEstimate{CPUS: 4}, "Your mlsys-research budget"); why != "" {
+		t.Fatalf("a CPU-only measurement was refused on GPU: %q", why)
+	}
+	// ...but its own CPU dimension still applies.
+	if why := budgetWords(cpuOnly, budgetSpend{CPUS: 600 * 60}, budgetEstimate{CPUS: 4}, "Your x budget"); why == "" {
+		t.Fatal("a spent CPU budget must still refuse a CPU measurement")
+	}
+	// A GPU instrument is still gated by the GPU budget.
+	gpu := budgetForDevices(b, 120, 4, 20)
+	if why := budgetWords(gpu, spent, budgetEstimate{GPUS: 120}, "Your x budget"); why == "" {
+		t.Fatal("a GPU measurement must be refused when the GPU budget is spent")
+	}
+	// No history: nothing is known, so nothing is dropped.
+	if got := budgetForDevices(b, 0, 0, 0); got != b {
+		t.Fatalf("with no history the budget must be unchanged: %+v", got)
+	}
+}

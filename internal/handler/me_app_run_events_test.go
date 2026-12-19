@@ -151,7 +151,7 @@ func TestComposeCycleDetailWithEvents(t *testing.T) {
 	jobs := []computeJobRef{}
 
 	// Unreadable cycle dir: events returned AND mapped into steps.
-	got := composeCycleDetail("app", "loop", "20261124T141001Z", nil, false, "no volume", jobs, evs)
+	got := composeCycleDetail("app", "loop", "20261124T141001Z", nil, false, "no volume", jobs, evs, nil)
 	if got["unavailable"] != "no volume" {
 		t.Errorf("unavailable = %v", got["unavailable"])
 	}
@@ -175,7 +175,7 @@ func TestComposeCycleDetailWithEvents(t *testing.T) {
 
 	// Cycle dir read with real steps: steps untouched, events added beside.
 	diskSteps := []cycleStep{{StepID: "engine_command", OK: true}}
-	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": diskSteps}, true, "", jobs, evs)
+	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": diskSteps}, true, "", jobs, evs, nil)
 	if s := got["steps"].([]cycleStep); len(s) != 1 || s[0].StepID != "engine_command" {
 		t.Errorf("disk steps replaced: %#v", got["steps"])
 	}
@@ -187,29 +187,29 @@ func TestComposeCycleDetailWithEvents(t *testing.T) {
 	}
 
 	// Cycle dir read but empty: filled from events.
-	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []cycleStep{}}, true, "", jobs, evs)
+	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []cycleStep{}}, true, "", jobs, evs, nil)
 	if s := got["steps"].([]cycleStep); len(s) != 2 {
 		t.Errorf("empty disk steps not filled: %#v", got["steps"])
 	}
 
 	// Kept with Keep: the dir holds only promoted.json. The mark stays, and the
 	// steps that ran are added from the events (both step shapes).
-	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []cycleStep{{StepID: "promoted", OK: true}}}, true, "", jobs, evs)
+	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []cycleStep{{StepID: "promoted", OK: true}}}, true, "", jobs, evs, nil)
 	if s, _ := got["steps"].([]any); len(s) != 3 || stepIDOf(s[0]) != "promoted" || stepIDOf(s[1]) != "observe" {
 		t.Errorf("a kept run lost its steps: %#v", got["steps"])
 	}
-	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []any{map[string]any{"step_id": "discarded"}}}, true, "", jobs, evs)
+	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []any{map[string]any{"step_id": "discarded"}}}, true, "", jobs, evs, nil)
 	if s, _ := got["steps"].([]any); len(s) != 3 || got["steps_source"] != "run_store" {
 		t.Errorf("a discarded run lost its steps: %#v", got["steps"])
 	}
 	// A mark beside real steps: untouched.
-	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []cycleStep{{StepID: "promoted"}, {StepID: "engine_command"}}}, true, "", jobs, evs)
+	got = composeCycleDetail("app", "loop", "ts", gin.H{"steps": []cycleStep{{StepID: "promoted"}, {StepID: "engine_command"}}}, true, "", jobs, evs, nil)
 	if s, ok := got["steps"].([]cycleStep); !ok || len(s) != 2 {
 		t.Errorf("real steps beside a mark were changed: %#v", got["steps"])
 	}
 
 	// Scheduler said "no such dir" but the store recorded the run: served.
-	got = composeCycleDetail("app", "loop", "ts", nil, false, "", jobs, evs)
+	got = composeCycleDetail("app", "loop", "ts", nil, false, "", jobs, evs, nil)
 	if got == nil || got["source"] != "run_store" {
 		t.Fatalf("store-recorded run 404'd: %#v", got)
 	}
@@ -217,7 +217,7 @@ func TestComposeCycleDetailWithEvents(t *testing.T) {
 
 func TestComposeCycleDetailWithoutEventsIsUnchanged(t *testing.T) {
 	jobs := []computeJobRef{}
-	got := composeCycleDetail("app", "loop", "ts", nil, false, "why", jobs, nil)
+	got := composeCycleDetail("app", "loop", "ts", nil, false, "why", jobs, nil, nil)
 	want := gin.H{"app": "app", "loop": "loop", "ts": "ts", "steps": []any{},
 		"unavailable": "why", "compute_jobs": jobs}
 	a, _ := json.Marshal(got)
@@ -225,11 +225,11 @@ func TestComposeCycleDetailWithoutEventsIsUnchanged(t *testing.T) {
 	if string(a) != string(b) {
 		t.Errorf("unavailable shape changed:\n got %s\nwant %s", a, b)
 	}
-	if composeCycleDetail("app", "loop", "ts", nil, false, "", jobs, nil) != nil {
+	if composeCycleDetail("app", "loop", "ts", nil, false, "", jobs, nil, nil) != nil {
 		t.Error("no dir, no reason, no store timeline must stay a 404")
 	}
 	data := gin.H{"steps": []cycleStep{}, "ok": true}
-	got = composeCycleDetail("app", "loop", "ts", data, true, "", jobs, nil)
+	got = composeCycleDetail("app", "loop", "ts", data, true, "", jobs, nil, nil)
 	if _, has := got["events"]; has {
 		t.Error("events key added with no events")
 	}

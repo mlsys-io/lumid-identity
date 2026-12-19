@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,17 @@ type appUpdate struct {
 }
 
 // installSources: installed app name → the slug it was installed from.
+// repoSlugRe is one xp.io repo, "<owner>/<name>": each part starts with a
+// letter or digit, so neither can be "." or "..".
+var repoSlugRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// repoSlugOK says whether s may be pasted into an xp.io /repos/ path. Install
+// payloads and an install's manifest are written by the user, so a slug read
+// from either is checked before it reaches a URL.
+func repoSlugOK(s string) bool {
+	return repoSlugRe.MatchString(s) && !strings.Contains(s, "..")
+}
+
 func installSources(sub string) map[string]string {
 	out := map[string]string{}
 	if common.DB == nil {
@@ -41,7 +53,7 @@ func installSources(sub string) map[string]string {
 		Order("created_at ASC").Limit(500).Find(&rows)
 	for _, r := range rows {
 		var p struct{ Slug, As string }
-		if json.Unmarshal([]byte(r.Payload), &p) != nil || !strings.Contains(p.Slug, "/") {
+		if json.Unmarshal([]byte(r.Payload), &p) != nil || !repoSlugOK(p.Slug) {
 			continue
 		}
 		name := p.As

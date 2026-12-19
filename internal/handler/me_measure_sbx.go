@@ -227,11 +227,15 @@ func msbxCreate(ctx context.Context) (msbxBox, error) {
 	return msbxBox{}, last
 }
 
+// msbxKill reads its config now and kills in the background: nothing waits for it.
 func msbxKill(box msbxBox) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	_, _, _ = msbxCall(ctx, http.MethodDelete, msbxAPI()+"/api/v1/sandboxes/"+url.PathEscape(box.ID), nil,
-		map[string]string{"X-API-Key": msbxKey()})
+	api, key := msbxAPI(), msbxKey()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _, _ = msbxCall(ctx, http.MethodDelete, api+"/api/v1/sandboxes/"+url.PathEscape(box.ID), nil,
+			map[string]string{"X-API-Key": key})
+	}()
 }
 
 // msbxRun runs one `mlab-job evaluate` and returns its stdout and the wall
@@ -242,6 +246,8 @@ func msbxRun(ctx context.Context, payload string) (string, float64, error) {
 	if err != nil {
 		return "", 0, err
 	}
+	// The kill takes ~1 s and nothing depends on it: settle the result first. The sandbox's own
+	// timeout (msbxRunTimeout) reaps it if this process dies before the call lands.
 	defer msbxKill(box)
 	put := map[string]string{"X-Access-Token": box.Token, "Content-Type": "application/octet-stream"}
 	if _, code, err := msbxCall(ctx, http.MethodPost, box.EnvdURL+"/files?username=user&path="+url.QueryEscape(msbxPayloadPath),

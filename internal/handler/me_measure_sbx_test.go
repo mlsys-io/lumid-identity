@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"lumid_identity/models"
 )
@@ -71,6 +72,9 @@ func fakeSandbox(t *testing.T, creates *int32, failCreates int32, stdout, exit s
 	})
 	srv = httptest.NewServer(mux)
 	t.Cleanup(func() {
+		for i := 0; i < 100 && handed.Load() > 0 && killed.Load() == 0; i++ {
+			time.Sleep(20 * time.Millisecond) // the kill runs after msbxRun returns
+		}
 		srv.Close()
 		if handed.Load() > 0 && killed.Load() == 0 {
 			t.Errorf("the sandbox was never killed")

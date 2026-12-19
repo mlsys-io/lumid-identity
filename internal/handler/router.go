@@ -291,6 +291,8 @@ func Register(r *gin.Engine) {
 			// Research Fleet jobs: run / get / cancel for FlowMesh compute
 			// graphs and Lumilake workflows, one id form and one status
 			// vocabulary (me_fleet_jobs.go). Writes run as the caller.
+			// Sandbox servers at every site (admin; proxies the broker roster).
+			me.GET("/fleet/sbx-roster", MeFleetSbxRoster)
 			me.POST("/fleet/jobs", MeFleetJobRun)
 			me.GET("/fleet/jobs", MeFleetJobList)
 			me.GET("/fleet/jobs/:id", MeFleetJobGet)

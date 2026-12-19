@@ -315,7 +315,7 @@ func TestGuideFrameOnRunsStream(t *testing.T) {
 			if err := json.Unmarshal([]byte(strings.TrimPrefix(l, "data: ")), &m); err != nil {
 				t.Fatal(err)
 			}
-			wantGuideFrame(t, m, "install", true, "ui")
+			wantGuideFrame(t, m, "install", true, "cli") // ticked from Claude Code, and the frame says so
 			return
 		case <-ctx.Done():
 			t.Fatal("no guide frame on /me/runs/stream")

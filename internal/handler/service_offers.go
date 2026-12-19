@@ -34,8 +34,9 @@ type appOffer struct {
 	About    string `json:"about"`
 	Executor string `json:"executor"`
 	// Command: an app-command service (round 12): the path of the command in
-	// the app's bundle. Only an admin publisher may offer one; it gets its own
-	// line "<app>.<id>" on the executor app-command.
+	// the app's bundle. It gets its own line "<app>.<id>" on the executor
+	// app-command. An admin's may be public; anyone else's serves only its own
+	// app's workflows (commandOfferFor).
 	Command string            `json:"command"`
 	Inputs  map[string]string `json:"inputs"`
 	Setup   map[string]any    `json:"setup"`
@@ -98,9 +99,9 @@ func offerRow(sub, app string, o appOffer, admin bool, rows []models.ServiceCata
 			return "", nil, nil, fmt.Sprintf("%s: a command service runs on %s, not %s", name, appCommandExecutor,
 				o.Executor)
 		}
-		if !admin {
+		if !admin && o.Public {
 			return "", nil, nil, fmt.Sprintf("%s: only apps Lumid publishes (an admin's) may offer a command "+
-				"service; it was not registered", name)
+				"service to other apps; drop public to offer it to this app's own workflows", name)
 		}
 		if len(o.Inputs) == 0 {
 			return "", nil, nil, fmt.Sprintf("%s: a command service declares its inputs (inputs: {name: what it "+

@@ -562,7 +562,7 @@ func MeMeasure(c *gin.Context) {
 				return
 			}
 		}
-		if off, refusal, isCommand := commandOfferFor(sub, b.Instrument); isCommand {
+		if off, refusal, isCommand := commandOfferFor(sub, b.Instrument, b.App); isCommand {
 			if refusal != nil {
 				fail(c, refusal.code, 1000+refusal.code, refusal.why)
 				return

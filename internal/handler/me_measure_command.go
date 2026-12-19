@@ -214,8 +214,11 @@ func splitOfferID(id string) (string, string) {
 
 // commandOfferFor resolves a name to a registered command service. isCommand
 // is false when the name is not one (the caller goes on as before); a refusal
-// is in words with its HTTP code.
-func commandOfferFor(sub, name string) (commandOffer, *moduleRefusal, bool) {
+// is in words with its HTTP code. callerApp is the app whose workflow asks:
+// a command service from an app that is not Lumid's own (a non-admin owner)
+// answers only its own app's workflows. Installing that app already runs its
+// code as the installer, so this adds no new trust.
+func commandOfferFor(sub, name, callerApp string) (commandOffer, *moduleRefusal, bool) {
 	s, found := catalogFor(name)
 	if !found || s.Executor != appCommandExecutor {
 		return commandOffer{}, nil, false
@@ -225,9 +228,12 @@ func commandOfferFor(sub, name string) (commandOffer, *moduleRefusal, bool) {
 		return commandOffer{}, &moduleRefusal{404, fmt.Sprintf("%s: that owner offers no %s; the service %s is "+
 			"called %s", name, s.ID, s.Title, s.ID)}, true
 	}
-	if s.OwnerSub == "" || !measureIsAdmin(s.OwnerSub) {
-		return commandOffer{}, &moduleRefusal{403, fmt.Sprintf("%s is not offered: only an app Lumid publishes "+
-			"(an admin's) may offer a command service", s.Title)}, true
+	if s.OwnerSub == "" {
+		return commandOffer{}, &moduleRefusal{403, fmt.Sprintf("%s is not offered: it has no owner", s.Title)}, true
+	}
+	if !measureIsAdmin(s.OwnerSub) && strings.TrimSpace(callerApp) != app {
+		return commandOffer{}, &moduleRefusal{403, fmt.Sprintf("%s works only inside the %s app: its workflows "+
+			"may call it, other apps may not", s.Title, app)}, true
 	}
 	mod, _, _, refusal := resolveModule(sub, s.OwnerSub+"/"+app+"."+id, "")
 	if refusal != nil {

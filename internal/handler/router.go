@@ -676,6 +676,9 @@ func Register(r *gin.Engine) {
 			me.GET("/runs/:run_id", MeRunDetail)
 			me.POST("/runs/:run_id/mark", deprecatedRoute("/api/v1/me/runs/:run_id/feedback"), MeRunMark)
 			me.GET("/runs/stream", MeRunsStream)
+			// Guide progress (me_guides.go): ticks show up on /runs/stream.
+			me.GET("/guides/:app/:guide", MeGuideGet)
+			me.PUT("/guides/:app/:guide/steps/:step", MeGuideStepPut)
 			me.GET("/refs/resolve", MeRefsResolve)
 			me.GET("/apps/:app/git", MeAppGit)
 			me.GET("/apps/:app/repo/tree", MeAppRepoTree)

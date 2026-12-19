@@ -10,6 +10,9 @@
 //   data: {"type":"started"|"state_changed"|"completed",
 //          "run":{...RunRow}}\n\n
 //
+// Also on this stream: "app_git" (xpio_stream.go) and the frames of the
+// per-user bus (me_stream_bus.go), e.g. {"type":"guide",app,guide,step,done}.
+//
 // Closes cleanly on client disconnect.
 
 package handler
@@ -54,6 +57,8 @@ func MeRunsStream(c *gin.Context) {
 
 	// app_git: pushes to the caller's apps (Redis) + the 60 s head-poll fallback.
 	appGitCh := startAppGit(c.Request.Context(), userID)
+	// Ready frames for this user (guide progress, …), from any replica.
+	busCh := subscribeMeStream(c.Request.Context(), userID)
 
 	for {
 		select {
@@ -65,6 +70,13 @@ func MeRunsStream(c *gin.Context) {
 				continue
 			}
 			writeAppGit(c, userID, m)
+		case f, ok := <-busCh:
+			if !ok {
+				busCh = nil
+				continue
+			}
+			fmt.Fprintf(c.Writer, "data: %s\n\n", f)
+			c.Writer.Flush()
 		case <-heartbeat.C:
 			// Keep proxies happy.
 			fmt.Fprintf(c.Writer, ": heartbeat %s\n\n", time.Now().UTC().Format(time.RFC3339))

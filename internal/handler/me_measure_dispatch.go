@@ -251,6 +251,7 @@ func appCommandSbxRun(key, sid string, plan measurePlan) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[measure-dispatch] command %s panicked: %v", fleetClip(key, 12), r)
+			endMeasureSessions(key, "the measurement stopped on an internal error")
 		}
 	}()
 	ref := dispatchRefPrefix + sid
@@ -658,7 +659,12 @@ func ownAppCommandOffer(sub, name string, mod appModule) (commandOffer, *moduleR
 		return commandOffer{}, &moduleRefusal{http.StatusForbidden, name + " runs a command; another person's " +
 			"command can be measured only once an admin publishes its app, which registers it as a service"}
 	}
-	repoOwner, repo := repoSlugFor(sub, app)
+	// Only a finished install names another owner's repo: a failed install of a repo the caller could not see
+	// must not make lum.id read it as its owner. Otherwise it is the caller's own app.
+	repoOwner, repo := sub, app
+	if src := installSources(sub)[app]; src != "" {
+		repoOwner, repo, _ = strings.Cut(src, "/")
+	}
 	bundle, err := commandBundleOf(repoOwner, repo)
 	if err != nil {
 		return commandOffer{}, &moduleRefusal{http.StatusServiceUnavailable, fmt.Sprintf("%s: which published "+
@@ -787,6 +793,7 @@ func moduleSbxRun(key, sid string, plan measurePlan, sub, app string) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[measure-dispatch] module %s panicked: %v", fleetClip(key, 12), r)
+			endMeasureSessions(key, "the measurement stopped on an internal error")
 		}
 	}()
 	ref := dispatchRefPrefix + sid
@@ -921,6 +928,7 @@ func gpuDispatchRun(key, sid string, plan measurePlan, sub, app string) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[measure-dispatch] gpu %s panicked: %v", fleetClip(key, 12), r)
+			endMeasureSessions(key, "the measurement stopped on an internal error")
 		}
 	}()
 	ref := dispatchRefPrefix + sid
@@ -1031,9 +1039,6 @@ func gpuDispatchAttempt(ctx context.Context, key, sid string, plan measurePlan) 
 				spec["gpu_product"] = product
 			}
 		}
-		if _, err := site.create(ctx, spec); err != nil {
-			return res, errDispatchInfra{fmt.Errorf("no sandbox for %s: %s", b.image, sessionErrWords(err))}
-		}
 		kind, gpus, vcpu := "cpu", 0, 2.0
 		if b.gpu {
 			kind, gpus, vcpu = "gpu", 1, 4
@@ -1042,10 +1047,15 @@ func gpuDispatchAttempt(ctx context.Context, key, sid string, plan measurePlan) 
 		if i > 0 {
 			id = newSessionID()
 		}
+		// The row comes first: a create that times out after sandbox-control made the box must still leave
+		// a row the cleanup ends (endSession deletes by name; 404 = it was never made).
 		b.started = time.Now()
 		b.session = openMeasureSession(id, &row, kind, sessionExecutorSbxctl, site.Site, b.name,
 			time.Duration(ttlH)*time.Hour, vcpu, gpus)
 		b.session.GPUType = product
+		if _, err := site.create(ctx, spec); err != nil {
+			return res, errDispatchInfra{fmt.Errorf("no sandbox for %s: %s", b.image, sessionErrWords(err))}
+		}
 	}
 	for _, b := range list {
 		if err := site.waitRunning(ctx, b.name, sessionGPUReady()); err != nil {

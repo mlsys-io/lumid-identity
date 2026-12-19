@@ -339,6 +339,15 @@ func endSession(s *models.SandboxSession, reason string) bool {
 	return true
 }
 
+// sessionLive: whether a session row is still open (unknown counts as not: the caller then cleans up).
+func sessionLive(id string) bool {
+	var n int64
+	if err := common.DB.Model(&models.SandboxSession{}).Where("id = ? AND ended_at IS NULL", id).Count(&n).Error; err != nil {
+		return false
+	}
+	return n > 0
+}
+
 func sessionKillNative(ctx context.Context, s *models.SandboxSession) error {
 	if s.Native == "" {
 		return nil
@@ -590,8 +599,15 @@ func sessionCreateCPU(c *gin.Context, row *models.SandboxSession, b sessionCreat
 		enc = "" // POST …/exec then says it cannot run commands; the app still has envd
 	}
 	row.Native, row.EnvdURL, row.EnvdToken, row.Status = box.ID, box.EnvdURL, enc, "ready"
-	common.DB.Model(&models.SandboxSession{}).Where("id = ?", row.ID).Updates(map[string]any{
+	// Guarded: a DELETE while create was in flight ended the row with no box to kill. Then this box is
+	// nobody's, so it goes now rather than living, unbilled and outside every limit, until its timeout.
+	res := common.DB.Model(&models.SandboxSession{}).Where("id = ? AND ended_at IS NULL", row.ID).Updates(map[string]any{
 		"native": box.ID, "envd_url": box.EnvdURL, "envd_token": enc, "status": "ready"})
+	if res.Error != nil || res.RowsAffected == 0 {
+		acct.kill(box)
+		refuse(c, http.StatusConflict, "gone", "This sandbox was ended while it was starting, so it was not kept.")
+		return
+	}
 	ok(c, "", gin.H{"id": row.ID, "kind": "cpu", "executor": sessionExecutorSbx,
 		"expires_at": row.ExpiresAt.UTC().Format(time.RFC3339), "envd_url": box.EnvdURL,
 		"envd_access_token": box.Token})
@@ -678,6 +694,17 @@ func sessionCreateGPU(c *gin.Context, row *models.SandboxSession, b sessionCreat
 	uj, _ := json.Marshal(urls)
 	row.URLs = string(uj)
 	common.DB.Model(&models.SandboxSession{}).Where("id = ?", row.ID).Update("urls", row.URLs)
+	// A DELETE while create was in flight found no box yet (404 = gone). Once create has answered, a later
+	// DELETE finds it, so this one check closes the window.
+	if !sessionLive(row.ID) {
+		dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer dcancel()
+		if err := site.del(dctx, row.Native); err != nil {
+			log.Printf("[sandbox-session] %s: delete after an end during create: %v", row.ID, err)
+		}
+		refuse(c, http.StatusConflict, "gone", "This sandbox was ended while it was starting, so it was not kept.")
+		return
+	}
 	go sessionGPUStart(*row, site, b.StartCmd, token)
 	ok(c, "", gin.H{"id": row.ID, "kind": "gpu", "executor": sessionExecutorSbxctl, "status": "starting",
 		"expires_at": row.ExpiresAt.UTC().Format(time.RFC3339), "urls": urls, "token": token, "image": tag})

@@ -32,4 +32,15 @@ func TestAppUpstreamIsTheInstalledSlug(t *testing.T) {
 	if got := appUpstreamSlug(user, "onboarding"); got != showcase {
 		t.Fatalf("own copy installed: %q, want the lineage/showcase path", got)
 	}
+	// Removed B/foo, then made their own foo: the old install no longer says where foo came from.
+	db.Create(&models.MeAppIntent{ID: "i-fork-up-3", UserSub: user, Action: "install", Status: "done",
+		Payload: `{"slug":"b-owner/foo"}`, CreatedAt: time.Now().Add(-2 * time.Hour)})
+	if got := appUpstreamSlug(user, "foo"); got != "b-owner/foo" {
+		t.Fatalf("installed foo: %q", got)
+	}
+	db.Create(&models.MeAppIntent{ID: "i-fork-up-4", UserSub: user, Action: "new_app", Status: "done",
+		Payload: `{"as":"foo"}`, CreatedAt: time.Now().Add(-time.Hour)})
+	if got := appUpstreamSlug(user, "foo"); got != "a3f48236-ffe9-4fb9-9548-6e044d5cd9c7/foo" {
+		t.Fatalf("made their own foo after installing b-owner/foo: %q", got)
+	}
 }

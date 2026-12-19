@@ -212,6 +212,31 @@ func splitOfferID(id string) (string, string) {
 	return id, ""
 }
 
+// installedFrom: whether sub ever finished installing app (under that name) from owner's repo.
+func installedFrom(sub, app, owner string) bool {
+	if common.DB == nil || owner == "" {
+		return false
+	}
+	var rows []models.MeAppIntent
+	common.DB.Select("payload").Where("user_sub = ? AND action = ? AND status = ?", sub, "install", "done").
+		Order("created_at DESC").Limit(500).Find(&rows)
+	for _, r := range rows {
+		var p struct{ Slug, As string }
+		if json.Unmarshal([]byte(r.Payload), &p) != nil {
+			continue
+		}
+		from, repo, found := strings.Cut(p.Slug, "/")
+		name := p.As
+		if name == "" {
+			name = repo
+		}
+		if found && from == owner && name == app {
+			return true
+		}
+	}
+	return false
+}
+
 // commandOfferFor resolves a name to a registered command service. isCommand
 // is false when the name is not one (the caller goes on as before); a refusal
 // is in words with its HTTP code. callerApp is the app whose workflow asks:
@@ -231,9 +256,18 @@ func commandOfferFor(sub, name, callerApp string) (commandOffer, *moduleRefusal,
 	if s.OwnerSub == "" {
 		return commandOffer{}, &moduleRefusal{403, fmt.Sprintf("%s is not offered: it has no owner", s.Title)}, true
 	}
-	if !measureIsAdmin(s.OwnerSub) && strings.TrimSpace(callerApp) != app {
-		return commandOffer{}, &moduleRefusal{403, fmt.Sprintf("%s works only inside the %s app: its workflows "+
-			"may call it, other apps may not", s.Title, app)}, true
+	if !measureIsAdmin(s.OwnerSub) {
+		if strings.TrimSpace(callerApp) != app {
+			return commandOffer{}, &moduleRefusal{403, fmt.Sprintf("%s works only inside the %s app: its workflows "+
+				"may call it, other apps may not", s.Title, app)}, true
+		}
+		// Offer ids are "<app>.<id>" with no owner, first come first served. Answer only the owner and people
+		// who installed this app from that owner (a fork starts from such an install), so someone who
+		// registers the same app name first cannot run their code with your bearer.
+		if sub != s.OwnerSub && !installedFrom(sub, app, s.OwnerSub) {
+			return commandOffer{}, &moduleRefusal{403, fmt.Sprintf("%s is offered by another owner's app called "+
+				"%s, not the one you installed, so it does not run for you", s.Title, app)}, true
+		}
 	}
 	mod, _, _, refusal := resolveModule(sub, s.OwnerSub+"/"+app+"."+id, "")
 	if refusal != nil {

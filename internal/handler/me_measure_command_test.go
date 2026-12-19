@@ -706,9 +706,19 @@ func TestCommandServiceRefusalsAndCaps(t *testing.T) {
 		t.Fatalf("non-admin offer from another app = %d %s", code, msg)
 	}
 	own := strings.Replace(cmdBody(app, in(5), run), `"app":"my-lab"`, `"app":"`+app+`"`, 1)
+	// The same app name is not enough: offer ids carry no owner, so someone who registered this name first
+	// must not run their code for a caller whose app came from elsewhere (review of #364, 12-19).
+	if code, _, msg = cmdCall(t, "POST", "/api/v1/me/measure", own, callerTok); code != http.StatusForbidden ||
+		!strings.Contains(msg, "offered by another owner's app called "+app) {
+		t.Fatalf("non-admin offer, caller's app not installed from its owner = %d %s", code, msg)
+	}
+	inst := models.MeAppIntent{ID: fmt.Sprintf("i-cmd-from-%d", time.Now().UnixNano()), UserSub: caller,
+		Action: "install", Status: "done", Payload: `{"slug":"` + owner + `/` + app + `"}`, CreatedAt: time.Now()}
+	common.DB.Create(&inst)
+	t.Cleanup(func() { common.DB.Delete(&models.MeAppIntent{}, "id = ?", inst.ID) })
 	if code, _, msg = cmdCall(t, "POST", "/api/v1/me/measure", own, callerTok); code == http.StatusForbidden ||
 		strings.Contains(msg, "works only inside") {
-		t.Fatalf("non-admin offer from its own app = %d %s", code, msg)
+		t.Fatalf("non-admin offer from its own app, installed from its owner = %d %s", code, msg)
 	}
 	res, err := registerOffers(common.DB, owner, app+"x",
 		[]appOffer{{ID: "evaluate", Command: "evaluate", Public: true, Inputs: map[string]string{"a": "b"}}}, false)

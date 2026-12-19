@@ -40,7 +40,8 @@ type localSbx struct {
 	mu       sync.Mutex
 	creates  int
 	kills    int
-	refuse   int // answer creates with this status
+	refuse   int    // answer creates with this status
+	onCreate func() // runs while a create is in flight
 	lastEnvs map[string]string
 	lastCmd  string
 }
@@ -55,8 +56,11 @@ func newLocalSbx(t *testing.T) *localSbx {
 		}
 		f.mu.Lock()
 		f.creates++
-		n, refuse := f.creates, f.refuse
+		n, refuse, during := f.creates, f.refuse, f.onCreate
 		f.mu.Unlock()
+		if during != nil {
+			during()
+		}
 		if refuse != 0 {
 			w.WriteHeader(refuse)
 			return
@@ -432,6 +436,42 @@ func TestCPUSandboxCreateRefused(t *testing.T) {
 	common.DB.Model(&models.SandboxSession{}).Where("user_sub = ? AND ended_at IS NULL", owner).Count(&n)
 	if n != 0 {
 		t.Fatal("a refused create left an open session")
+	}
+}
+
+// A DELETE while the create is in flight ends the row with no box to kill. The box that create then
+// returns must go too, not live unbilled outside every limit (review of #364, 12-19).
+func TestCPUSandboxEndedWhileStartingIsKilled(t *testing.T) {
+	ownerPAT, _, owner, _ := sessionTestSetup(t)
+	fake := newLocalSbx(t)
+	fake.onCreate = func() {
+		var open []models.SandboxSession
+		common.DB.Where("user_sub = ? AND ended_at IS NULL", owner).Find(&open)
+		for i := range open {
+			endSession(&open[i], "you ended it")
+		}
+	}
+	code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":300,"app":"a"}`, ownerPAT)
+	if code != http.StatusConflict || env["error"] != "gone" || env["envd_access_token"] != nil {
+		t.Fatalf("code=%d env=%v", code, env)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fake.mu.Lock()
+		kills := fake.kills
+		fake.mu.Unlock()
+		if kills == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the box create returned was not killed (kills=%d)", kills)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var n int64
+	common.DB.Model(&models.SandboxSession{}).Where("user_sub = ? AND (ended_at IS NULL OR status = 'ready')", owner).Count(&n)
+	if n != 0 {
+		t.Fatal("the ended session was brought back to ready")
 	}
 }
 

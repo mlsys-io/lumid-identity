@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -251,10 +252,20 @@ func TestAppCommandFallsBackToTheScheduler(t *testing.T) {
 func TestOwnAppCommandOffer(t *testing.T) {
 	_, _, owner, _ := sessionTestSetup(t)
 	old := commandBundleOf
-	commandBundleOf = func(_, _ string) (string, error) { return "abcdef1", nil }
+	var read []string // the repos lum.id read a bundle from
+	commandBundleOf = func(o, r string) (string, error) { read = append(read, o+"/"+r); return "abcdef1", nil }
 	t.Cleanup(func() { commandBundleOf = old })
 	mod := appModule{ID: "grade", Command: "grade", Inputs: map[string]string{"answer": "?"}, Share: "everyone", Public: true}
+	// A FAILED install of someone's private repo under this name must not make lum.id read that repo as its
+	// owner (review of #364, 12-19): only a finished install names another owner's repo.
+	failed := models.MeAppIntent{ID: fmt.Sprintf("i-own-failed-%d", time.Now().UnixNano()), UserSub: owner,
+		Action: "install", Status: "failed", Payload: `{"slug":"victim/private","as":"tutorial"}`, CreatedAt: time.Now()}
+	common.DB.Create(&failed)
+	t.Cleanup(func() { common.DB.Delete(&models.MeAppIntent{}, "id = ?", failed.ID) })
 	o, why := ownAppCommandOffer(owner, "tutorial.grade", mod)
+	if len(read) != 1 || read[0] != owner+"/tutorial" || o.Repo != owner+"/tutorial" {
+		t.Fatalf("read %v, repo %q: want the caller's own tutorial", read, o.Repo)
+	}
 	if why != nil || o.Module.Share != "you" || o.Module.Public || o.Bundle != "abcdef1" || o.Service.OwnerSub != owner {
 		t.Fatalf("offer = %+v %v", o, why)
 	}

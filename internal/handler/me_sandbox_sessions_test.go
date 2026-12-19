@@ -1026,6 +1026,9 @@ func TestGPUTweetsTemplateAsksForItsSize(t *testing.T) {
 	if code != 400 || !strings.Contains(fmt.Sprint(env["words"]), "not offered") {
 		t.Fatalf("old name: %d %v", code, env)
 	}
+	if sessionGPUSize("gpu-chem-aimnet2") != "c4m8" || sessionGPUSize("gpu-cuda") != "" {
+		t.Fatal("sessionGPUSize defaults")
+	}
 	if sizeVCPU("c2m2", 2) != 2 || sizeVCPU("", 2) != 2 || sizeVCPU("c16m32", 2) != 16 || sizeVCPU("cxm", 2) != 2 {
 		t.Fatal("sizeVCPU")
 	}

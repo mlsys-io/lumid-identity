@@ -890,7 +890,7 @@ func TestGPUSandboxFromTemplateRunsOnSbx(t *testing.T) {
 	body := fake.lastCreate
 	fake.mu.Unlock()
 	gpu, _ := body["gpu"].(map[string]any)
-	if body["template"] != "gpu-cuda" || gpu["mem_mib"] != float64(16311) || gpu["sm_pct"] != float64(66) {
+	if body["template"] != "gpu-cuda" || gpu["mem_mib"] != float64(8155) || gpu["sm_pct"] != float64(33) {
 		t.Fatalf("create body = %v", body)
 	}
 	if ts, _ := body["timeout_s"].(float64); ts < 300 || ts > 400 {

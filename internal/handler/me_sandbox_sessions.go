@@ -182,8 +182,10 @@ var sessionGPUShares = map[string]struct {
 	gpu   map[string]any
 	cards float64
 }{
-	"card":  {map[string]any{"count": 1}, 1},
-	"third": {map[string]any{"mem_mib": 16311, "sm_pct": 66}, 1.0 / 3},
+	"card": {map[string]any{"count": 1}, 1},
+	// A third of the 23.5 GiB RTX PRO 4000 (the service's 1/3 slice). 16311 MiB / 66 % is its 2/3 slice:
+	// asked for as a "third" until 12-19, it lent twice what the 2-card cap counted.
+	"third": {map[string]any{"mem_mib": 8155, "sm_pct": 33}, 1.0 / 3},
 }
 
 // sessionCards: how much of a card a session holds (a third counts 1/3).

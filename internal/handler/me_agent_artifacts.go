@@ -146,11 +146,11 @@ func toolSaveArtifact(userID string, args map[string]any) (map[string]any, bool)
 	srcTool, _ := args["source_tool"].(string)
 
 	title = strings.TrimSpace(title)
-	content = strings.TrimSpace(content)
+	// Content is kept byte for byte: a patch or a file loses meaning when its last newline is cut.
 	if title == "" {
 		return map[string]any{"error": "title required"}, false
 	}
-	if content == "" {
+	if strings.TrimSpace(content) == "" {
 		return map[string]any{"error": "content required"}, false
 	}
 	kind, kindOK := normalizeArtifactKind(kind)
@@ -311,12 +311,12 @@ func MeArtifactCreate(c *gin.Context) {
 		return
 	}
 	title := strings.TrimSpace(body.Title)
-	content := strings.TrimSpace(body.Content)
+	content := body.Content // kept byte for byte (see toolSaveArtifact)
 	if title == "" {
 		fail(c, http.StatusBadRequest, 1400, "title required")
 		return
 	}
-	if content == "" {
+	if strings.TrimSpace(content) == "" {
 		fail(c, http.StatusBadRequest, 1400, "content required")
 		return
 	}

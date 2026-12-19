@@ -209,9 +209,10 @@ func noFrame(t *testing.T, ch <-chan []byte) {
 	}
 }
 
-func wantGuideFrame(t *testing.T, m map[string]any, step string, done bool) {
+func wantGuideFrame(t *testing.T, m map[string]any, step string, done bool, via string) {
 	t.Helper()
-	want := map[string]any{"type": "guide", "app": "onboarding", "guide": "lumid-101", "step": step, "done": done}
+	want := map[string]any{"type": "guide", "app": "onboarding", "guide": "lumid-101", "step": step, "done": done,
+		"via": via}
 	if fmt.Sprint(m) != fmt.Sprint(want) {
 		t.Errorf("frame = %v, want %v", m, want)
 	}
@@ -243,13 +244,18 @@ func TestGuideTickPublishesFrame(t *testing.T) {
 				time.Sleep(100 * time.Millisecond) // let SUBSCRIBE land before the publish
 			}
 			guideCall(t, r, ta, "PUT", base+"/steps/install", `{"done":true}`)
-			wantGuideFrame(t, recvFrame(t, mine), "install", true)
+			wantGuideFrame(t, recvFrame(t, mine), "install", true, "ui")
 			guideCall(t, r, ta, "PUT", base+"/steps/install", `{"done":true}`) // no change
 			noFrame(t, mine)
 			guideCall(t, r, ta, "PUT", base+"/steps/install", `{"done":false}`)
-			wantGuideFrame(t, recvFrame(t, mine), "install", false)
+			wantGuideFrame(t, recvFrame(t, mine), "install", false, "ui")
 			guideCall(t, r, ta, "PUT", base+"/steps/install", `{"done":false}`) // no change
 			noFrame(t, mine)
+			// A Claude Code tick says so, so an open rail does not offer to undo it as the person's own.
+			guideCall(t, r, ta, "PUT", base+"/steps/check-setup", `{"done":true,"via":"cli"}`)
+			wantGuideFrame(t, recvFrame(t, mine), "check-setup", true, "cli")
+			guideCall(t, r, ta, "PUT", base+"/steps/check-setup", `{"done":false,"via":"cli"}`)
+			wantGuideFrame(t, recvFrame(t, mine), "check-setup", false, "cli")
 			noFrame(t, theirs)
 		})
 	}
@@ -309,7 +315,7 @@ func TestGuideFrameOnRunsStream(t *testing.T) {
 			if err := json.Unmarshal([]byte(strings.TrimPrefix(l, "data: ")), &m); err != nil {
 				t.Fatal(err)
 			}
-			wantGuideFrame(t, m, "install", true)
+			wantGuideFrame(t, m, "install", true, "ui")
 			return
 		case <-ctx.Done():
 			t.Fatal("no guide frame on /me/runs/stream")

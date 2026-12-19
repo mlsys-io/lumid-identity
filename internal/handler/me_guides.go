@@ -116,9 +116,12 @@ func setGuideStep(db *gorm.DB, g guideRef, step string, done bool, via string, n
 
 var errGuideFull = errors.New("guide full")
 
-// guideFrame is the SSE frame for one change.
-func guideFrame(g guideRef, step string, done bool) []byte {
-	b, _ := json.Marshal(map[string]any{"type": "guide", "app": g.app, "guide": g.guide, "step": step, "done": done})
+// guideFrame is the SSE frame for one change. via says who ticked it (ui, cli
+// or auto), so an open rail shows a Claude Code tick as Claude Code's, not as
+// one the person pressed and may undo.
+func guideFrame(g guideRef, step string, done bool, via string) []byte {
+	b, _ := json.Marshal(map[string]any{"type": "guide", "app": g.app, "guide": g.guide, "step": step,
+		"done": done, "via": via})
 	return b
 }
 
@@ -176,7 +179,7 @@ func MeGuideStepPut(c *gin.Context) {
 		return
 	}
 	if changed {
-		publishMeStreamFrame(g.user, guideFrame(g, step, *body.Done))
+		publishMeStreamFrame(g.user, guideFrame(g, step, *body.Done, via))
 	}
 	steps, err := guideSteps(common.DB, g)
 	if err != nil {

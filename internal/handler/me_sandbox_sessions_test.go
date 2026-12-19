@@ -42,6 +42,7 @@ type localSbx struct {
 	kills    int
 	refuse   int    // answer creates with this status
 	onCreate func() // runs while a create is in flight
+	failDels int    // answer this many deletes with 500 first
 	lastEnvs map[string]string
 	lastCmd  string
 }
@@ -74,8 +75,17 @@ func newLocalSbx(t *testing.T) *localSbx {
 	mux.HandleFunc("/api/v1/sandboxes/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete && r.Header.Get("X-API-Key") == testSbxKey {
 			f.mu.Lock()
-			f.kills++
+			fail := f.failDels > 0
+			if fail {
+				f.failDels--
+			} else {
+				f.kills++
+			}
 			f.mu.Unlock()
+			if fail {
+				w.WriteHeader(500)
+				return
+			}
 		}
 		w.WriteHeader(200)
 	})
@@ -504,6 +514,85 @@ func TestSandboxQuotaAndBudgetRefusals(t *testing.T) {
 	code, _, env = sessionCall(t, "POST", "/api/v1/me/sandboxes", body, ownerPAT)
 	if words, _ := env["words"].(string); code != 402 || env["error"] != "budget" || !strings.Contains(words, "today's") {
 		t.Fatalf("over the daily budget: %d %v", code, env)
+	}
+}
+
+// The daily dollar cap bounds a session's length to what is left of it, and
+// refuses one that could not run a minute.
+func TestSessionDollarCapBoundsTimeout(t *testing.T) {
+	ownerPAT, _, owner, _ := sessionTestSetup(t)
+	newLocalSbx(t)
+	perS := sessionEstimate("cpu", 3600).USD / 3600
+	if perS <= 0 {
+		t.Skip("no CPU rate configured")
+	}
+	scale := float64(lineScale(owner))
+	if scale <= 0 {
+		t.Skip("no per-person cap for this role")
+	}
+	t.Setenv("SANDBOX_SESSION_DAILY_USD", fmt.Sprint(perS*600/scale))
+	code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":3600,"app":"a"}`, ownerPAT)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, env)
+	}
+	var row models.SandboxSession
+	common.DB.Where("user_sub = ?", owner).Order("created_at DESC").First(&row)
+	if left := time.Until(row.ExpiresAt); left > 11*time.Minute || left < 8*time.Minute {
+		t.Fatalf("a 600 s budget gave a session %v", left)
+	}
+	// Almost nothing left: refused in words, not started.
+	t.Setenv("SANDBOX_SESSION_DAILY_USD", fmt.Sprint(perS*30/scale))
+	common.DB.Model(&models.SandboxSession{}).Where("user_sub = ?", owner).Updates(map[string]any{"created_at": time.Now().Add(-48 * time.Hour)})
+	code, _, env = sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":3600,"app":"a"}`, ownerPAT)
+	if words, _ := env["words"].(string); code != 402 || !strings.Contains(words, "less than a minute") {
+		t.Fatalf("under a minute left: %d %v", code, env)
+	}
+}
+
+// A failed delete is retried, so the box does not live to its timeout.
+func TestSessionDeleteIsRetried(t *testing.T) {
+	ownerPAT, _, owner, _ := sessionTestSetup(t)
+	fake := newLocalSbx(t)
+	old := sessionKillRetryAfter
+	sessionKillRetryAfter = []time.Duration{10 * time.Millisecond, 10 * time.Millisecond, 10 * time.Millisecond}
+	t.Cleanup(func() { sessionKillRetryAfter = old })
+	code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":300,"app":"a"}`, ownerPAT)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, env)
+	}
+	fake.mu.Lock()
+	fake.failDels = 2
+	fake.mu.Unlock()
+	var row models.SandboxSession
+	common.DB.Where("user_sub = ? AND ended_at IS NULL", owner).First(&row)
+	if code, _, env := sessionCall(t, "DELETE", "/api/v1/me/sandboxes/"+row.ID, "", ownerPAT); code != 200 {
+		t.Fatalf("delete: %d %v", code, env)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fake.mu.Lock()
+		kills := fake.kills
+		fake.mu.Unlock()
+		if kills == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the box was not deleted on retry (kills=%d)", kills)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestRepoSlugOK(t *testing.T) {
+	for _, ok := range []string{"4886ae45-8471-4e6d-87a5-b8e8257ad112/onboarding", "a/b.c", "Owner_1/app-2"} {
+		if !repoSlugOK(ok) {
+			t.Errorf("%q refused", ok)
+		}
+	}
+	for _, bad := range []string{"", "onboarding", "a/..", "../b", "a/b/c", "a/.hidden", "a/b..c", "a/b?x", "/a/b"} {
+		if repoSlugOK(bad) {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }
 

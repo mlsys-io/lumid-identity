@@ -125,7 +125,7 @@ func appUpstreamSlug(userID, app string) string {
 	var m struct {
 		ForkOf string `json:"fork_of"`
 	}
-	if json.Unmarshal(b, &m) != nil || m.ForkOf == "" || !strings.Contains(m.ForkOf, "/") {
+	if json.Unmarshal(b, &m) != nil || !repoSlugOK(m.ForkOf) {
 		return fallback
 	}
 	if code, _, err := xpcloudJSON(http.MethodGet,
@@ -143,7 +143,7 @@ func MeAppFork(c *gin.Context) {
 		return
 	}
 	app := c.Param("app")
-	if !slugRe.MatchString(app) {
+	if !slugRe.MatchString(app) || strings.Contains(app, "..") {
 		fail(c, http.StatusBadRequest, 1400, "invalid app")
 		return
 	}
@@ -155,7 +155,7 @@ func MeAppFork(c *gin.Context) {
 	if newName == "" {
 		newName = app
 	}
-	if !slugRe.MatchString(newName) {
+	if !slugRe.MatchString(newName) || strings.ContainsAny(newName, "/\\") || strings.Contains(newName, "..") {
 		fail(c, http.StatusBadRequest, 1400, "invalid fork name")
 		return
 	}
@@ -206,7 +206,7 @@ func MeAppPublish(c *gin.Context) {
 		return
 	}
 	app := c.Param("app")
-	if !slugRe.MatchString(app) {
+	if !slugRe.MatchString(app) || strings.Contains(app, "..") {
 		fail(c, http.StatusBadRequest, 1400, "invalid app")
 		return
 	}
@@ -263,7 +263,7 @@ func MeAppPropose(c *gin.Context) {
 		return
 	}
 	app := c.Param("app")
-	if !slugRe.MatchString(app) {
+	if !slugRe.MatchString(app) || strings.Contains(app, "..") {
 		fail(c, http.StatusBadRequest, 1400, "invalid app")
 		return
 	}

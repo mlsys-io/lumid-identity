@@ -259,36 +259,69 @@ func sessionQuotaRefusal(sub, kind string) (string, float64) {
 	return "", left
 }
 
+// sessionEstimate: what a session of kind would use if it lived timeoutS
+// seconds (one card for a GPU session; its card type is not known yet, so the
+// default GPU rate prices it).
+func sessionEstimate(kind string, timeoutS int) budgetEstimate {
+	var e budgetEstimate
+	if kind == "gpu" {
+		e.GPUS = float64(timeoutS)
+	} else {
+		e.CPUS = float64(timeoutS) * sessionVCPU()
+	}
+	e.USD = currentRates().cost(e.GPUS, e.CPUS, "")
+	return e
+}
+
 // sessionBudgetRefusal: why the caller's budget cannot pay for another session
-// (402), "" when it can. A daily dollar cap per person (by role), then the
-// app's and the workflow's own compute.budget — the same words as a measurement.
-func sessionBudgetRefusal(sub, app, workflow string) string {
+// (402), "" when it can, and the timeout it may have. A daily dollar cap per
+// person (by role) bounds the session's length to what is left of it, as the
+// daily minutes do; the app's and the workflow's own compute.budget are checked
+// against the session's whole length, in the same words as a measurement.
+//
+// A caller with no run claim names the app itself, so it chooses which app's
+// budget is checked. That is the person's own limit on their own app; app code
+// always runs with a run claim, so an app cannot step around its own budget.
+func sessionBudgetRefusal(sub, app, workflow, kind string, timeoutS int) (string, int) {
 	if scale := lineScale(sub); scale > 0 {
 		if limit := llmEnvFloat("SANDBOX_SESSION_DAILY_USD", 5) * float64(scale); limit > 0 {
 			_, _, spent := sessionSpent(sub, "", "", time.Now().UTC().Truncate(24*time.Hour))
 			if spent >= limit {
-				return fmt.Sprintf("You have used today's %s for sandboxes. It resets at 00:00 UTC.", fmtBudgetUSD(limit))
+				return fmt.Sprintf("You have used today's %s for sandboxes. It resets at 00:00 UTC.", fmtBudgetUSD(limit)), 0
+			}
+			if perS := sessionEstimate(kind, 3600).USD / 3600; perS > 0 {
+				if fit := (limit - spent) / perS; fit < float64(timeoutS) {
+					if fit < 60 {
+						return fmt.Sprintf("You have %s of today's %s for sandboxes left, less than a minute of a %s "+
+							"sandbox. It resets at 00:00 UTC.", fmtBudgetUSD(limit-spent), fmtBudgetUSD(limit),
+							kindUpper(kind)), 0
+					}
+					timeoutS = int(fit) // what is left of today's dollars bounds it
+				}
 			}
 		}
 	}
 	if app == "" {
-		return ""
+		return "", timeoutS
 	}
+	est := sessionEstimate(kind, timeoutS)
 	sb := appBudgets(sub, app)
 	check := func(b computeBudget, scope, wf string) string {
 		if b.empty() {
 			return ""
 		}
 		s := usageSpent(sub, app, wf, b.since(time.Now()))
-		return budgetWords(b, budgetSpend{GPUS: s.GPUS, CPUS: s.CPUS, USD: s.USD}, budgetEstimate{}, scope)
+		return budgetWords(b, budgetSpend{GPUS: s.GPUS, CPUS: s.CPUS, USD: s.USD}, est, scope)
 	}
 	if why := check(sb.App, budgetScope(app), ""); why != "" {
-		return why
+		return why + ". Ask for a shorter timeout_s, or raise the budget.", 0
 	}
 	if wb, ok := sb.Workflows[workflow]; ok && workflow != "" {
-		return check(wb, "The "+workflow+" workflow's budget", workflow)
+		if why := check(wb, "The "+workflow+" workflow's budget", workflow); why != "" {
+			return why + ". Ask for a shorter timeout_s, or raise the budget.", 0
+		}
 	}
-	return ""
+	return "", timeoutS
 }
 
 // sessionUsageInto adds the caller's sessions to a usage summary (usageSpent).
@@ -334,9 +367,36 @@ func endSession(s *models.SandboxSession, reason string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := sessionKillNative(ctx, s); err != nil {
-		log.Printf("[sandbox-session] %s: delete: %v", s.ID, err) // its own timeout reaps it
+		log.Printf("[sandbox-session] %s: delete: %v (retrying)", s.ID, err)
+		go sessionKillRetry(*s)
 	}
 	return true
+}
+
+// sessionKillRetryAfter: the waits between further delete attempts. The row is
+// already ended and charged, so a box that outlives it runs on lum.id's
+// account until the service's own lifetime (the session's timeout + 60 s)
+// reaps it; the retries keep that window short. A var so tests need not wait.
+var sessionKillRetryAfter = []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute}
+
+func sessionKillRetry(s models.SandboxSession) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[sandbox-session] %s: delete retry panicked: %v", s.ID, r)
+		}
+	}()
+	for i, wait := range sessionKillRetryAfter {
+		time.Sleep(wait)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := sessionKillNative(ctx, &s)
+		cancel()
+		if err == nil {
+			log.Printf("[sandbox-session] %s: deleted on retry %d", s.ID, i+1)
+			return
+		}
+		log.Printf("[sandbox-session] %s: delete retry %d: %v", s.ID, i+1, err)
+	}
+	log.Printf("[sandbox-session] %s: delete gave up; its own lifetime reaps it", s.ID)
 }
 
 // sessionLive: whether a session row is still open (unknown counts as not: the caller then cleans up).
@@ -542,7 +602,8 @@ func MeSandboxCreate(c *gin.Context) {
 	if minutesLeft > 0 && float64(timeout) > minutesLeft*60 {
 		timeout = int(minutesLeft * 60) // what is left of today's minutes bounds it
 	}
-	if why := sessionBudgetRefusal(sub, b.App, workflow); why != "" {
+	why, timeout = sessionBudgetRefusal(sub, b.App, workflow, b.Kind, timeout)
+	if why != "" {
 		refuse(c, http.StatusPaymentRequired, "budget", why)
 		return
 	}

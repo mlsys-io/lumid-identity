@@ -348,6 +348,17 @@ func MeUpdateAppConfig(c *gin.Context) {
 // Folder names are ids (no dots, so never ".."). Mirrors the LumidOS picker's rule.
 var workflowDefFileRe = regexp.MustCompile(`^(workflows/[A-Za-z0-9._-]+\.ya?ml|notes/[A-Za-z0-9._-]+\.md|commands/[A-Za-z0-9_]+\.py|data/sets/[A-Za-z0-9._-]+\.(json|jsonl|csv)|` + agentFilePattern + `)$`)
 
+// guideFileRe: an app's guide (`guide/<id>.yaml`, onboarding v0.2) — READ-ONLY
+// here. Studio's guide rail and LumidOS guide_get read it through GET /files;
+// PUT /config does not carry it (guides change through git, like code).
+var guideFileRe = regexp.MustCompile(`^guide/[A-Za-z0-9._-]+\.ya?ml$`)
+
+// appFileReadable: what GET /files may serve — every definition file PUT
+// /config may write, plus the read-only guides.
+func appFileReadable(rel string) bool {
+	return workflowDefFileRe.MatchString(rel) || guideFileRe.MatchString(rel)
+}
+
 const agentFilePattern = `agents/[A-Za-z0-9_-]+/(prompt\.md|cards/[A-Za-z0-9._-]+\.md|versions/[A-Za-z0-9_-]+/(prompt\.md|cards/[A-Za-z0-9._-]+\.md))`
 
 // MeAppFile — GET /me/apps/:app/files?path=<rel>
@@ -386,8 +397,8 @@ func MeAppFile(c *gin.Context) {
 	}
 	app := c.Param("app")
 	rel := normAppFileRel(c.Query("path"))
-	if !slugRe.MatchString(app) || rel != c.Query("path") || !workflowDefFileRe.MatchString(rel) {
-		fail(c, http.StatusBadRequest, 1400, "path must be workflows/<n>.yaml, notes/<n>.md or commands/<n>.py")
+	if !slugRe.MatchString(app) || rel != c.Query("path") || !appFileReadable(rel) {
+		fail(c, http.StatusBadRequest, 1400, "path must be workflows/<n>.yaml, notes/<n>.md, commands/<n>.py or guide/<n>.yaml")
 		return
 	}
 	b, source, deleted := readAppFileFor(userID, app, rel)

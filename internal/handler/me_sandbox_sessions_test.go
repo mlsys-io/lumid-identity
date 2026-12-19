@@ -763,3 +763,102 @@ func TestSbxDecodeCapsOutput(t *testing.T) {
 		t.Fatal("an absurd envelope length must be an error")
 	}
 }
+
+// A grader's command bearer (aud lumid-measure) may use sandboxes as its caller while its
+// measurement is open, and only the ones it made; they end with the measurement.
+func TestCommandBearerUsesOnlyItsOwnSandboxes(t *testing.T) {
+	ownerPAT, otherPAT, owner, _ := sessionTestSetup(t)
+	fake := newLocalSbx(t)
+	var u models.User
+	common.DB.First(&u, "id = ?", owner)
+	row := dispatchRow(t, owner, "onboarding.grade_polar", appCommandExecutor, map[string]any{"offer": "onboarding.grade_polar"})
+	bearer, _, err := commandBearerFor(&u, row.Key, 60, "onboarding", "speed_up_polar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { common.DB.Where("run_id = ?", appCommandRunPrefix+row.Key).Delete(&models.SandboxSession{}) })
+
+	// The owner's own sandbox, made with their PAT.
+	code, data, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":300,"app":"onboarding"}`, ownerPAT)
+	if code != 200 {
+		t.Fatalf("owner create: %d %v", code, env)
+	}
+	ownID, _ := data["id"].(string)
+
+	// The grader's: its run id and the caller's app and workflow, whatever the body says.
+	code, data, env = sessionCall(t, "POST", "/api/v1/me/sandboxes",
+		`{"kind":"cpu","timeout_s":300,"app":"other","run_id":"x"}`, bearer)
+	if code != 200 {
+		t.Fatalf("grader create: %d %v", code, env)
+	}
+	gradID, _ := data["id"].(string)
+	var s models.SandboxSession
+	common.DB.First(&s, "id = ?", gradID)
+	if s.UserSub != owner || s.RunID != appCommandRunPrefix+row.Key || s.App != "onboarding" ||
+		s.Workflow != "speed_up_polar" || s.Measure != "" {
+		t.Fatalf("grader's row = %+v", s)
+	}
+
+	// It lists, runs in and could end only its own.
+	_, list, _ := sessionCall(t, "GET", "/api/v1/me/sandboxes", "", bearer)
+	if l, _ := list["sandboxes"].([]any); len(l) != 1 || l[0].(map[string]any)["id"] != gradID {
+		t.Fatalf("grader's list = %v", list)
+	}
+	if code, out, _ := sessionCall(t, "POST", "/api/v1/me/sandboxes/"+gradID+"/exec", `{"cmd":"echo ok"}`, bearer); code != 200 || out["stdout"] != "ok\n" {
+		t.Fatalf("grader exec: %d %v", code, out)
+	}
+	for _, m := range []string{"POST /exec", "DELETE "} {
+		method, suffix, _ := strings.Cut(m, " ")
+		if code, _, env := sessionCall(t, method, "/api/v1/me/sandboxes/"+ownID+suffix, `{"cmd":"true"}`, bearer); code != 404 {
+			t.Fatalf("%s on the owner's own sandbox with the bearer: %d %v", m, code, env)
+		}
+	}
+	// The owner still sees both; another user sees neither.
+	_, list, _ = sessionCall(t, "GET", "/api/v1/me/sandboxes", "", ownerPAT)
+	if l, _ := list["sandboxes"].([]any); len(l) != 2 {
+		t.Fatalf("owner's list = %v", list)
+	}
+	if code, _, _ := sessionCall(t, "POST", "/api/v1/me/sandboxes/"+gradID+"/exec", `{"cmd":"true"}`, otherPAT); code != 404 {
+		t.Fatalf("another user on the grader's sandbox: %d", code)
+	}
+
+	// Once the measurement settles, the bearer is refused and the reaper ends its sandbox (not the owner's).
+	common.DB.Model(&models.MeasureResult{}).Where("mkey = ?", row.Key).Update("status", "succeeded")
+	if code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":300}`, bearer); code != http.StatusUnauthorized || env["error"] != "ended" {
+		t.Fatalf("a settled command's bearer: %d %v", code, env)
+	}
+	if code, _, _ := sessionCall(t, "GET", "/api/v1/me/sandboxes", "", bearer); code != http.StatusUnauthorized {
+		t.Fatalf("a settled command's list: %d", code)
+	}
+	if n := sessionReap(owner); n != 1 {
+		t.Fatalf("reaped %d, want the grader's", n)
+	}
+	common.DB.First(&s, "id = ?", gradID)
+	var own models.SandboxSession
+	common.DB.First(&own, "id = ?", ownID)
+	if s.EndedAt == nil || own.EndedAt != nil {
+		t.Fatalf("grader's ended=%v owner's ended=%v", s.EndedAt, own.EndedAt)
+	}
+	if _, kills := fake.counts(); kills != 1 {
+		t.Fatalf("kills = %d", kills)
+	}
+}
+
+// A lumid-measure JWT that is not a command's (no "cmd:" run) opens no sandbox route.
+func TestMeasureAudienceWithoutCommandIsRefused(t *testing.T) {
+	_, _, owner, _ := sessionTestSetup(t)
+	newLocalSbx(t)
+	var u models.User
+	common.DB.First(&u, "id = ?", owner)
+	tok, _, _, err := common.IssueBridgeJWTWithClaims(u.ID, u.Email, u.Role, appCommandBearerAudience, []string{"measure"},
+		time.Minute, common.RunClaims{App: "onboarding", Loop: "x", RunID: "run-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][3]string{{"POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":120,"app":"onboarding"}`},
+		{"GET", "/api/v1/me/sandboxes", ""}} {
+		if code, _, _ := sessionCall(t, c[0], c[1], c[2], tok); code != http.StatusUnauthorized {
+			t.Fatalf("%s %s: %d", c[0], c[1], code)
+		}
+	}
+}

@@ -110,10 +110,17 @@ func sessionVCPU() float64 { return llmEnvFloat("SANDBOX_SESSION_CPU_VCPU", 2) }
 
 func sessionGPUSite() string { return envStr("SANDBOX_SESSION_GPU_SITE", "office") }
 
+// sessionOnlyGPUImages: images a GPU session may run that measurement must not.
+// onb-chem-sim-0.1.0 (2026-12-19): the onboarding app's chemistry simulator
+// (AIMNet2-rxn server, onboarding gpu/chem-sim), built and checked offline.
+const sessionOnlyGPUImages = "onb-chem-sim-0.1.0=ghcr.io/mlsys-io/hello-mlsys-agent-sandbox@sha256:" +
+	"c536bc9155ca53055792b14515e886b2dd87d069fdf5c3c073eb5c4cef52577a"
+
 // sessionGPUImages: the images a GPU session may run, tag → ref
-// (SANDBOX_SESSION_GPU_IMAGES "tag=ref,…"; default the accepted mlsys sandbox images).
+// (SANDBOX_SESSION_GPU_IMAGES "tag=ref,…"; default the accepted mlsys sandbox
+// images plus the session-only ones).
 func sessionGPUImages() map[string]string {
-	raw := envStr("SANDBOX_SESSION_GPU_IMAGES", sandboxDefaultImages)
+	raw := envStr("SANDBOX_SESSION_GPU_IMAGES", sandboxDefaultImages+","+sessionOnlyGPUImages)
 	out := map[string]string{}
 	for _, pair := range strings.Split(raw, ",") {
 		tag, ref, ok := strings.Cut(strings.TrimSpace(pair), "=")

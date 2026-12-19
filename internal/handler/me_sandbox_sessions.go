@@ -173,10 +173,12 @@ func sessionGPUTemplates() []string {
 }
 
 // sessionGPUSize: the sandbox size a GPU template needs, if not the service's
-// default (SANDBOX_SESSION_GPU_SIZES "template=size,…"). The tweets template
-// loads vLLM, which dies in the default 2 GiB, so it asks for c4m8.
+// default (SANDBOX_SESSION_GPU_SIZES "template=size,…"). Both example
+// templates load torch with CUDA, which does not fit the default 2 GiB: vLLM
+// died loading (tweets), and the AIMNet2 server took the whole sandbox down on
+// its first single point (chemistry, 12-19). Both ask for c4m8.
 func sessionGPUSize(template string) string {
-	for _, kv := range strings.Split(envStr("SANDBOX_SESSION_GPU_SIZES", "gpu-tweets-qwen35=c4m8"), ",") {
+	for _, kv := range strings.Split(envStr("SANDBOX_SESSION_GPU_SIZES", "gpu-tweets-qwen35=c4m8,gpu-chem-aimnet2=c2m4"), ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(kv), "=")
 		if ok && strings.TrimSpace(k) == template && strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)
@@ -214,9 +216,9 @@ var sessionGPUShares = map[string]struct {
 	cards float64
 }{
 	"card": {map[string]any{"count": 1}, 1},
-	// A third of the 23.5 GiB RTX PRO 4000 (the service's 1/3 slice). 16311 MiB / 66 % is its 2/3 slice:
-	// asked for as a "third" until 12-19, it lent twice what the 2-card cap counted.
-	"third": {map[string]any{"mem_mib": 8155, "sm_pct": 33}, 1.0 / 3},
+	// A third of the 23.5 GiB RTX PRO 4000: one of the service's three slices. Since 12-19 the service
+	// takes slices only ({slices: N}); the older {mem_mib, sm_pct} form is refused as no_capacity.
+	"third": {map[string]any{"slices": 1}, 1.0 / 3},
 }
 
 // sessionCards: how much of a card a session holds (a third counts 1/3).

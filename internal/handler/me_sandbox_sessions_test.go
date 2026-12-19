@@ -890,7 +890,7 @@ func TestGPUSandboxFromTemplateRunsOnSbx(t *testing.T) {
 	body := fake.lastCreate
 	fake.mu.Unlock()
 	gpu, _ := body["gpu"].(map[string]any)
-	if body["template"] != "gpu-cuda" || gpu["mem_mib"] != float64(8155) || gpu["sm_pct"] != float64(33) {
+	if body["template"] != "gpu-cuda" || gpu["slices"] != float64(1) || gpu["mem_mib"] != nil {
 		t.Fatalf("create body = %v", body)
 	}
 	if ts, _ := body["timeout_s"].(float64); ts < 300 || ts > 400 {
@@ -1025,6 +1025,9 @@ func TestGPUTweetsTemplateAsksForItsSize(t *testing.T) {
 		`{"kind":"gpu","template":"gpu-tweets-qwen3","timeout_s":120,"app":"onboarding"}`, ownerPAT)
 	if code != 400 || !strings.Contains(fmt.Sprint(env["words"]), "not offered") {
 		t.Fatalf("old name: %d %v", code, env)
+	}
+	if sessionGPUSize("gpu-chem-aimnet2") != "c2m4" || sessionGPUSize("gpu-cuda") != "" {
+		t.Fatal("sessionGPUSize defaults")
 	}
 	if sizeVCPU("c2m2", 2) != 2 || sizeVCPU("", 2) != 2 || sizeVCPU("c16m32", 2) != 16 || sizeVCPU("cxm", 2) != 2 {
 		t.Fatal("sizeVCPU")

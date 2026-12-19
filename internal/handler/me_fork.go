@@ -77,12 +77,17 @@ func xpcloudJSON(method, url, bearer string, body any) (int, map[string]any, err
 }
 
 // appUpstreamSlug resolves the published repo an installed app came
-// from. manifest.json's fork_of records the app's DEEP lineage, which
-// can point at a long-gone source (mbb-ai's fork_of is a dead repo) —
-// so only honor it when that repo still exists on xpcloud; otherwise
-// fall back to the canonical showcase owner the user installed from.
+// from. First the install record itself (the slug the person installed:
+// onboarding comes from its publisher, not the showcase owner — found
+// 2026-12-19, a fork and refs/resolve pointed at the wrong repo). Then
+// manifest.json's fork_of, which records the app's DEEP lineage and can
+// point at a long-gone source (mbb-ai's fork_of is a dead repo), so only
+// when that repo still exists on xpcloud; else the canonical showcase owner.
 func appUpstreamSlug(userID, app string) string {
 	fallback := "a3f48236-ffe9-4fb9-9548-6e044d5cd9c7/" + app
+	if src := installSources(userID)[app]; src != "" && !strings.HasPrefix(src, userID+"/") {
+		return src
+	}
 	appDir := filepath.Join(tenantAppsDir(userID), app)
 	mp, ok := ResolveManifestPath(appDir)
 	if !ok {

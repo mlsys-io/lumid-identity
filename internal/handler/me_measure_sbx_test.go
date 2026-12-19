@@ -132,8 +132,10 @@ func TestMsbxFramesNeedAnExit(t *testing.T) {
 }
 
 func TestMsbxEligible(t *testing.T) {
-	row := &models.MeasureResult{Key: "abc", Instrument: "mlsys-simulator"}
-	plan := measurePlan{label: "v0.1.4", material: map[string]any{"job": "evaluate"}}
+	// The plan a queued row gets back from the service line has NO label; the row's version decides.
+	const digest = "sha256:c0fe3c0f9b379553be127a40cb1b44bf7fdb1519fd7558f6905d7173481f0e14" // v0.1.4
+	row := &models.MeasureResult{Key: "abc", Instrument: "mlsys-simulator", Version: digest}
+	plan := measurePlan{material: map[string]any{"job": "evaluate"}}
 	t.Setenv("MEASURE_SBX_KEY", "")
 	if msbxEligible(row, plan) {
 		t.Fatal("no key = never")
@@ -147,13 +149,17 @@ func TestMsbxEligible(t *testing.T) {
 		t.Fatal("MEASURE_BACKEND=fleet is the kill switch")
 	}
 	t.Setenv("MEASURE_BACKEND", "")
-	for name, p := range map[string]measurePlan{
-		"design job": {label: "v0.1.4", material: map[string]any{"job": "design"}},
-		"other tag":  {label: "v0.1.5", material: map[string]any{"job": "evaluate"}},
-	} {
-		if msbxEligible(row, p) {
-			t.Fatalf("%s must stay on the fleet", name)
-		}
+	if msbxEligible(row, measurePlan{material: map[string]any{"job": "design"}}) {
+		t.Fatal("a design job must stay on the fleet")
+	}
+	other := *row
+	other.Version = "sha256:0f9b82477a6fe9f881e81a8c63e6a9a298b4a65d50a5fa32d5ef51f9ca7f78c5" // v0.1.5
+	if msbxEligible(&other, plan) {
+		t.Fatal("another tool tag must stay on the fleet")
+	}
+	other.Version = ""
+	if msbxEligible(&other, plan) {
+		t.Fatal("an unknown version must stay on the fleet")
 	}
 	t.Setenv("MEASURE_SBX_PERCENT", "0")
 	if msbxEligible(row, plan) {

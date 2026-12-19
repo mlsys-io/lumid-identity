@@ -45,6 +45,9 @@ type localSbx struct {
 	failDels int    // answer this many deletes with 500 first
 	lastEnvs map[string]string
 	lastCmd  string
+	// lastCreate: the body of the newest create; refuseSlug: the code a refusal names.
+	lastCreate map[string]any
+	refuseSlug string
 }
 
 func newLocalSbx(t *testing.T) *localSbx {
@@ -55,15 +58,21 @@ func newLocalSbx(t *testing.T) *localSbx {
 			w.WriteHeader(403)
 			return
 		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
 		f.creates++
-		n, refuse, during := f.creates, f.refuse, f.onCreate
+		f.lastCreate = body
+		n, refuse, during, slug := f.creates, f.refuse, f.onCreate, f.refuseSlug
 		f.mu.Unlock()
 		if during != nil {
 			during()
 		}
 		if refuse != 0 {
 			w.WriteHeader(refuse)
+			if slug != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": slug, "message": "no GPU free"})
+			}
 			return
 		}
 		id := fmt.Sprintf("sb%d", n)
@@ -860,5 +869,132 @@ func TestMeasureAudienceWithoutCommandIsRefused(t *testing.T) {
 		if code, _, _ := sessionCall(t, c[0], c[1], c[2], tok); code != http.StatusUnauthorized {
 			t.Fatalf("%s %s: %d", c[0], c[1], code)
 		}
+	}
+}
+
+// ── GPU sessions on the runmesh GPU hosts (by template) ──────────────────
+
+func TestGPUSandboxFromTemplateRunsOnSbx(t *testing.T) {
+	ownerPAT, otherPAT, owner, other := sessionTestSetup(t)
+	fake := newLocalSbx(t)
+	logs := captureLog(t)
+	t.Setenv("SANDBOX_SESSION_GPU_LIVE", "3")
+
+	code, data, env := sessionCall(t, "POST", "/api/v1/me/sandboxes",
+		`{"kind":"gpu","template":"gpu-cuda","share":"third","timeout_s":300,"app":"onboarding","purpose":"tweets"}`, ownerPAT)
+	if code != 200 || data["executor"] != "sbx" || data["kind"] != "gpu" || data["share"] != "third" ||
+		data["envd_url"] == "" || data["envd_access_token"] == "" {
+		t.Fatalf("create: %d %v %v", code, data, env)
+	}
+	fake.mu.Lock()
+	body := fake.lastCreate
+	fake.mu.Unlock()
+	gpu, _ := body["gpu"].(map[string]any)
+	if body["template"] != "gpu-cuda" || gpu["mem_mib"] != float64(16311) || gpu["sm_pct"] != float64(66) {
+		t.Fatalf("create body = %v", body)
+	}
+	if ts, _ := body["timeout_s"].(float64); ts < 300 || ts > 400 {
+		t.Fatalf("timeout_s = %v", body["timeout_s"])
+	}
+	id, _ := data["id"].(string)
+	var row models.SandboxSession
+	common.DB.First(&row, "id = ?", id)
+	if row.Kind != "gpu" || row.Executor != sessionExecutorSbx || row.GPUShare < 0.33 || row.GPUShare > 0.34 ||
+		row.EnvdToken == "" || strings.Contains(row.EnvdToken, "secret") {
+		t.Fatalf("row = %+v", row)
+	}
+	// Exec goes through envd, as for CPU.
+	if code, out, _ := sessionCall(t, "POST", "/api/v1/me/sandboxes/"+id+"/exec", `{"cmd":"echo gpu"}`, ownerPAT); code != 200 || out["stdout"] != "gpu\n" {
+		t.Fatalf("exec: %d %v", code, out)
+	}
+	// A whole card asks for count 1.
+	code, data, env = sessionCall(t, "POST", "/api/v1/me/sandboxes",
+		`{"kind":"gpu","template":"gpu-cuda","timeout_s":120,"app":"onboarding"}`, ownerPAT)
+	if code != 200 || data["share"] != "card" {
+		t.Fatalf("card create: %d %v", code, env)
+	}
+	fake.mu.Lock()
+	gpu, _ = fake.lastCreate["gpu"].(map[string]any)
+	fake.mu.Unlock()
+	if gpu["count"] != float64(1) {
+		t.Fatalf("card body gpu = %v", gpu)
+	}
+	cardID, _ := data["id"].(string)
+
+	// 1/3 + 1 held of 2: another whole card does not fit, for anyone; a third still does.
+	code, _, env = sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"gpu","template":"gpu-cuda","timeout_s":120,"app":"a"}`, otherPAT)
+	if code != 503 || env["error"] != "no_capacity" || !strings.Contains(fmt.Sprint(env["words"]), "All 2 GPU cards") {
+		t.Fatalf("over the lent cards: %d %v", code, env)
+	}
+	creates, _ := fake.counts()
+	if creates != 2 {
+		t.Fatalf("a refused create reached the service: %d creates", creates)
+	}
+	code, data, env = sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"gpu","template":"gpu-cuda","share":"third","timeout_s":120,"app":"a"}`, otherPAT)
+	if code != 200 {
+		t.Fatalf("a third that fits: %d %v", code, env)
+	}
+	otherID, _ := data["id"].(string)
+
+	// DELETE kills it; the card is free again.
+	for _, c := range [][2]string{{cardID, ownerPAT}, {otherID, otherPAT}} {
+		if code, out, _ := sessionCall(t, "DELETE", "/api/v1/me/sandboxes/"+c[0], "", c[1]); code != 200 || out["ok"] != true {
+			t.Fatalf("delete: %d %v", code, out)
+		}
+	}
+	if _, kills := fake.counts(); kills != 2 {
+		t.Fatalf("kills = %d", kills)
+	}
+	// The third bills a third of a card.
+	row = models.SandboxSession{}
+	common.DB.First(&row, "id = ?", otherID)
+	if row.EndedAt == nil || row.GPUS == nil || row.CPUS == nil {
+		t.Fatalf("ended row not charged: %+v", row)
+	}
+	wall := row.EndedAt.Sub(row.CreatedAt).Seconds()
+	if got := *row.GPUS; got > wall/3+0.01 || got < wall/3-0.01 {
+		t.Fatalf("gpu_s = %v for %v s of a third", got, wall)
+	}
+	_ = other
+	_ = owner
+	for _, secret := range []string{testSbxKey, "envd-tok-sb1-secret", ownerPAT} {
+		if strings.Contains(logs.String(), secret) {
+			t.Fatal("a secret was logged")
+		}
+	}
+}
+
+func TestGPUTemplateRefusals(t *testing.T) {
+	ownerPAT, _, _, _ := sessionTestSetup(t)
+	fake := newLocalSbx(t)
+	for body, want := range map[string]string{
+		`{"kind":"gpu","template":"nope","timeout_s":120,"app":"a"}`:                              "not offered",
+		`{"kind":"gpu","template":"gpu-cuda","ports":[8000],"timeout_s":120,"app":"a"}`:           "no ports",
+		`{"kind":"gpu","template":"gpu-cuda","start_cmd":"vllm serve","timeout_s":120,"app":"a"}`: "no ports",
+		`{"kind":"gpu","template":"gpu-cuda","image":"sandbox-v0.2.3","timeout_s":120,"app":"a"}`: "not both",
+		`{"kind":"gpu","template":"gpu-cuda","share":"half","timeout_s":120,"app":"a"}`:           "share is card",
+	} {
+		code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", body, ownerPAT)
+		if code != 400 || !strings.Contains(fmt.Sprint(env["words"]), want) {
+			t.Fatalf("%s: %d %v", body, code, env)
+		}
+	}
+	// The service's own no_capacity: said in words, asked once, the row ended.
+	fake.refuse, fake.refuseSlug = 503, "no_capacity"
+	code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"gpu","template":"gpu-cuda","timeout_s":120,"app":"a"}`, ownerPAT)
+	if code != 503 || env["error"] != "no_capacity" || !strings.Contains(fmt.Sprint(env["words"]), "busy") {
+		t.Fatalf("no_capacity: %d %v", code, env)
+	}
+	if creates, _ := fake.counts(); creates != 1 {
+		t.Fatalf("no_capacity was retried: %d creates", creates)
+	}
+	// A 403: the account is not allowed GPU templates yet.
+	fake.refuse, fake.refuseSlug = 403, ""
+	code, _, env = sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"gpu","template":"gpu-cuda","timeout_s":120,"app":"a"}`, ownerPAT)
+	if code != 503 || !strings.Contains(fmt.Sprint(env["words"]), "not allowed") {
+		t.Fatalf("403: %d %v", code, env)
+	}
+	if sessionSbxCardsInUse() != 0 {
+		t.Fatal("a refused create holds a card")
 	}
 }

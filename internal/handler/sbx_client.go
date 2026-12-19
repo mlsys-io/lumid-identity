@@ -79,18 +79,57 @@ func (a sbxAccount) call(ctx context.Context, method, u string, body io.Reader, 
 }
 
 // sbxCreateError: the service answered a create with an HTTP status (a refusal
-// when < 500 and not 429: scope, template, budget).
-type sbxCreateError struct{ Code int }
+// when < 500 and not 429: scope, template, budget). Slug is the service's own
+// error code when its answer names one (e.g. "no_capacity" on a 503).
+type sbxCreateError struct {
+	Code int
+	Slug string
+}
 
 func (e *sbxCreateError) Error() string { return fmt.Sprintf("sandbox create: HTTP %d", e.Code) }
+
+// sbxErrorSlug: the error code a refusal body names ({"code": …} or {"error": …}), else "".
+func sbxErrorSlug(raw []byte) string {
+	var r struct {
+		Code  any `json:"code"`
+		Error any `json:"error"`
+	}
+	if json.Unmarshal(raw, &r) != nil {
+		return ""
+	}
+	for _, v := range []any{r.Code, r.Error} {
+		if s, isStr := v.(string); isStr && sbxSlugRe.MatchString(s) {
+			return s
+		}
+		if m, isMap := v.(map[string]any); isMap {
+			if s, isStr := m["code"].(string); isStr && sbxSlugRe.MatchString(s) {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+var sbxSlugRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,40}$`)
 
 // create makes a sandbox of template that the service itself kills after
 // timeoutS. A server error or 429 is retried (3 tries); a refusal is not.
 func (a sbxAccount) create(ctx context.Context, template string, timeoutS int, metadata map[string]string) (sbxBox, error) {
+	return a.createWith(ctx, template, timeoutS, metadata, nil)
+}
+
+// createWith is create with extra fields in the body (a GPU sandbox's "gpu").
+// A 503 that says no_capacity is an answer, not a fault: it is not retried.
+func (a sbxAccount) createWith(ctx context.Context, template string, timeoutS int, metadata map[string]string,
+	extra map[string]any) (sbxBox, error) {
 	if a.Key == "" {
 		return sbxBox{}, errors.New("no sandbox service key is configured")
 	}
-	body, _ := json.Marshal(map[string]any{"template": template, "timeout_s": timeoutS, "metadata": metadata})
+	fields := map[string]any{"template": template, "timeout_s": timeoutS, "metadata": metadata}
+	for k, v := range extra {
+		fields[k] = v
+	}
+	body, _ := json.Marshal(fields)
 	var last error
 	for i := 0; i < sbxCreateTries; i++ {
 		if i > 0 {
@@ -117,9 +156,13 @@ func (a sbxAccount) create(ctx context.Context, template string, timeoutS int, m
 			}
 			return sbxBox{ID: r.ID, EnvdURL: strings.TrimRight(r.EnvdURL, "/"), Token: r.Token}, nil
 		}
-		last = &sbxCreateError{Code: code}
+		slug := sbxErrorSlug(raw)
+		last = &sbxCreateError{Code: code, Slug: slug}
 		if code < 500 && code != http.StatusTooManyRequests {
 			break // a refusal (scope, template, budget) will not change by asking again
+		}
+		if slug == "no_capacity" {
+			break // every card is busy: the caller says so and its app retries later
 		}
 	}
 	return sbxBox{}, last

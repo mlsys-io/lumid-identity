@@ -28,6 +28,10 @@ type SandboxSession struct {
 	GPUType  string  `gorm:"column:gpu_type;size:64" json:"gpu_type,omitempty"`
 	VCPU     float64 `gorm:"column:vcpu" json:"-"`
 	GPUs     int     `gorm:"column:gpus" json:"-"`
+	// GPUShare: the part of one card a session holds when it is less than its
+	// GPUs (an sbx third = 1/3); 0 = all of GPUs. Billing and the lent-card cap
+	// count it.
+	GPUShare float64 `gorm:"column:gpu_share" json:"-"`
 
 	App      string `gorm:"column:app;size:128;index" json:"app"`
 	Workflow string `gorm:"column:workflow;size:128" json:"workflow,omitempty"`

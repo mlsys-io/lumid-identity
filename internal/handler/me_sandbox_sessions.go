@@ -159,6 +159,53 @@ func sessionGPUImage(asked string) (string, string, bool) {
 	return "", "", false
 }
 
+// sessionGPUTemplates: the sbx GPU templates a session may ask for by name
+// (SANDBOX_SESSION_GPU_TEMPLATES). A GPU request naming one goes to the runmesh
+// GPU hosts; one naming an image goes to sandbox-control, as before.
+func sessionGPUTemplates() []string {
+	var out []string
+	for _, t := range strings.Split(envStr("SANDBOX_SESSION_GPU_TEMPLATES", "gpu-cuda,gpu-tweets-qwen3,gpu-chem-aimnet2"), ",") {
+		if t = strings.TrimSpace(t); sessionTplRe.MatchString(t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// sessionSbxGPUCards: how many of the runmesh hosts' cards Lumid apps may hold
+// at once, all people together (SANDBOX_SESSION_SBX_GPU_CARDS; the hosts are
+// shared with the platform's own benchmarks, 2026-12-19).
+func sessionSbxGPUCards() float64 { return llmEnvFloat("SANDBOX_SESSION_SBX_GPU_CARDS", 2) }
+
+// sessionGPUShares: what "share" asks of the service, and how much of a card it is.
+var sessionGPUShares = map[string]struct {
+	gpu   map[string]any
+	cards float64
+}{
+	"card":  {map[string]any{"count": 1}, 1},
+	"third": {map[string]any{"mem_mib": 16311, "sm_pct": 66}, 1.0 / 3},
+}
+
+// sessionCards: how much of a card a session holds (a third counts 1/3).
+func sessionCards(s *models.SandboxSession) float64 {
+	if s.GPUShare > 0 {
+		return s.GPUShare
+	}
+	return float64(s.GPUs)
+}
+
+// sessionSbxCardsInUse: the runmesh GPU cards open sessions hold, everyone's.
+func sessionSbxCardsInUse() float64 {
+	var rows []models.SandboxSession
+	common.DB.Select("gpus, gpu_share").Where("kind = ? AND executor = ? AND ended_at IS NULL", "gpu",
+		sessionExecutorSbx).Find(&rows)
+	n := 0.0
+	for i := range rows {
+		n += sessionCards(&rows[i])
+	}
+	return n
+}
+
 func sessionGPUURL(port int) string {
 	tpl := envStr("SANDBOX_SESSION_GPU_PUBLIC_URL", "http://lum.id:{port}")
 	return strings.ReplaceAll(tpl, "{port}", strconv.Itoa(port))
@@ -187,7 +234,7 @@ func sessionUse(s *models.SandboxSession, now time.Time) (cpuS, gpuS, usd float6
 		end = *s.EndedAt
 	}
 	wall := math.Max(0, end.Sub(s.CreatedAt).Seconds())
-	cpuS, gpuS = wall*s.VCPU, wall*float64(s.GPUs)
+	cpuS, gpuS = wall*s.VCPU, wall*sessionCards(s)
 	return cpuS, gpuS, currentRates().cost(gpuS, cpuS, s.GPUType)
 }
 
@@ -543,6 +590,7 @@ type sessionCreateBody struct {
 	Purpose    string `json:"purpose"`
 	Ports      []int  `json:"ports"`
 	StartCmd   string `json:"start_cmd"`
+	Share      string `json:"share"` // a GPU template's: card (default) | third
 }
 
 // callerRunClaims: the run claims of the request's bearer (a run's scheduler
@@ -678,6 +726,12 @@ func sessionCreateCPU(c *gin.Context, row *models.SandboxSession, b sessionCreat
 		refuse(c, http.StatusServiceUnavailable, "no_capacity", words)
 		return
 	}
+	sessionSbxReady(c, acct, row, box, nil)
+}
+
+// sessionSbxReady records a runmesh sandbox on its session and answers the
+// creator with envd's address and token (the only time the token leaves).
+func sessionSbxReady(c *gin.Context, acct sbxAccount, row *models.SandboxSession, box sbxBox, more gin.H) {
 	enc, encErr := common.EncryptGrant(box.Token)
 	if encErr != nil {
 		enc = "" // POST …/exec then says it cannot run commands; the app still has envd
@@ -692,12 +746,103 @@ func sessionCreateCPU(c *gin.Context, row *models.SandboxSession, b sessionCreat
 		refuse(c, http.StatusConflict, "gone", "This sandbox was ended while it was starting, so it was not kept.")
 		return
 	}
-	ok(c, "", gin.H{"id": row.ID, "kind": "cpu", "executor": sessionExecutorSbx,
+	out := gin.H{"id": row.ID, "kind": row.Kind, "executor": sessionExecutorSbx,
 		"expires_at": row.ExpiresAt.UTC().Format(time.RFC3339), "envd_url": box.EnvdURL,
-		"envd_access_token": box.Token})
+		"envd_access_token": box.Token}
+	for k, v := range more {
+		out[k] = v
+	}
+	ok(c, "", out)
+}
+
+// sessionCreateGPUSbx: a GPU session on the runmesh GPU hosts, by template.
+// Same shape as a CPU session (envd address + token; exec and DELETE as CPU).
+// Its card is a whole one or a third; at most sessionSbxGPUCards cards are
+// lent to Lumid apps at once. No ports are published yet, so the work runs
+// in batch inside the sandbox.
+func sessionCreateGPUSbx(c *gin.Context, row *models.SandboxSession, b sessionCreateBody) {
+	tpls := sessionGPUTemplates()
+	allowed := false
+	for _, t := range tpls {
+		allowed = allowed || t == b.Template
+	}
+	if !allowed {
+		refuse(c, http.StatusBadRequest, "bad_request", fmt.Sprintf("GPU template %q is not offered; the GPU "+
+			"templates are: %s.", b.Template, strings.Join(tpls, ", ")))
+		return
+	}
+	if len(b.Ports) > 0 || strings.TrimSpace(b.StartCmd) != "" {
+		refuse(c, http.StatusBadRequest, "bad_request", "GPU sandboxes made from a template publish no ports yet, "+
+			"so they start no server: run the work in batch with POST /me/sandboxes/<id>/exec.")
+		return
+	}
+	if strings.TrimSpace(b.Image) != "" || strings.TrimSpace(b.GPUProduct) != "" {
+		refuse(c, http.StatusBadRequest, "bad_request", "Ask for a GPU template or an image, not both "+
+			"(a template runs on the runmesh GPU hosts, an image on sandbox-control).")
+		return
+	}
+	share := strings.ToLower(strings.TrimSpace(b.Share))
+	if share == "" {
+		share = "card"
+	}
+	sh, known := sessionGPUShares[share]
+	if !known {
+		refuse(c, http.StatusBadRequest, "bad_request", "share is card (a whole GPU) or third (a third of one).")
+		return
+	}
+	acct := sessionSbx()
+	if acct.Key == "" {
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", "GPU sandboxes are not set up here yet.")
+		return
+	}
+	cards := sessionSbxGPUCards()
+	busy := func() string {
+		return fmt.Sprintf("All %s GPU cards lent to Lumid apps are busy; try again in a few minutes.",
+			strconv.FormatFloat(cards, 'f', -1, 64))
+	}
+	row.Executor, row.Template, row.VCPU = sessionExecutorSbx, b.Template, sessionVCPU()
+	row.GPUs, row.GPUShare = 1, sh.cards
+	row.GPUType = envStr("SANDBOX_SESSION_SBX_GPU_TYPE", "RTX PRO 4000")
+	if err := common.DB.Create(row).Error; err != nil {
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", "The sandbox could not be recorded; try again.")
+		return
+	}
+	// Counted with this row in it, so two replicas creating at once cannot both fit past the cap.
+	if sessionSbxCardsInUse() > cards+1e-9 {
+		endSession(row, "every lent GPU card was busy")
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", busy())
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
+	defer cancel()
+	life := int(time.Until(row.ExpiresAt).Seconds()) + 60 // the service reaps it even if lum.id does not
+	box, err := acct.createWith(ctx, b.Template, life, map[string]string{"lumid_session": row.ID, "app": row.App},
+		map[string]any{"gpu": sh.gpu})
+	if err != nil {
+		words := "No GPU sandbox could be started right now (the sandbox service did not answer). Try again in a minute."
+		if e, isCode := err.(*sbxCreateError); isCode {
+			switch {
+			case e.Slug == "no_capacity" || e.Code == http.StatusServiceUnavailable:
+				words = busy()
+			case e.Code == http.StatusForbidden:
+				words = "GPU sandboxes are not allowed for this platform account yet; tell the operator."
+			default:
+				words = fmt.Sprintf("The sandbox service refused to start a GPU sandbox right now (HTTP %d). Try "+
+					"again in a few minutes.", e.Code)
+			}
+		}
+		endSession(row, "it could not be started")
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", words)
+		return
+	}
+	sessionSbxReady(c, acct, row, box, gin.H{"template": b.Template, "share": share})
 }
 
 func sessionCreateGPU(c *gin.Context, row *models.SandboxSession, b sessionCreateBody) {
+	if strings.TrimSpace(b.Template) != "" {
+		sessionCreateGPUSbx(c, row, b)
+		return
+	}
 	site, configured := sbxctlSiteFor(sessionGPUSite())
 	if !configured {
 		refuse(c, http.StatusServiceUnavailable, "no_capacity", "GPU sandboxes are not set up here yet.")

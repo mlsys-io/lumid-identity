@@ -77,6 +77,7 @@ var AllTables = []interface{}{
 	&TokenLifetime{},
 	&TokenHourlyTotals{},
 	&RunCredential{},
+	&MeGuideProgress{},
 }
 
 func AutoMigrate(db *gorm.DB) error {

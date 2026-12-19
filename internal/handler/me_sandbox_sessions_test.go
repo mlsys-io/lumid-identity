@@ -916,8 +916,8 @@ func TestGPUSandboxFromTemplateRunsOnSbx(t *testing.T) {
 	fake.mu.Lock()
 	gpu, _ = fake.lastCreate["gpu"].(map[string]any)
 	fake.mu.Unlock()
-	if gpu["count"] != float64(1) {
-		t.Fatalf("card body gpu = %v", gpu)
+	if gpu["count"] != float64(1) || fake.lastCreate["size"] != nil {
+		t.Fatalf("card body gpu = %v, size = %v", gpu, fake.lastCreate["size"])
 	}
 	cardID, _ := data["id"].(string)
 
@@ -996,5 +996,37 @@ func TestGPUTemplateRefusals(t *testing.T) {
 	}
 	if sessionSbxCardsInUse() != 0 {
 		t.Fatal("a refused create holds a card")
+	}
+}
+
+func TestGPUTweetsTemplateAsksForItsSize(t *testing.T) {
+	ownerPAT, _, _, _ := sessionTestSetup(t)
+	fake := newLocalSbx(t)
+	t.Setenv("SANDBOX_SESSION_GPU_LIVE", "3")
+	code, data, env := sessionCall(t, "POST", "/api/v1/me/sandboxes",
+		`{"kind":"gpu","template":"gpu-tweets-qwen35","timeout_s":120,"app":"onboarding"}`, ownerPAT)
+	if code != 200 {
+		t.Fatalf("create: %d %v", code, env)
+	}
+	fake.mu.Lock()
+	body := fake.lastCreate
+	fake.mu.Unlock()
+	if body["template"] != "gpu-tweets-qwen35" || body["size"] != "c4m8" {
+		t.Fatalf("create body = %v", body)
+	}
+	id, _ := data["id"].(string)
+	var row models.SandboxSession
+	common.DB.First(&row, "id = ?", id)
+	if row.VCPU != 4 {
+		t.Fatalf("vcpu = %v", row.VCPU)
+	}
+	// The old name is not offered.
+	code, _, env = sessionCall(t, "POST", "/api/v1/me/sandboxes",
+		`{"kind":"gpu","template":"gpu-tweets-qwen3","timeout_s":120,"app":"onboarding"}`, ownerPAT)
+	if code != 400 || !strings.Contains(fmt.Sprint(env["words"]), "not offered") {
+		t.Fatalf("old name: %d %v", code, env)
+	}
+	if sizeVCPU("c2m2", 2) != 2 || sizeVCPU("", 2) != 2 || sizeVCPU("c16m32", 2) != 16 || sizeVCPU("cxm", 2) != 2 {
+		t.Fatal("sizeVCPU")
 	}
 }

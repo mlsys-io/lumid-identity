@@ -164,12 +164,43 @@ func sessionGPUImage(asked string) (string, string, bool) {
 // GPU hosts; one naming an image goes to sandbox-control, as before.
 func sessionGPUTemplates() []string {
 	var out []string
-	for _, t := range strings.Split(envStr("SANDBOX_SESSION_GPU_TEMPLATES", "gpu-cuda,gpu-tweets-qwen3,gpu-chem-aimnet2"), ",") {
+	for _, t := range strings.Split(envStr("SANDBOX_SESSION_GPU_TEMPLATES", "gpu-cuda,gpu-tweets-qwen35,gpu-chem-aimnet2"), ",") {
 		if t = strings.TrimSpace(t); sessionTplRe.MatchString(t) {
 			out = append(out, t)
 		}
 	}
 	return out
+}
+
+// sessionGPUSize: the sandbox size a GPU template needs, if not the service's
+// default (SANDBOX_SESSION_GPU_SIZES "template=size,…"). The tweets template
+// loads vLLM, which dies in the default 2 GiB, so it asks for c4m8.
+func sessionGPUSize(template string) string {
+	for _, kv := range strings.Split(envStr("SANDBOX_SESSION_GPU_SIZES", "gpu-tweets-qwen35=c4m8"), ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(kv), "=")
+		if ok && strings.TrimSpace(k) == template && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// sizeVCPU: the vCPUs a size like "c4m8" names, or the default when it names none.
+func sizeVCPU(size string, def float64) float64 {
+	if !strings.HasPrefix(size, "c") {
+		return def
+	}
+	n := 0
+	for _, r := range size[1:] {
+		if r < '0' || r > '9' {
+			break
+		}
+		n = n*10 + int(r-'0')
+	}
+	if n <= 0 {
+		return def
+	}
+	return float64(n)
 }
 
 // sessionSbxGPUCards: how many of the runmesh hosts' cards Lumid apps may hold
@@ -802,7 +833,8 @@ func sessionCreateGPUSbx(c *gin.Context, row *models.SandboxSession, b sessionCr
 		return fmt.Sprintf("All %s GPU cards lent to Lumid apps are busy; try again in a few minutes.",
 			strconv.FormatFloat(cards, 'f', -1, 64))
 	}
-	row.Executor, row.Template, row.VCPU = sessionExecutorSbx, b.Template, sessionVCPU()
+	size := sessionGPUSize(b.Template)
+	row.Executor, row.Template, row.VCPU = sessionExecutorSbx, b.Template, sizeVCPU(size, sessionVCPU())
 	row.GPUs, row.GPUShare = 1, sh.cards
 	row.GPUType = envStr("SANDBOX_SESSION_SBX_GPU_TYPE", "RTX PRO 4000")
 	if err := common.DB.Create(row).Error; err != nil {
@@ -819,7 +851,7 @@ func sessionCreateGPUSbx(c *gin.Context, row *models.SandboxSession, b sessionCr
 	defer cancel()
 	life := int(time.Until(row.ExpiresAt).Seconds()) + 60 // the service reaps it even if lum.id does not
 	box, err := acct.createWith(ctx, b.Template, life, map[string]string{"lumid_session": row.ID, "app": row.App},
-		map[string]any{"gpu": sh.gpu})
+		gpuCreateExtra(sh.gpu, size))
 	if err != nil {
 		words := "No GPU sandbox could be started right now (the sandbox service did not answer). Try again in a minute."
 		if e, isCode := err.(*sbxCreateError); isCode {
@@ -838,6 +870,14 @@ func sessionCreateGPUSbx(c *gin.Context, row *models.SandboxSession, b sessionCr
 		return
 	}
 	sessionSbxReady(c, acct, row, box, gin.H{"template": b.Template, "share": share})
+}
+
+func gpuCreateExtra(gpu map[string]any, size string) map[string]any {
+	extra := map[string]any{"gpu": gpu}
+	if size != "" {
+		extra["size"] = size
+	}
+	return extra
 }
 
 func sessionCreateGPU(c *gin.Context, row *models.SandboxSession, b sessionCreateBody) {

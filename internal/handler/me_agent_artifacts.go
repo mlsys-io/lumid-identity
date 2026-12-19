@@ -216,10 +216,20 @@ func MeArtifactsList(c *gin.Context) {
 
 // MeArtifactGet — GET /api/v1/me/artifacts/:id. Full envelope incl. content.
 func MeArtifactGet(c *gin.Context) {
-	userID, ok := currentUserID(c)
+	// Also a command service's bearer (aud lumid-measure, me_measure_command.go):
+	// a grader running AS the caller reads the deliverable the caller's run
+	// saved. Read-only, this one route, still only the caller's own rows, and
+	// only while that command's measurement is queued or running.
+	userID, ok := measureCaller(c)
 	if !ok {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
+	}
+	if cl := commandBearerClaims(c); cl != nil {
+		if why := commandSpendRefusal(cl.RunID); why != "" {
+			fail(c, http.StatusUnauthorized, 1003, "this command's measurement has ended")
+			return
+		}
 	}
 	id := c.Param("id")
 	if !artifactIDRe.MatchString(id) {

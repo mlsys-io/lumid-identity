@@ -302,6 +302,11 @@ func Register(r *gin.Engine) {
 			me.GET("/measure/gpus", MeMeasureGPUs)
 			me.POST("/measure/gpu-check", MeMeasureGPUCheck)
 			me.GET("/measure/:key", MeMeasureGet)
+			// Sandbox sessions: zero-key app sandboxes (me_sandbox_sessions.go; SANDBOX_SESSIONS=on).
+			me.POST("/sandboxes", MeSandboxCreate)
+			me.GET("/sandboxes", MeSandboxList)
+			me.POST("/sandboxes/:id/exec", MeSandboxExec)
+			me.DELETE("/sandboxes/:id", MeSandboxDelete)
 			// Shared services and their lines (service_line.go, me_services.go).
 			me.GET("/services", MeServices)
 			me.GET("/services/detail", MeServiceDetail)

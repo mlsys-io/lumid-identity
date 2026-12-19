@@ -579,6 +579,16 @@ func MeMeasure(c *gin.Context) {
 		// are the old name's.
 		mod, _, isModule, refusal := resolveModule(sub, b.Instrument, b.App)
 		switch {
+		case isModule && refusal == nil && mod.Command != "" && ownAppCommandsOn():
+			// A command module no offer registered, of an app the caller has
+			// installed: measured for them alone (share: you), never public
+			// (onboarding v0.2 C3, me_measure_dispatch.go).
+			o, why := ownAppCommandOffer(sub, b.Instrument, mod)
+			if why != nil {
+				fail(c, why.code, 1000+why.code, why.why)
+				return
+			}
+			inst, known = commandInstrument(o), true
 		case isModule && refusal == nil && mod.Command != "":
 			// A command module no offer registered: it runs only once its app is
 			// published by an admin (its line is the offer).
@@ -901,6 +911,14 @@ func measureRecord(r models.MeasureRequest, outcome string) uint {
 // measureSubmit runs the plan's graph on the fleet AS THE CALLER and records
 // the job in their fleet jobs, exactly as POST /me/fleet/jobs would.
 func measureSubmit(c *gin.Context, row *models.MeasureResult, plan measurePlan, sub, app string) error {
+	// A module, or a GPU measurement, in a sandbox when its canary picks it
+	// (me_measure_dispatch.go); an infrastructure failure falls back below.
+	if moduleSbxEligible(row, plan) {
+		return moduleSbxSubmit(row, plan, sub, app)
+	}
+	if gpuDispatchEligible(row, plan) {
+		return gpuDispatchSubmit(row, plan, sub, app)
+	}
 	if msbxEligible(row, plan) {
 		return msbxSubmit(row, plan, sub, app) // me_measure_sbx.go; falls back to the fleet below
 	}
@@ -954,6 +972,11 @@ func measureAdvance(c *gin.Context, row *models.MeasureResult) {
 		if !serviceLineOn() {
 			serviceAdmitDirect(c, row)
 		}
+		return
+	}
+	if isDispatchRef(row.ExecutorRef) && row.Executor != appCommandExecutor {
+		// Running in a sandbox (me_measure_dispatch.go): its own goroutine settles it.
+		dispatchAdvance(row, dispatchStaleAfter(row))
 		return
 	}
 	if row.Executor == "lqt" {

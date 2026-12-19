@@ -94,6 +94,8 @@ func main() {
 	// The service line's dispatcher: admits whoever's turn it is, advances
 	// admitted measurements, drops abandoned ones (service_line.go).
 	handler.StartServiceLineLoop()
+	// Sandbox sessions' reaper (off unless sessions or a sandbox measure canary are on).
+	handler.StartSandboxSessionReaper()
 
 	// Sweep expired auto-minted claude-sandbox PATs hourly.
 	handler.StartClaudeSandboxPATSweep()

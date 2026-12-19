@@ -613,6 +613,9 @@ func usageSpent(sub, app, workflow string, t time.Time) spent {
 		}
 		s.ByDay[r.CreatedAt.UTC().Format("2006-01-02")] += gpu
 	}
+	// The caller's sandbox sessions (me_sandbox_sessions.go): their device time
+	// is charged to the same budget. Nothing while sessions are off.
+	sessionUsageInto(&s, sub, app, workflow, t)
 	if workflow == "" {
 		if l, ok := llmSpent(sub, app, t); ok {
 			s.LLM, s.HasLLM = l, true

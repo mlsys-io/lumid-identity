@@ -182,6 +182,9 @@ type commandOffer struct {
 	App, ID string
 	Module  appModule
 	Bundle  string // the published bundle's commit (xp.io head_sha) the key covers
+	// Repo: "<owner>/<name>" on xp.io the bundle is read from (a sandbox run
+	// fetches its files; me_measure_dispatch.go). "" = OwnerSub/App.
+	Repo string
 }
 
 // commandJob is what the scheduler needs to run one measurement (kept in the
@@ -198,6 +201,7 @@ type commandJob struct {
 	CallerApp      string `json:"caller_app,omitempty"`
 	CallerWorkflow string `json:"caller_workflow,omitempty"`
 	CallerRunID    string `json:"run_id,omitempty"`
+	Repo           string `json:"repo,omitempty"`
 }
 
 // splitOfferID: "<app>.<id>" → app, id.
@@ -243,7 +247,7 @@ func commandOfferFor(sub, name string) (commandOffer, *moduleRefusal, bool) {
 		return commandOffer{}, &moduleRefusal{503, fmt.Sprintf("%s: which published version of %s to run could "+
 			"not be read from xp.io (%v); try again in a minute", s.Title, app, err)}, true
 	}
-	return commandOffer{Service: s, App: app, ID: id, Module: mod, Bundle: bundle}, nil, true
+	return commandOffer{Service: s, App: app, ID: id, Module: mod, Bundle: bundle, Repo: s.OwnerSub + "/" + app}, nil, true
 }
 
 // commandBundleOf: the commit the offering app's published bundle is at — xp.io's
@@ -341,7 +345,8 @@ func commandPlan(o commandOffer, in map[string]any) (measurePlan, error) {
 	return measurePlan{version: fleetClip(o.App+"@"+o.Module.AppVersion, 128), label: o.Module.AppVersion,
 		material: material, name: fleetClip("command "+o.Service.ID, 128),
 		command: &commandJob{Offer: o.Service.ID, OwnerSub: o.Service.OwnerSub, App: o.App, Module: o.ID,
-			Version: o.Module.AppVersion, Command: o.Module.Command, Bundle: o.Bundle, TimeoutS: timeout}}, nil
+			Version: o.Module.AppVersion, Command: o.Module.Command, Bundle: o.Bundle, TimeoutS: timeout,
+			Repo: o.Repo}}, nil
 }
 
 // appCommandPrecheck: the command calls the pooled model as the caller, so a
@@ -370,8 +375,18 @@ func appCommandPrecheck(_ *gin.Context, sub string, plan measurePlan, _, _ strin
 
 // ── Running it ───────────────────────────────────────────────────────────
 
-// appCommandSubmit queues the admitted measurement for the home scheduler.
+// appCommandSubmit runs the admitted measurement: in a CPU sandbox when the
+// canary picks it (me_measure_dispatch.go, which falls back here on an
+// infrastructure failure), else queued for the home scheduler.
 func appCommandSubmit(row *models.MeasureResult, plan measurePlan) error {
+	if appCommandSbxEligible(row, plan) {
+		return appCommandSbxSubmit(row, plan)
+	}
+	return appCommandSubmitIntent(row, plan)
+}
+
+// appCommandSubmitIntent queues the admitted measurement for the home scheduler.
+func appCommandSubmitIntent(row *models.MeasureResult, plan measurePlan) error {
 	job := plan.command
 	if job == nil {
 		return errors.New("the command's job was not recorded; asking again retries it")
@@ -433,6 +448,10 @@ func appCommandTimeout(row *models.MeasureResult) time.Duration {
 // (a poison pill), a result whose settle was lost, a run that never ended.
 func appCommandAdvance(row *models.MeasureResult) {
 	if row.Status != "queued" && row.Status != "running" {
+		return
+	}
+	if isDispatchRef(row.ExecutorRef) {
+		dispatchAdvance(row, appCommandTimeout(row)+15*time.Minute)
 		return
 	}
 	id := strings.TrimPrefix(row.ExecutorRef, "intent:")
@@ -605,12 +624,23 @@ func appCommandSettle(key, intentID string, raw []byte) string {
 	if row.Status != "queued" && row.Status != "running" {
 		return "the measurement was settled already (or cancelled)"
 	}
+	appCommandSettleResult(&row, raw)
+	return ""
+}
+
+// appCommandSettleResult settles an open command measurement from its result
+// (the scheduler's intent result, or a sandbox run's; the caller has checked
+// that this run still owns the row):
+//
+//	{"ok": true,  "metrics": {name: number}, "outputs": {items?, patterns?, judge?, …}}
+//	{"ok": false, "error": "words"}
+func appCommandSettleResult(row *models.MeasureResult, raw []byte) {
 	var res map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if dec.Decode(&res) != nil || res == nil {
-		appCommandSettleRow(&row, "failed", "", "the scheduler's result could not be read")
-		return ""
+		appCommandSettleRow(row, "failed", "", "the scheduler's result could not be read")
+		return
 	}
 	body := res
 	if d, isMap := res["data"].(map[string]any); isMap && res["metrics"] == nil && res["outputs"] == nil {
@@ -625,15 +655,15 @@ func appCommandSettle(key, intentID string, raw []byte) string {
 		if strings.TrimSpace(why) == "" {
 			why = "the command failed without saying why"
 		}
-		appCommandSettleRow(&row, "failed", "", why)
-		return ""
+		appCommandSettleRow(row, "failed", "", why)
+		return
 	}
 	metrics := map[string]any{}
 	if raw, has := body["metrics"]; has && raw != nil {
 		m, isMap := raw.(map[string]any)
 		if !isMap {
-			appCommandSettleRow(&row, "failed", "", "the command's metrics must be an object of numbers")
-			return ""
+			appCommandSettleRow(row, "failed", "", "the command's metrics must be an object of numbers")
+			return
 		}
 		for k, v := range m {
 			if _, isNum := moduleNumber(v); isNum {
@@ -645,8 +675,8 @@ func appCommandSettle(key, intentID string, raw []byte) string {
 	if raw, has := body["outputs"]; has && raw != nil {
 		m, isMap := raw.(map[string]any)
 		if !isMap {
-			appCommandSettleRow(&row, "failed", "", "the command's outputs must be an object")
-			return ""
+			appCommandSettleRow(row, "failed", "", "the command's outputs must be an object")
+			return
 		}
 		outputs = m
 	}
@@ -658,22 +688,22 @@ func appCommandSettle(key, intentID string, raw []byte) string {
 		} else if jl, isStr := body["items_jsonl"].(string); isStr && strings.TrimSpace(jl) != "" {
 			list, why := parseItemsJSONL(jl)
 			if why != "" {
-				appCommandSettleRow(&row, "failed", "", why)
-				return ""
+				appCommandSettleRow(row, "failed", "", why)
+				return
 			}
 			outputs["items"] = list
 		}
 	}
 	value, items, why := appCommandValue(outputs, metrics)
 	if why != "" {
-		appCommandSettleRow(&row, "failed", "", why)
-		return ""
+		appCommandSettleRow(row, "failed", "", why)
+		return
 	}
-	u := commandInnerUsage(&row)
+	u := commandInnerUsage(row)
 	out, _ := canonicalJSON(map[string]any{"value": value, "values": map[string]any{"command": value},
 		"metrics": metrics, "llm": map[string]any{"calls": u.Calls, "reused": u.Reused}})
-	appCommandSettleRowItems(&row, "succeeded", out, "", items)
-	return ""
+	appCommandSettleRowItems(row, "succeeded", out, "", items)
+	return
 }
 
 // parseItemsJSONL reads items written one JSON object per line.
@@ -766,13 +796,22 @@ func attachServiceCommandBearer(sub string, p map[string]any) {
 	}
 	app, _ := p["caller_app"].(string)
 	wf, _ := p["caller_workflow"].(string)
-	tok, _, exp, err := common.IssueBridgeJWTWithClaims(u.ID, u.Email, u.Role, appCommandBearerAudience,
-		[]string{"measure"}, time.Duration(timeout)*time.Second+appCommandMemoryWait+appCommandBearerGrace,
-		common.RunClaims{App: app, Loop: wf, RunID: appCommandRunPrefix + key})
+	tok, exp, err := commandBearerFor(&u, key, timeout, app, wf)
 	if err != nil {
 		return
 	}
 	p["bearer"], p["bearer_expires_at"] = tok, exp.UTC().Format(time.RFC3339)
+}
+
+// commandBearerFor mints the caller's command bearer: aud lumid-measure (the
+// measure routes, and reading the caller's own artifacts), run id "cmd:<key>",
+// living the run's timeout + the scheduler's memory wait + 10 min. Never stored
+// or logged.
+func commandBearerFor(u *models.User, key string, timeoutS int, app, wf string) (string, time.Time, error) {
+	tok, _, exp, err := common.IssueBridgeJWTWithClaims(u.ID, u.Email, u.Role, appCommandBearerAudience,
+		[]string{"measure"}, time.Duration(timeoutS)*time.Second+appCommandMemoryWait+appCommandBearerGrace,
+		common.RunClaims{App: app, Loop: wf, RunID: appCommandRunPrefix + key})
+	return tok, exp, err
 }
 
 // sweepCancelledServiceCommands fails pending service_command intents whose
@@ -869,6 +908,9 @@ func commandCancelled(intentID string) (bool, string) {
 
 // appCommandCancel stops a queued command if the scheduler has not taken it.
 func appCommandCancel(row *models.MeasureResult) string {
+	if isDispatchRef(row.ExecutorRef) {
+		return dispatchCancel(row)
+	}
 	id := strings.TrimPrefix(row.ExecutorRef, "intent:")
 	if row.AdmittedAt == nil || id == row.ExecutorRef {
 		return "it had not started"

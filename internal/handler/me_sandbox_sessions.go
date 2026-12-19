@@ -1,0 +1,866 @@
+package handler
+
+// Sandbox sessions: zero-key app sandboxes (2026-12-19, onboarding v0.2 C1).
+//
+//	POST   /api/v1/me/sandboxes            {kind: cpu|gpu, template?, image?, gpu_product?, timeout_s,
+//	                                         app, run_id?, purpose, ports?, start_cmd?}
+//	GET    /api/v1/me/sandboxes            {sandboxes: [{id, kind, app, run_id, purpose, created_at, expires_at}]}
+//	POST   /api/v1/me/sandboxes/:id/exec   {cmd, background?, timeout_s? (≤600)} → {exit_code, stdout, stderr, timed_out}
+//	DELETE /api/v1/me/sandboxes/:id        {ok: true}
+//
+// The caller is any lum.id bearer (a run's scheduler bearer, a session, a PAT);
+// the sandbox is the caller's sub's. A run's bearer names its run (run claims):
+// its run id, app and workflow win over the body's, so a session is charged to
+// the run that asked for it, and the reaper ends it when that run ends.
+//
+// CPU: a sandbox on the runmesh sandbox service under the platform key
+// SANDBOX_SESSION_SBX_KEY (a hand-made Secret). The answer carries the
+// sandbox's envd_url + envd_access_token, and the app talks to envd directly;
+// the key never leaves identity.
+//
+// GPU: a sandbox-control sandbox at SANDBOX_SESSION_GPU_SITE under the platform
+// account (sbxctl_client.go), ports published at create. start_cmd, when given,
+// is run in the background once the box is Running, with SANDBOX_SESSION_TOKEN
+// set to a per-session token the answer carries once (the server should check
+// it); only its sha256 is kept.
+//
+// Limits (by role: an admin gets twice, a super_admin none; `<NAME>_USERS`
+// overrides one person, as the measure limits do): live sandboxes per kind,
+// sandbox-minutes per kind per rolling 24 h, the longest a session may last;
+// and its cost — device time at the notional usage rates — is charged to the
+// caller's budget the way pooled-model measurement costs are: a daily dollar
+// cap per person, and the app's own compute.budget (usageSpent counts sessions).
+// Every refusal is in words: 429 quota, 402 budget, 503 no capacity.
+//
+// SANDBOX_SESSIONS=on turns it on; off (the default), the routes answer 503.
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"lumid_identity/internal/common"
+	"lumid_identity/models"
+)
+
+const (
+	sessionExecutorSbx    = "sbx"
+	sessionExecutorSbxctl = "sandbox-control"
+	sessionOutputCap      = 1 << 20
+	sessionExecMaxS       = 600
+	sessionReapEvery      = time.Minute
+	sessionIDPrefix       = "sbs_"
+)
+
+var (
+	sandboxSessionIDRe = regexp.MustCompile(`^sbs_[0-9a-f]{32}$`)
+	sessionProductRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ._()-]{0,63}$`)
+	sessionTplRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+)
+
+// ── Config ───────────────────────────────────────────────────────────────
+
+func envOn(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "on", "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
+func envStr(name, def string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	return def
+}
+
+func sandboxSessionsOn() bool { return envOn("SANDBOX_SESSIONS") }
+
+// sessionSbx: the platform account sessions and the CPU measure executors use.
+func sessionSbx() sbxAccount {
+	return sbxAccount{API: strings.TrimRight(envStr("SANDBOX_SESSION_SBX_API", msbxDefaultAPI), "/"),
+		Key: strings.TrimSpace(os.Getenv("SANDBOX_SESSION_SBX_KEY"))}
+}
+
+func sessionTemplates() []string {
+	var out []string
+	for _, t := range strings.Split(envStr("SANDBOX_SESSION_TEMPLATES", "common"), ",") {
+		if t = strings.TrimSpace(t); sessionTplRe.MatchString(t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func sessionVCPU() float64 { return llmEnvFloat("SANDBOX_SESSION_CPU_VCPU", 2) }
+
+func sessionGPUSite() string { return envStr("SANDBOX_SESSION_GPU_SITE", "office") }
+
+// sessionGPUImages: the images a GPU session may run, tag → ref
+// (SANDBOX_SESSION_GPU_IMAGES "tag=ref,…"; default the accepted mlsys sandbox images).
+func sessionGPUImages() map[string]string {
+	raw := envStr("SANDBOX_SESSION_GPU_IMAGES", sandboxDefaultImages)
+	out := map[string]string{}
+	for _, pair := range strings.Split(raw, ",") {
+		tag, ref, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if ok && strings.Contains(ref, "@sha256:") {
+			out[strings.TrimSpace(tag)] = strings.TrimSpace(ref)
+		}
+	}
+	return out
+}
+
+// sessionGPUImage resolves what the caller asked for (a tag, a ref, or nothing).
+func sessionGPUImage(asked string) (string, string, bool) {
+	imgs := sessionGPUImages()
+	if asked == "" {
+		if ref, ok := imgs[sandboxDesignTag]; ok {
+			return sandboxDesignTag, ref, true
+		}
+		tags := make([]string, 0, len(imgs))
+		for t := range imgs {
+			tags = append(tags, t)
+		}
+		sort.Strings(tags)
+		if len(tags) == 0 {
+			return "", "", false
+		}
+		return tags[len(tags)-1], imgs[tags[len(tags)-1]], true
+	}
+	if ref, ok := imgs[asked]; ok {
+		return asked, ref, true
+	}
+	for tag, ref := range imgs {
+		if ref == asked {
+			return tag, ref, true
+		}
+	}
+	return "", "", false
+}
+
+func sessionGPUURL(port int) string {
+	tpl := envStr("SANDBOX_SESSION_GPU_PUBLIC_URL", "http://lum.id:{port}")
+	return strings.ReplaceAll(tpl, "{port}", strconv.Itoa(port))
+}
+
+// sessionLimit: a per-person limit by role (0 = none).
+func sessionLimit(sub, name string, def int) int {
+	return personLimit(sub, perUserLimit(sub, name, def))
+}
+
+func sessionMaxTimeout(kind string) int {
+	if kind == "gpu" {
+		return measureLimit("SANDBOX_SESSION_GPU_MAX_TIMEOUT_S", 4*3600)
+	}
+	return measureLimit("SANDBOX_SESSION_CPU_MAX_TIMEOUT_S", 3600)
+}
+
+func kindUpper(kind string) string { return strings.ToUpper(kind) }
+
+// ── Spend ────────────────────────────────────────────────────────────────
+
+// sessionUse: what one session used up to `now` (or its end), at the usage rates.
+func sessionUse(s *models.SandboxSession, now time.Time) (cpuS, gpuS, usd float64) {
+	end := now
+	if s.EndedAt != nil {
+		end = *s.EndedAt
+	}
+	wall := math.Max(0, end.Sub(s.CreatedAt).Seconds())
+	cpuS, gpuS = wall*s.VCPU, wall*float64(s.GPUs)
+	return cpuS, gpuS, currentRates().cost(gpuS, cpuS, s.GPUType)
+}
+
+// sessionSpent: the caller's own sessions (not a measurement's) created since t,
+// for app/workflow when given. Live ones count up to now.
+func sessionSpent(sub, app, workflow string, t time.Time) (cpuS, gpuS, usd float64) {
+	if common.DB == nil {
+		return 0, 0, 0
+	}
+	q := common.DB.Model(&models.SandboxSession{}).Where("user_sub = ? AND measure = ''", sub)
+	if !t.IsZero() {
+		q = q.Where("created_at >= ?", t)
+	}
+	if app != "" {
+		q = q.Where("app = ?", app)
+	}
+	if workflow != "" {
+		q = q.Where("workflow = ?", workflow)
+	}
+	var rows []models.SandboxSession
+	q.Find(&rows)
+	now := time.Now()
+	for i := range rows {
+		c, g, u := sessionUse(&rows[i], now)
+		cpuS, gpuS, usd = cpuS+c, gpuS+g, usd+u
+	}
+	return
+}
+
+// sessionMinutesToday: the caller's sandbox-minutes of one kind in the last 24 h.
+func sessionMinutesToday(sub, kind string) float64 {
+	var rows []models.SandboxSession
+	common.DB.Where("user_sub = ? AND kind = ? AND measure = '' AND created_at > ?", sub, kind,
+		time.Now().Add(-24*time.Hour)).Find(&rows)
+	now, m := time.Now(), 0.0
+	for _, r := range rows {
+		end := now
+		if r.EndedAt != nil {
+			end = *r.EndedAt
+		}
+		m += math.Max(0, end.Sub(r.CreatedAt).Minutes())
+	}
+	return m
+}
+
+// sessionQuotaRefusal: why the caller may not open another session of kind
+// now (429), "" when they may. Also returns the minutes they have left today
+// (0 = no daily cap), which bounds the session's length.
+func sessionQuotaRefusal(sub, kind string) (string, float64) {
+	live := sessionLimit(sub, "SANDBOX_SESSION_"+kindUpper(kind)+"_LIVE", map[string]int{"cpu": 3, "gpu": 1}[kind])
+	if live > 0 {
+		var n int64
+		common.DB.Model(&models.SandboxSession{}).Where("user_sub = ? AND kind = ? AND measure = '' AND ended_at IS NULL",
+			sub, kind).Count(&n)
+		if n >= int64(live) {
+			return fmt.Sprintf("You have %d %s sandboxes open, the most your account may have at once. Close one "+
+				"(DELETE /me/sandboxes/<id>) or wait for one to end.", n, kindUpper(kind)), 0
+		}
+	}
+	daily := sessionLimit(sub, "SANDBOX_SESSION_"+kindUpper(kind)+"_DAILY_MIN", map[string]int{"cpu": 480, "gpu": 120}[kind])
+	if daily <= 0 {
+		return "", 0
+	}
+	left := float64(daily) - sessionMinutesToday(sub, kind)
+	if left < 1 {
+		return fmt.Sprintf("You have used your %d %s sandbox minutes for the last 24 hours. Minutes free up as "+
+			"your older sandboxes age past 24 hours.", daily, kindUpper(kind)), 0
+	}
+	return "", left
+}
+
+// sessionBudgetRefusal: why the caller's budget cannot pay for another session
+// (402), "" when it can. A daily dollar cap per person (by role), then the
+// app's and the workflow's own compute.budget — the same words as a measurement.
+func sessionBudgetRefusal(sub, app, workflow string) string {
+	if scale := lineScale(sub); scale > 0 {
+		if limit := llmEnvFloat("SANDBOX_SESSION_DAILY_USD", 5) * float64(scale); limit > 0 {
+			_, _, spent := sessionSpent(sub, "", "", time.Now().UTC().Truncate(24*time.Hour))
+			if spent >= limit {
+				return fmt.Sprintf("You have used today's %s for sandboxes. It resets at 00:00 UTC.", fmtBudgetUSD(limit))
+			}
+		}
+	}
+	if app == "" {
+		return ""
+	}
+	sb := appBudgets(sub, app)
+	check := func(b computeBudget, scope, wf string) string {
+		if b.empty() {
+			return ""
+		}
+		s := usageSpent(sub, app, wf, b.since(time.Now()))
+		return budgetWords(b, budgetSpend{GPUS: s.GPUS, CPUS: s.CPUS, USD: s.USD}, budgetEstimate{}, scope)
+	}
+	if why := check(sb.App, budgetScope(app), ""); why != "" {
+		return why
+	}
+	if wb, ok := sb.Workflows[workflow]; ok && workflow != "" {
+		return check(wb, "The "+workflow+" workflow's budget", workflow)
+	}
+	return ""
+}
+
+// sessionUsageInto adds the caller's sessions to a usage summary (usageSpent).
+func sessionUsageInto(s *spent, sub, app, workflow string, t time.Time) {
+	if !sandboxSessionsOn() {
+		return
+	}
+	cpu, gpu, usd := sessionSpent(sub, app, workflow, t)
+	if cpu == 0 && gpu == 0 {
+		return
+	}
+	s.CPUS, s.GPUS, s.USD = s.CPUS+cpu, s.GPUS+gpu, s.USD+usd
+	if gpu > 0 {
+		s.ByDevice["GPU"] += gpu
+	}
+	if cpu > 0 {
+		s.ByDevice["CPU"] += cpu
+	}
+	s.ByInstrument["sandbox sessions"] = gin.H{"gpu_s": gpu, "cpu_s": cpu,
+		"cost_usd": math.Round(usd*1e6) / 1e6, "runs": 0}
+}
+
+// ── Ending ───────────────────────────────────────────────────────────────
+
+// endSession ends a session once (a guarded update: of two replicas, one wins),
+// charges it, and deletes its sandbox. false: it had ended already.
+func endSession(s *models.SandboxSession, reason string) bool {
+	now := time.Now()
+	upd := map[string]any{"ended_at": now, "end_reason": fleetClip(reason, 300), "status": "ended"}
+	if s.Measure == "" {
+		ended := *s
+		ended.EndedAt = &now
+		cpu, gpu, usd := sessionUse(&ended, now)
+		usd = math.Round(usd*1e6) / 1e6
+		upd["cpu_s"], upd["gpu_s"], upd["cost_usd"] = cpu, gpu, usd
+		s.CPUS, s.GPUS, s.CostUSD = &cpu, &gpu, &usd
+	}
+	res := common.DB.Model(&models.SandboxSession{}).Where("id = ? AND ended_at IS NULL", s.ID).Updates(upd)
+	if res.Error != nil || res.RowsAffected == 0 {
+		return false
+	}
+	s.EndedAt, s.EndReason, s.Status = &now, reason, "ended"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := sessionKillNative(ctx, s); err != nil {
+		log.Printf("[sandbox-session] %s: delete: %v", s.ID, err) // its own timeout reaps it
+	}
+	return true
+}
+
+func sessionKillNative(ctx context.Context, s *models.SandboxSession) error {
+	if s.Native == "" {
+		return nil
+	}
+	if s.Executor == sessionExecutorSbxctl {
+		site, ok := sbxctlSiteFor(s.Site)
+		if !ok {
+			return fmt.Errorf("site %s is not configured", s.Site)
+		}
+		return site.del(ctx, s.Native)
+	}
+	return sessionSbx().killNow(ctx, s.Native)
+}
+
+// runEnded: whether the run a session was opened for is over. A scheduler run
+// is its run credential (revoked when the run hands it back, or expired); a
+// command measurement's run ("cmd:<key>") is its measurement. Unknown = no.
+func runEnded(runID string) bool {
+	if runID == "" {
+		return false
+	}
+	if key := strings.TrimPrefix(runID, appCommandRunPrefix); key != runID {
+		var row models.MeasureResult
+		if common.DB.Select("status").First(&row, "mkey = ?", key).Error != nil {
+			return false
+		}
+		return row.Status != "queued" && row.Status != "running"
+	}
+	var rc models.RunCredential
+	if common.DB.Select("revoked_at, expires_at").First(&rc, "id = ?", runID).Error != nil {
+		return false
+	}
+	return rc.RevokedAt != nil || time.Now().After(rc.ExpiresAt)
+}
+
+// sessionReap ends what is past its time or whose run ended: every open
+// session, or one person's (sub != "") — the sweep on their own reads.
+func sessionReap(sub string) int {
+	q := common.DB.Where("ended_at IS NULL")
+	if sub != "" {
+		q = q.Where("user_sub = ?", sub)
+	}
+	var open []models.SandboxSession
+	q.Limit(500).Find(&open)
+	n, now := 0, time.Now()
+	for i := range open {
+		s := &open[i]
+		switch {
+		case now.After(s.ExpiresAt):
+			if endSession(s, "its time ran out") {
+				n++
+			}
+		case s.Measure == "" && runEnded(s.RunID):
+			if endSession(s, "the run it was made for ended") {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// StartSandboxSessionReaper: every minute, on every replica (endSession's
+// guarded update makes two replicas agree). Off with the feature.
+func StartSandboxSessionReaper() {
+	if !sandboxSessionsOn() && !measureDispatchConfigured() {
+		return
+	}
+	go func() {
+		for {
+			time.Sleep(sessionReapEvery)
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("[sandbox-session] reaper panicked: %v", r)
+					}
+				}()
+				if n := sessionReap(""); n > 0 {
+					log.Printf("[sandbox-session] reaped %d", n)
+				}
+			}()
+		}
+	}()
+	log.Printf("[sandbox-session] reaper every %v", sessionReapEvery)
+}
+
+// ── Routes ───────────────────────────────────────────────────────────────
+
+// refuse: a refusal in words, in the usual envelope plus {error, words}.
+func refuse(c *gin.Context, status int, slug, words string) {
+	c.JSON(status, gin.H{"ret_code": 1000 + status, "message": words, "error": slug, "words": words})
+}
+
+func sessionsGate(c *gin.Context) (string, bool) {
+	sub, authed := currentUserID(c)
+	if !authed {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return "", false
+	}
+	if !sandboxSessionsOn() {
+		refuse(c, http.StatusServiceUnavailable, "disabled", "Sandbox sessions are not turned on here yet.")
+		return "", false
+	}
+	return sub, true
+}
+
+type sessionCreateBody struct {
+	Kind       string `json:"kind"`
+	Template   string `json:"template"`
+	Image      string `json:"image"`
+	GPUProduct string `json:"gpu_product"`
+	TimeoutS   int    `json:"timeout_s"`
+	App        string `json:"app"`
+	RunID      string `json:"run_id"`
+	Purpose    string `json:"purpose"`
+	Ports      []int  `json:"ports"`
+	StartCmd   string `json:"start_cmd"`
+}
+
+// callerRunClaims: the run claims of the request's bearer (a run's scheduler
+// bearer names its run), or nil.
+func callerRunClaims(c *gin.Context) *common.RunClaims {
+	tok := bearerToken(c)
+	if strings.Count(tok, ".") != 2 {
+		return nil
+	}
+	cl, err := common.VerifyIdentityJWT(tok)
+	if err != nil || (cl.RunID == "" && cl.App == "") {
+		return nil
+	}
+	rc := cl.RunClaims
+	return &rc
+}
+
+func newSessionID() string {
+	h, err := randHex(16)
+	if err != nil {
+		h = fmt.Sprintf("%032x", time.Now().UnixNano())
+	}
+	return sessionIDPrefix + h
+}
+
+// MeSandboxCreate: POST /me/sandboxes.
+func MeSandboxCreate(c *gin.Context) {
+	sub, okGate := sessionsGate(c)
+	if !okGate {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+	var b sessionCreateBody
+	if err := c.ShouldBindJSON(&b); err != nil {
+		refuse(c, http.StatusBadRequest, "bad_request", "The request is not a sandbox request: "+fleetClip(err.Error(), 200))
+		return
+	}
+	workflow := ""
+	if rc := callerRunClaims(c); rc != nil {
+		// The run's own bearer: the session is that run's, whatever the body says.
+		if rc.RunID != "" {
+			b.RunID = rc.RunID
+		}
+		if rc.App != "" {
+			b.App = rc.App
+		}
+		workflow = rc.Loop
+	}
+	b.Kind = strings.ToLower(strings.TrimSpace(b.Kind))
+	if b.Kind != "cpu" && b.Kind != "gpu" {
+		refuse(c, http.StatusBadRequest, "bad_request", "kind is cpu or gpu.")
+		return
+	}
+	if b.App == "" || !fleetLabelRe.MatchString(b.App) {
+		refuse(c, http.StatusBadRequest, "bad_request", "app names the app the sandbox is for (letters, digits, - _ .).")
+		return
+	}
+	if len(b.RunID) > 200 || len(b.Purpose) > 300 || len(b.StartCmd) > 64<<10 {
+		refuse(c, http.StatusBadRequest, "bad_request", "run_id, purpose or start_cmd is too long.")
+		return
+	}
+	maxT := sessionMaxTimeout(b.Kind)
+	if b.TimeoutS <= 0 {
+		refuse(c, http.StatusBadRequest, "bad_request", fmt.Sprintf("timeout_s is how long the sandbox may "+
+			"live, in seconds (60 to %d).", maxT))
+		return
+	}
+	timeout := min(max(b.TimeoutS, 60), maxT)
+
+	sessionReap(sub)
+	why, minutesLeft := sessionQuotaRefusal(sub, b.Kind)
+	if why != "" {
+		refuse(c, http.StatusTooManyRequests, "quota", why)
+		return
+	}
+	if minutesLeft > 0 && float64(timeout) > minutesLeft*60 {
+		timeout = int(minutesLeft * 60) // what is left of today's minutes bounds it
+	}
+	if why := sessionBudgetRefusal(sub, b.App, workflow); why != "" {
+		refuse(c, http.StatusPaymentRequired, "budget", why)
+		return
+	}
+	row := models.SandboxSession{ID: newSessionID(), UserSub: sub, Kind: b.Kind, App: b.App,
+		Workflow: fleetClip(workflow, 128), RunID: b.RunID, Purpose: b.Purpose, Status: "starting",
+		ExpiresAt: time.Now().Add(time.Duration(timeout) * time.Second)}
+	if b.Kind == "cpu" {
+		sessionCreateCPU(c, &row, b)
+		return
+	}
+	sessionCreateGPU(c, &row, b)
+}
+
+func sessionCreateCPU(c *gin.Context, row *models.SandboxSession, b sessionCreateBody) {
+	tpls := sessionTemplates()
+	if b.Template == "" && len(tpls) > 0 {
+		b.Template = tpls[0]
+	}
+	allowed := false
+	for _, t := range tpls {
+		allowed = allowed || t == b.Template
+	}
+	if !allowed {
+		refuse(c, http.StatusBadRequest, "bad_request", fmt.Sprintf("template %q is not offered; the templates "+
+			"are: %s.", b.Template, strings.Join(tpls, ", ")))
+		return
+	}
+	acct := sessionSbx()
+	if acct.Key == "" {
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", "CPU sandboxes are not set up here yet.")
+		return
+	}
+	row.Executor, row.Template, row.VCPU = sessionExecutorSbx, b.Template, sessionVCPU()
+	if err := common.DB.Create(row).Error; err != nil {
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", "The sandbox could not be recorded; try again.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
+	defer cancel()
+	life := int(time.Until(row.ExpiresAt).Seconds()) + 60 // the service reaps it even if lum.id does not
+	box, err := acct.create(ctx, b.Template, life, map[string]string{"lumid_session": row.ID, "app": row.App})
+	if err != nil {
+		words := "No CPU sandbox could be started right now (the sandbox service did not answer). Try again in a minute."
+		if e, isCode := err.(*sbxCreateError); isCode {
+			words = fmt.Sprintf("The sandbox service refused to start a CPU sandbox right now (HTTP %d). Try again "+
+				"in a few minutes.", e.Code)
+		}
+		endSession(row, "it could not be started")
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", words)
+		return
+	}
+	enc, encErr := common.EncryptGrant(box.Token)
+	if encErr != nil {
+		enc = "" // POST …/exec then says it cannot run commands; the app still has envd
+	}
+	row.Native, row.EnvdURL, row.EnvdToken, row.Status = box.ID, box.EnvdURL, enc, "ready"
+	common.DB.Model(&models.SandboxSession{}).Where("id = ?", row.ID).Updates(map[string]any{
+		"native": box.ID, "envd_url": box.EnvdURL, "envd_token": enc, "status": "ready"})
+	ok(c, "", gin.H{"id": row.ID, "kind": "cpu", "executor": sessionExecutorSbx,
+		"expires_at": row.ExpiresAt.UTC().Format(time.RFC3339), "envd_url": box.EnvdURL,
+		"envd_access_token": box.Token})
+}
+
+func sessionCreateGPU(c *gin.Context, row *models.SandboxSession, b sessionCreateBody) {
+	site, configured := sbxctlSiteFor(sessionGPUSite())
+	if !configured {
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", "GPU sandboxes are not set up here yet.")
+		return
+	}
+	tag, ref, found := sessionGPUImage(strings.TrimSpace(b.Image))
+	if !found {
+		tags := make([]string, 0)
+		for t := range sessionGPUImages() {
+			tags = append(tags, t)
+		}
+		sort.Strings(tags)
+		refuse(c, http.StatusBadRequest, "bad_request", fmt.Sprintf("image %q is not one a GPU sandbox may run; "+
+			"the images are: %s.", b.Image, strings.Join(tags, ", ")))
+		return
+	}
+	if b.GPUProduct != "" && !sessionProductRe.MatchString(b.GPUProduct) {
+		refuse(c, http.StatusBadRequest, "bad_request", "gpu_product names a card, e.g. RTX 5080.")
+		return
+	}
+	if len(b.Ports) > 4 {
+		refuse(c, http.StatusBadRequest, "bad_request", "A GPU sandbox publishes at most 4 ports.")
+		return
+	}
+	seen := map[int]bool{}
+	for _, p := range b.Ports {
+		if p < 1 || p > 65535 || p == 22 || seen[p] {
+			refuse(c, http.StatusBadRequest, "bad_request", fmt.Sprintf("port %d cannot be published (1-65535, "+
+				"not 22, each once).", p))
+			return
+		}
+		seen[p] = true
+	}
+	token, err := randHex(32)
+	if err != nil {
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", "The sandbox could not be prepared; try again.")
+		return
+	}
+	sum := sha256.Sum256([]byte(token))
+	row.Executor, row.Site, row.Image, row.GPUs, row.GPUType = sessionExecutorSbxctl, site.Site, ref, 1, b.GPUProduct
+	row.VCPU = float64(measureLimit("SANDBOX_SESSION_GPU_CPU", 4))
+	row.Native, row.TokenHash = "sbs-"+row.ID[len(sessionIDPrefix):len(sessionIDPrefix)+16], hex.EncodeToString(sum[:])
+	if err := common.DB.Create(row).Error; err != nil {
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", "The sandbox could not be recorded; try again.")
+		return
+	}
+	spec := map[string]any{"name": row.Native, "image": ref, "cpu": int(row.VCPU),
+		"memory_gi": measureLimit("SANDBOX_SESSION_GPU_MEMORY_GI", 16), "gpu": 1,
+		"ttl_hours": int(math.Ceil(time.Until(row.ExpiresAt).Hours())), "ports": b.Ports}
+	if b.GPUProduct != "" {
+		spec["gpu_product"] = b.GPUProduct
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
+	defer cancel()
+	out, err := site.create(ctx, spec)
+	if err != nil {
+		endSession(row, "it could not be started")
+		card := "GPU"
+		if b.GPUProduct != "" {
+			card = b.GPUProduct
+		}
+		words := fmt.Sprintf("No %s could be started at %s right now (%s). Try again in a few minutes.", card,
+			site.Site, sessionErrWords(err))
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", words)
+		return
+	}
+	urls := map[string]string{}
+	if ports, isList := out["ports"].([]any); isList {
+		for _, p := range ports {
+			m, _ := p.(map[string]any)
+			cp, _ := m["container_port"].(float64)
+			np, _ := m["node_port"].(float64)
+			if cp > 0 && np > 0 {
+				urls[strconv.Itoa(int(cp))] = sessionGPUURL(int(np))
+			}
+		}
+	}
+	uj, _ := json.Marshal(urls)
+	row.URLs = string(uj)
+	common.DB.Model(&models.SandboxSession{}).Where("id = ?", row.ID).Update("urls", row.URLs)
+	go sessionGPUStart(*row, site, b.StartCmd, token)
+	ok(c, "", gin.H{"id": row.ID, "kind": "gpu", "executor": sessionExecutorSbxctl, "status": "starting",
+		"expires_at": row.ExpiresAt.UTC().Format(time.RFC3339), "urls": urls, "token": token, "image": tag})
+}
+
+// sessionErrWords: sandbox-control's own words for a refusal, else a short reason.
+func sessionErrWords(err error) string {
+	if e, isCtl := err.(*sbxctlError); isCtl {
+		if e.Detail != "" {
+			return e.Detail
+		}
+		return fmt.Sprintf("HTTP %d", e.Code)
+	}
+	return "the GPU sandbox service did not answer"
+}
+
+// sessionGPUReady: how long a GPU box may take to start (an image pull).
+func sessionGPUReady() time.Duration {
+	return time.Duration(measureLimit("SANDBOX_SESSION_GPU_READY_S", 900)) * time.Second
+}
+
+// sessionGPUStart waits for the box, then starts the server (when asked) with
+// the session's token in its env. A box that never starts is ended.
+func sessionGPUStart(row models.SandboxSession, site sbxctlSite, startCmd, token string) {
+	ctx, cancel := context.WithTimeout(context.Background(), sessionGPUReady()+time.Minute)
+	defer cancel()
+	if err := site.waitRunning(ctx, row.Native, sessionGPUReady()); err != nil {
+		common.DB.Model(&models.SandboxSession{}).Where("id = ? AND ended_at IS NULL", row.ID).Update("status", "failed")
+		endSession(&row, "it did not start: "+fleetClip(sessionErrWords(err), 200))
+		return
+	}
+	if strings.TrimSpace(startCmd) != "" {
+		cmd := "export SANDBOX_SESSION_TOKEN=" + shQuote(token) + "; cd ~ 2>/dev/null; " + startCmd
+		if _, err := site.exec(ctx, row.Native, cmd, true, 60); err != nil {
+			common.DB.Model(&models.SandboxSession{}).Where("id = ? AND ended_at IS NULL", row.ID).Update("status", "failed")
+			endSession(&row, "its server could not be started: "+fleetClip(sessionErrWords(err), 200))
+			return
+		}
+	}
+	common.DB.Model(&models.SandboxSession{}).Where("id = ? AND ended_at IS NULL", row.ID).Update("status", "ready")
+}
+
+// sessionOwned: the caller's own session by id (a measurement's is nobody's here).
+func sessionOwned(c *gin.Context, sub string) (*models.SandboxSession, bool) {
+	id := c.Param("id")
+	var row models.SandboxSession
+	if !sandboxSessionIDRe.MatchString(id) ||
+		common.DB.Where("id = ? AND user_sub = ? AND measure = ''", id, sub).First(&row).Error != nil {
+		refuse(c, http.StatusNotFound, "not_found", "You have no sandbox with that id.")
+		return nil, false
+	}
+	return &row, true
+}
+
+// MeSandboxList: GET /me/sandboxes — the caller's open sessions.
+func MeSandboxList(c *gin.Context) {
+	sub, okGate := sessionsGate(c)
+	if !okGate {
+		return
+	}
+	sessionReap(sub)
+	var rows []models.SandboxSession
+	common.DB.Where("user_sub = ? AND measure = '' AND ended_at IS NULL", sub).Order("created_at").Find(&rows)
+	out := make([]gin.H, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, gin.H{"id": r.ID, "kind": r.Kind, "app": r.App, "run_id": r.RunID, "purpose": r.Purpose,
+			"status": r.Status, "created_at": r.CreatedAt.UTC().Format(time.RFC3339),
+			"expires_at": r.ExpiresAt.UTC().Format(time.RFC3339)})
+	}
+	ok(c, "", gin.H{"sandboxes": out})
+}
+
+// MeSandboxDelete: DELETE /me/sandboxes/:id.
+func MeSandboxDelete(c *gin.Context) {
+	sub, okGate := sessionsGate(c)
+	if !okGate {
+		return
+	}
+	row, found := sessionOwned(c, sub)
+	if !found {
+		return
+	}
+	endSession(row, "closed by its owner")
+	ok(c, "", gin.H{"ok": true})
+}
+
+type sessionExecBody struct {
+	Cmd        string `json:"cmd"`
+	Background bool   `json:"background"`
+	TimeoutS   int    `json:"timeout_s"`
+}
+
+// MeSandboxExec: POST /me/sandboxes/:id/exec.
+func MeSandboxExec(c *gin.Context) {
+	sub, okGate := sessionsGate(c)
+	if !okGate {
+		return
+	}
+	row, found := sessionOwned(c, sub)
+	if !found {
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20+4096)
+	var b sessionExecBody
+	if err := c.ShouldBindJSON(&b); err != nil || strings.TrimSpace(b.Cmd) == "" {
+		refuse(c, http.StatusBadRequest, "bad_request", "cmd is the shell command to run (at most 1 MiB).")
+		return
+	}
+	if b.TimeoutS <= 0 {
+		b.TimeoutS = 120
+	}
+	if b.TimeoutS > sessionExecMaxS {
+		refuse(c, http.StatusBadRequest, "bad_request", "timeout_s is at most 600; run a longer command with background: true.")
+		return
+	}
+	if row.EndedAt == nil && time.Now().After(row.ExpiresAt) {
+		endSession(row, "its time ran out")
+	}
+	if row.EndedAt != nil {
+		refuse(c, http.StatusConflict, "ended", "That sandbox has ended ("+row.EndReason+"); make a new one.")
+		return
+	}
+	if row.Executor == sessionExecutorSbxctl {
+		sessionExecGPU(c, row, b)
+		return
+	}
+	sessionExecCPU(c, row, b)
+}
+
+func sessionExecGPU(c *gin.Context, row *models.SandboxSession, b sessionExecBody) {
+	site, configured := sbxctlSiteFor(row.Site)
+	if !configured {
+		refuse(c, http.StatusServiceUnavailable, "no_capacity", "GPU sandboxes are not set up here any more.")
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(b.TimeoutS+60)*time.Second)
+	defer cancel()
+	r, err := site.exec(ctx, row.Native, b.Cmd, b.Background, b.TimeoutS)
+	if err != nil {
+		if sbxctlNotRunningYet(err) {
+			refuse(c, http.StatusConflict, "starting", "The GPU sandbox is still starting; try again in a minute.")
+			return
+		}
+		refuse(c, http.StatusBadGateway, "exec_failed", "The command could not be run: "+sessionErrWords(err))
+		return
+	}
+	if b.Background {
+		ok(c, "", gin.H{"pid": r.PID, "started": true})
+		return
+	}
+	ok(c, "", gin.H{"exit_code": r.ExitCode, "stdout": r.Stdout, "stderr": r.Stderr, "timed_out": r.TimedOut})
+}
+
+func sessionExecCPU(c *gin.Context, row *models.SandboxSession, b sessionExecBody) {
+	token, err := common.DecryptGrant(row.EnvdToken)
+	if row.EnvdToken == "" || err != nil || row.EnvdURL == "" {
+		refuse(c, http.StatusServiceUnavailable, "exec_unavailable", "lum.id cannot run commands in this sandbox; "+
+			"use its envd_url with the token you were given.")
+		return
+	}
+	box := sbxBox{ID: row.Native, EnvdURL: row.EnvdURL, Token: token}
+	acct := sessionSbx()
+	if b.Background {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+		defer cancel()
+		log := fmt.Sprintf("/tmp/bg-%d.log", time.Now().UnixMilli())
+		r, err := acct.exec(ctx, box, "nohup bash -c "+shQuote(b.Cmd)+" >"+log+" 2>&1 </dev/null & echo $!",
+			nil, "", 4096)
+		pid, perr := strconv.Atoi(strings.TrimSpace(r.Stdout))
+		if err != nil || perr != nil || r.Exit != 0 {
+			refuse(c, http.StatusBadGateway, "exec_failed", "The command could not be started in the background.")
+			return
+		}
+		ok(c, "", gin.H{"pid": pid, "started": true, "log": log})
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.Request.Context(), time.Duration(b.TimeoutS+20)*time.Second)
+	defer cancel()
+	t0 := time.Now()
+	r, err := acct.exec(ctx, box, fmt.Sprintf("timeout -k 5 %d bash -c %s", b.TimeoutS, shQuote(b.Cmd)), nil, "",
+		sessionOutputCap)
+	if err != nil {
+		refuse(c, http.StatusBadGateway, "exec_failed", "The command could not be run in the sandbox (it may have ended).")
+		return
+	}
+	timedOut := r.TimedOut || ((r.Exit == 124 || r.Exit == 137) && time.Since(t0).Seconds() >= float64(b.TimeoutS)-0.5)
+	var code any = r.Exit
+	if r.Exit < 0 || r.TimedOut {
+		code = nil
+	}
+	ok(c, "", gin.H{"exit_code": code, "stdout": r.Stdout, "stderr": r.Stderr, "timed_out": timedOut,
+		"stdout_truncated": r.StdoutOver, "stderr_truncated": r.StderrOver})
+}

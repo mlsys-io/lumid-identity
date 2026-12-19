@@ -173,10 +173,12 @@ func sessionGPUTemplates() []string {
 }
 
 // sessionGPUSize: the sandbox size a GPU template needs, if not the service's
-// default (SANDBOX_SESSION_GPU_SIZES "template=size,…"). The tweets template
-// loads vLLM, which dies in the default 2 GiB, so it asks for c4m8.
+// default (SANDBOX_SESSION_GPU_SIZES "template=size,…"). Both example
+// templates load torch with CUDA, which does not fit the default 2 GiB: vLLM
+// died loading (tweets), and the AIMNet2 server took the whole sandbox down on
+// its first single point (chemistry, 12-19). Both ask for c4m8.
 func sessionGPUSize(template string) string {
-	for _, kv := range strings.Split(envStr("SANDBOX_SESSION_GPU_SIZES", "gpu-tweets-qwen35=c4m8"), ",") {
+	for _, kv := range strings.Split(envStr("SANDBOX_SESSION_GPU_SIZES", "gpu-tweets-qwen35=c4m8,gpu-chem-aimnet2=c4m8"), ",") {
 		k, v, ok := strings.Cut(strings.TrimSpace(kv), "=")
 		if ok && strings.TrimSpace(k) == template && strings.TrimSpace(v) != "" {
 			return strings.TrimSpace(v)

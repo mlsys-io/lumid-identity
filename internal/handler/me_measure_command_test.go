@@ -70,13 +70,20 @@ func TestCommandModuleEntries(t *testing.T) {
 	}
 }
 
-func TestCommandOfferOnlyFromAnAdmin(t *testing.T) {
+func TestCommandOfferPublicOnlyFromAnAdmin(t *testing.T) {
 	o := appOffer{ID: "evaluate", Title: "Evaluate an analyst", Executor: "app-command", Command: "evaluate",
 		Inputs: map[string]string{"agent": "the agent"},
 		Supply: map[string]any{"capacity": 8, "per_user": map[string]any{"running": 2, "line": 20}}}
-	if _, _, _, why := offerRow("u-1", "mbb-consultant", o, false, nil); !strings.Contains(why, "only apps Lumid publishes") {
-		t.Fatalf("a non-admin's command offer: %q", why)
+	// Anyone's app may offer a command to its own workflows (onboarding v0.2's graders)…
+	if id, _, _, why := offerRow("u-1", "onboarding", o, false, nil); why != "" || id != "onboarding.evaluate" {
+		t.Fatalf("a non-admin's own-app command offer: %q %q", id, why)
 	}
+	// …but only an admin's may offer it to other apps.
+	o.Public = true
+	if _, _, _, why := offerRow("u-1", "mbb-consultant", o, false, nil); !strings.Contains(why, "only apps Lumid publishes") {
+		t.Fatalf("a non-admin's public command offer: %q", why)
+	}
+	o.Public = false
 	id, words, supply, why := offerRow("u-1", "mbb-consultant", o, true, nil)
 	if why != "" || id != "mbb-consultant.evaluate" || words["executor"] != appCommandExecutor ||
 		supply["capacity"] != 8 || supply["per_user_running"] != 2 || supply["per_user_line"] != 20 {
@@ -692,15 +699,31 @@ func TestCommandServiceRefusalsAndCaps(t *testing.T) {
 		t.Fatalf("cancelled job = %s", job.Status)
 	}
 
-	// An app whose owner is not an admin offers nothing, in words.
+	// An app whose owner is not an admin serves only its own app's workflows, in words.
 	common.DB.Exec("UPDATE users SET role = 'user' WHERE id = ?", owner)
 	code, _, msg = cmdCall(t, "POST", "/api/v1/me/measure", cmdBody(app, in(4), run), callerTok)
-	if code != http.StatusForbidden || !strings.Contains(msg, "only an app Lumid publishes") {
-		t.Fatalf("non-admin offer = %d %s", code, msg)
+	if code != http.StatusForbidden || !strings.Contains(msg, "works only inside the "+app+" app") {
+		t.Fatalf("non-admin offer from another app = %d %s", code, msg)
 	}
-	res, err := registerOffers(common.DB, owner, app+"x", []appOffer{{ID: "evaluate", Command: "evaluate"}}, false)
+	own := strings.Replace(cmdBody(app, in(5), run), `"app":"my-lab"`, `"app":"`+app+`"`, 1)
+	// The same app name is not enough: offer ids carry no owner, so someone who registered this name first
+	// must not run their code for a caller whose app came from elsewhere (review of #364, 12-19).
+	if code, _, msg = cmdCall(t, "POST", "/api/v1/me/measure", own, callerTok); code != http.StatusForbidden ||
+		!strings.Contains(msg, "offered by another owner's app called "+app) {
+		t.Fatalf("non-admin offer, caller's app not installed from its owner = %d %s", code, msg)
+	}
+	inst := models.MeAppIntent{ID: fmt.Sprintf("i-cmd-from-%d", time.Now().UnixNano()), UserSub: caller,
+		Action: "install", Status: "done", Payload: `{"slug":"` + owner + `/` + app + `"}`, CreatedAt: time.Now()}
+	common.DB.Create(&inst)
+	t.Cleanup(func() { common.DB.Delete(&models.MeAppIntent{}, "id = ?", inst.ID) })
+	if code, _, msg = cmdCall(t, "POST", "/api/v1/me/measure", own, callerTok); code == http.StatusForbidden ||
+		strings.Contains(msg, "works only inside") {
+		t.Fatalf("non-admin offer from its own app, installed from its owner = %d %s", code, msg)
+	}
+	res, err := registerOffers(common.DB, owner, app+"x",
+		[]appOffer{{ID: "evaluate", Command: "evaluate", Public: true, Inputs: map[string]string{"a": "b"}}}, false)
 	if err != nil || len(res.Registered) != 0 || len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "only apps Lumid publishes") {
-		t.Fatalf("non-admin publish = %+v %v", res, err)
+		t.Fatalf("non-admin public publish = %+v %v", res, err)
 	}
 }
 

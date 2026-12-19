@@ -18,18 +18,11 @@ package handler
 // sandbox path off; MEASURE_SBX_PERCENT canaries it by key hash.
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"log"
-	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -40,17 +33,16 @@ import (
 )
 
 const (
-	msbxExecutor      = "sbx"
-	msbxCreateTries   = 3
-	msbxVCPU          = 2.0 // the template's size (c2m2); what CPUS meters
-	msbxMaxOutput     = 16 << 20
-	msbxRunTimeout    = 4 * time.Minute // one attempt, create to kill
-	msbxStale         = msbxRunTimeout*2 + time.Minute
-	msbxDefaultAPI    = "https://api.sbx.runmesh.ai"
-	msbxDefaultTpl    = "mlsys-sim"
-	msbxDefaultTag    = "v0.1.4" // the tool tag the template was built from
-	msbxPayloadPath   = "/home/user/payload.json"
-	msbxConnectHeader = 5
+	msbxExecutor    = "sbx"
+	msbxCreateTries = sbxCreateTries
+	msbxVCPU        = 2.0 // the template's size (c2m2); what CPUS meters
+	msbxMaxOutput   = 16 << 20
+	msbxRunTimeout  = 4 * time.Minute // one attempt, create to kill
+	msbxStale       = msbxRunTimeout*2 + time.Minute
+	msbxDefaultAPI  = "https://api.sbx.runmesh.ai"
+	msbxDefaultTpl  = "mlsys-sim"
+	msbxDefaultTag  = "v0.1.4" // the tool tag the template was built from
+	msbxPayloadPath = "/home/user/payload.json"
 )
 
 func msbxKey() string { return strings.TrimSpace(os.Getenv("MEASURE_SBX_KEY")) }
@@ -167,76 +159,17 @@ func msbxAdvance(row *models.MeasureResult) {
 	}
 }
 
-var msbxHTTP = &http.Client{Timeout: msbxRunTimeout}
+// msbxSbx: the mlsys-simulator's own account on the runmesh sandbox service
+// (MEASURE_SBX_KEY / MEASURE_SBX_API), read now. The client is sbx_client.go's,
+// shared with sandbox sessions and the other measure executors.
+func msbxSbx() sbxAccount { return sbxAccount{API: msbxAPI(), Key: msbxKey(), Timeout: msbxRunTimeout} }
 
-type msbxBox struct {
-	ID, EnvdURL, Token string
-}
-
-func msbxCall(ctx context.Context, method, u string, body io.Reader, hdr map[string]string) ([]byte, int, error) {
-	req, err := http.NewRequestWithContext(ctx, method, u, body)
-	if err != nil {
-		return nil, 0, err
-	}
-	for k, v := range hdr {
-		req.Header.Set(k, v)
-	}
-	resp, err := msbxHTTP.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, msbxMaxOutput))
-	return raw, resp.StatusCode, err
-}
-
-func msbxCreate(ctx context.Context) (msbxBox, error) {
-	body, _ := json.Marshal(map[string]any{"template": msbxTemplate(), "timeout_s": int(msbxRunTimeout.Seconds()),
-		"metadata": map[string]string{"app": "mlsys-measure"}})
-	var last error
-	for i := 0; i < msbxCreateTries; i++ {
-		if i > 0 {
-			select {
-			case <-ctx.Done():
-				return msbxBox{}, ctx.Err()
-			case <-time.After(time.Duration(i) * 2 * time.Second):
-			}
-		}
-		raw, code, err := msbxCall(ctx, http.MethodPost, msbxAPI()+"/api/v1/sandboxes", bytes.NewReader(body),
-			map[string]string{"X-API-Key": msbxKey(), "Content-Type": "application/json"})
-		if err != nil {
-			last = err
-			continue
-		}
-		if code == http.StatusCreated || code == http.StatusOK {
-			var r struct {
-				ID      string `json:"id"`
-				EnvdURL string `json:"envd_url"`
-				Token   string `json:"envd_access_token"`
-			}
-			if json.Unmarshal(raw, &r) != nil || r.ID == "" || r.EnvdURL == "" {
-				return msbxBox{}, errors.New("sandbox create returned no usable sandbox")
-			}
-			return msbxBox{ID: r.ID, EnvdURL: strings.TrimRight(r.EnvdURL, "/"), Token: r.Token}, nil
-		}
-		last = fmt.Errorf("sandbox create: HTTP %d", code)
-		if code < 500 && code != http.StatusTooManyRequests {
-			break // a refusal (scope, template, budget) will not change by asking again
-		}
-	}
-	return msbxBox{}, last
+func msbxCreate(ctx context.Context) (sbxBox, error) {
+	return msbxSbx().create(ctx, msbxTemplate(), int(msbxRunTimeout.Seconds()), map[string]string{"app": "mlsys-measure"})
 }
 
 // msbxKill reads its config now and kills in the background: nothing waits for it.
-func msbxKill(box msbxBox) {
-	api, key := msbxAPI(), msbxKey()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_, _, _ = msbxCall(ctx, http.MethodDelete, api+"/api/v1/sandboxes/"+url.PathEscape(box.ID), nil,
-			map[string]string{"X-API-Key": key})
-	}()
-}
+func msbxKill(box sbxBox) { msbxSbx().kill(box) }
 
 // msbxRun runs one `mlab-job evaluate` and returns its stdout and the wall
 // seconds the sandbox was held. The sandbox is always killed.
@@ -249,20 +182,13 @@ func msbxRun(ctx context.Context, payload string) (string, float64, error) {
 	// The kill takes ~1 s and nothing depends on it: settle the result first. The sandbox's own
 	// timeout (msbxRunTimeout) reaps it if this process dies before the call lands.
 	defer msbxKill(box)
-	put := map[string]string{"X-Access-Token": box.Token, "Content-Type": "application/octet-stream"}
-	if _, code, err := msbxCall(ctx, http.MethodPost, box.EnvdURL+"/files?username=user&path="+url.QueryEscape(msbxPayloadPath),
-		strings.NewReader(payload), put); err != nil || code/100 != 2 {
-		return "", 0, fmt.Errorf("writing the payload: %v (HTTP %d)", err, code)
+	acct := msbxSbx()
+	if err := acct.writeFile(ctx, box, msbxPayloadPath, []byte(payload)); err != nil {
+		return "", 0, fmt.Errorf("writing the payload: %v", err)
 	}
-	start, _ := json.Marshal(map[string]any{"process": map[string]any{
-		"cmd": "/bin/bash", "args": []string{"-c", "mlab-job evaluate < " + msbxPayloadPath}}})
-	frame := make([]byte, msbxConnectHeader, msbxConnectHeader+len(start))
-	binary.BigEndian.PutUint32(frame[1:], uint32(len(start)))
-	raw, code, err := msbxCall(ctx, http.MethodPost, box.EnvdURL+"/process.Process/Start", bytes.NewReader(append(frame, start...)),
-		map[string]string{"X-Access-Token": box.Token, "Content-Type": "application/connect+json",
-			"Connect-Protocol-Version": "1", "Authorization": "Basic dXNlcjo="})
-	if err != nil || code != http.StatusOK {
-		return "", 0, fmt.Errorf("starting the job: %v (HTTP %d)", err, code)
+	raw, err := acct.start(ctx, box, "mlab-job evaluate < "+msbxPayloadPath, nil, "")
+	if err != nil {
+		return "", 0, fmt.Errorf("starting the job: %v", err)
 	}
 	stdout, stderr, exit, err := msbxFrames(raw)
 	if err != nil {
@@ -274,49 +200,5 @@ func msbxRun(ctx context.Context, payload string) (string, float64, error) {
 	return stdout, time.Since(t0).Seconds(), nil
 }
 
-// msbxFrames decodes envd's Connect stream (5-byte envelopes of JSON events).
-func msbxFrames(raw []byte) (stdout, stderr, exit string, err error) {
-	var so, se bytes.Buffer
-	ended := false
-	for len(raw) >= msbxConnectHeader {
-		n := int(binary.BigEndian.Uint32(raw[1 : 1+4]))
-		if n < 0 || msbxConnectHeader+n > len(raw) {
-			return "", "", "", errors.New("a truncated process stream")
-		}
-		flags, msg := raw[0], raw[msbxConnectHeader:msbxConnectHeader+n]
-		raw = raw[msbxConnectHeader+n:]
-		if flags&2 != 0 { // end-of-stream: {} or {"error":{...}}
-			var tail struct {
-				Error *struct{ Code, Message string } `json:"error"`
-			}
-			if json.Unmarshal(msg, &tail) == nil && tail.Error != nil {
-				return "", "", "", fmt.Errorf("process stream error: %s %s", tail.Error.Code, tail.Error.Message)
-			}
-			continue
-		}
-		var ev struct {
-			Event struct {
-				Data *struct{ Stdout, Stderr string } `json:"data"`
-				End  *struct{ Status string }         `json:"end"`
-			} `json:"event"`
-		}
-		if json.Unmarshal(msg, &ev) != nil {
-			continue
-		}
-		if d := ev.Event.Data; d != nil {
-			if b, e := base64.StdEncoding.DecodeString(d.Stdout); e == nil {
-				so.Write(b)
-			}
-			if b, e := base64.StdEncoding.DecodeString(d.Stderr); e == nil {
-				se.Write(b)
-			}
-		}
-		if e := ev.Event.End; e != nil {
-			exit, ended = e.Status, true
-		}
-	}
-	if !ended {
-		return "", "", "", errors.New("the process stream ended without an exit")
-	}
-	return so.String(), se.String(), exit, nil
-}
+// msbxFrames decodes envd's Connect stream (sbx_client.go sbxFrames).
+func msbxFrames(raw []byte) (stdout, stderr, exit string, err error) { return sbxFrames(raw) }

@@ -28,6 +28,7 @@ var AllTables = []interface{}{
 	&MicrosoftGrant{},
 	&MicrosoftGrantPending{},
 	&GpuRental{},
+	&SandboxSession{},
 	&MeAppIntent{},
 	&MeAppSignal{},
 	&MeAppRun{},

@@ -23,6 +23,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -900,11 +901,20 @@ func measureRecord(r models.MeasureRequest, outcome string) uint {
 // measureSubmit runs the plan's graph on the fleet AS THE CALLER and records
 // the job in their fleet jobs, exactly as POST /me/fleet/jobs would.
 func measureSubmit(c *gin.Context, row *models.MeasureResult, plan measurePlan, sub, app string) error {
+	if msbxEligible(row, plan) {
+		return msbxSubmit(row, plan, sub, app) // me_measure_sbx.go; falls back to the fleet below
+	}
+	return measureSubmitFleet(c.Request.Context(), row, plan, sub, app)
+}
+
+// measureSubmitFleet is the FlowMesh submit: the original path, and the
+// sandbox executor's fallback.
+func measureSubmitFleet(ctx context.Context, row *models.MeasureResult, plan measurePlan, sub, app string) error {
 	bearer, err := fleetWriteBearer(sub, fleetKindFM)
 	if err != nil {
 		return err
 	}
-	body, code := fleetDo(c.Request.Context(), fleetCall{method: http.MethodPost, bearer: bearer,
+	body, code := fleetDo(ctx, fleetCall{method: http.MethodPost, bearer: bearer,
 		contentType: "text/plain", body: []byte(plan.workflow),
 		url: fleetSiteBase(fleetKindFM, plan.site) + "/api/v1/workflows"})
 	if code < 200 || code >= 300 {
@@ -924,7 +934,11 @@ func measureSubmit(c *gin.Context, row *models.MeasureResult, plan measurePlan, 
 		Format: fleetFormatFlowMesh, Name: fleetClip(plan.name, 128), Study: study, Experiment: "measure",
 		Status: "queued"})
 	row.Status, row.ExecutorRef = "running", id.String()
-	return common.DB.Model(row).Updates(map[string]any{"status": "running", "executor_ref": id.String()}).Error
+	upd := map[string]any{"status": "running", "executor_ref": id.String()}
+	if row.Executor == msbxExecutor { // a sandbox run that fell back: now an ordinary fleet row
+		row.Executor, upd["executor"] = "", ""
+	}
+	return common.DB.Model(row).Updates(upd).Error
 }
 
 // measureAdvance moves a queued/running row on by reading its upstream job
@@ -952,6 +966,10 @@ func measureAdvance(c *gin.Context, row *models.MeasureResult) {
 	}
 	if row.Executor == appCommandExecutor {
 		appCommandAdvance(row)
+		return
+	}
+	if row.Executor == msbxExecutor {
+		msbxAdvance(row)
 		return
 	}
 	if row.ExecutorRef == "" {

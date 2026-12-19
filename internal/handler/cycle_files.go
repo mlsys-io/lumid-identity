@@ -168,6 +168,14 @@ func cycleDetailFromFiles(app, loop, ts string, files cycleFiles) gin.H {
 		if step.Output == nil {
 			step.Output = raw
 			step.OutputSummary = summarizeOutput(raw)
+			// engine_command.json wraps the command's return in `out` beside
+			// its own top-level `ok`, so the line read "ok" for every command
+			// run. Say what the command returned when it says anything.
+			if inner, has := raw["out"].(map[string]any); has {
+				if s := summarizeOutput(inner); s != "" && s != "ok" {
+					step.OutputSummary = s
+				}
+			}
 		}
 		if pa, has := prompts[sid]; has {
 			step.PromptSHA = pa["sha"]

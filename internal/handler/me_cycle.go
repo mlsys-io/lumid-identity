@@ -239,8 +239,17 @@ func MeCycleDetail(c *gin.Context) {
 	//     site + arm) — see me_cycle_compute_jobs.go. `[]` when none.
 	//   - events: the per-step timeline the runner self-reported — see
 	//     me_app_run_events.go. Absent when the run reported none.
-	out := composeCycleDetail(app, loop, ts, data, found, why,
-		cycleComputeJobs(userID, app, loop, ts), cycleRunStepEvents(userID, app, loop, ts))
+	//   - when no cycle dir was read: the run's summary, ok and files as the
+	//     runner self-reported them — see me_cycle_run_store_summary.go.
+	// One read of the row serves all three.
+	rec := cycleRunStoreRow(userID, app, loop, ts)
+	jobs := []computeJobRef{}
+	var evs []runStepEvent
+	if rec != nil {
+		jobs = parseComputeJobs(rec.ComputeJobs)
+		evs = runStepEventsFromColumn(rec.Events)
+	}
+	out := composeCycleDetail(app, loop, ts, data, found, why, jobs, evs, rec)
 	if out == nil {
 		fail(c, http.StatusNotFound, 1404, "cycle not found")
 		return

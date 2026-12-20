@@ -64,4 +64,15 @@ func TestForkInstallIntentNamesTheRepoItCopies(t *testing.T) {
 	if row.Action != "install" || p["slug"] != sub+"/demo" || p["as"] != "demo" || p["fork_of"] != "pub-x/demo" {
 		t.Fatalf("install intent = %s %v", row.Action, p)
 	}
+	// Edits made before the copy are carried into it as the person's commit: the scheduler
+	// needs their name and email to author it.
+	if n, _ := p["user_name"].(string); n == "" {
+		t.Errorf("no commit author in the install intent: %v", p)
+	}
+	if e, _ := p["user_email"].(string); !strings.Contains(e, "@") {
+		t.Errorf("no commit email in the install intent: %v", p)
+	}
+	if _, has := p["bearer"]; has {
+		t.Error("the bearer must never ride in the payload")
+	}
 }

@@ -184,9 +184,13 @@ func MeAppFork(c *gin.Context) {
 	// already has that repo installed under newName, it switches that install
 	// to the fork in place (keeping its data) instead of failing "already
 	// installed" (12-20). An older scheduler ignores the key.
-	intentID := writeIntentDirect(userID, "install", map[string]any{
+	payload := map[string]any{
 		"slug": forkSlug, "as": newName, "bearer": bearer, "fork_of": upstream,
-	})
+	}
+	// Studio edits made on the install before the copy are carried into it as the
+	// person's first commit on the fork (LumidOS switch_origin carry): authored as them.
+	addCommitIdentity(common.DB, userID, payload)
+	intentID := writeIntentDirect(userID, "install", payload)
 	c.JSON(http.StatusAccepted, gin.H{
 		"ret_code": 0, "message": "fork created; installing",
 		"data": gin.H{

@@ -90,6 +90,7 @@ type internalChargeBody struct {
 	Count                 int    `json:"count,omitempty"`
 	CostCents             int    `json:"cost_cents,omitempty"`
 	DryRun                bool   `json:"dry_run,omitempty"`
+	RecordOnly            bool   `json:"record_only,omitempty"`
 	Meta                  string `json:"meta,omitempty"`
 	// Attribution (claude-proxy sends these from the bearer's run claims). A
 	// run-credential caller cannot choose them: they come from its credential.
@@ -126,6 +127,7 @@ func InternalUsageCharge(c *gin.Context) {
 		Count:                 body.Count,
 		CostCents:             body.CostCents,
 		DryRun:                body.DryRun,
+		RecordOnly:            body.RecordOnly,
 		Meta:                  body.Meta,
 		App:                   fleetClip(body.App, 128),
 		RunID:                 fleetClip(body.RunID, 64),

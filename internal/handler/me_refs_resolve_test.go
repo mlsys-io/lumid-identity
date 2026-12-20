@@ -2,7 +2,10 @@ package handler
 
 import (
 	"errors"
+	"strings"
 	"testing"
+
+	"lumid_identity/models"
 )
 
 type fakeRefs struct {
@@ -152,5 +155,87 @@ func TestResolveAppWithoutRepoIsDistinct(t *testing.T) {
 	p, _ = parseRef("run:demo/screen@20260101T000000Z")
 	if _, err := resolveRefWith(fakeRefs{ownerSub: "me", runSha: "a1"}, "me", p); !errors.Is(err, errRefNotFound) {
 		t.Fatalf("missing run = %v, want errRefNotFound", err)
+	}
+}
+
+// The 2026-12-20 bug: a tester's leftover same-named fork (v0.2.18) won over the
+// publisher's repo they had since installed (v0.2.24), and is_owner said true.
+func TestRefRepoCandidatesInstalledWins(t *testing.T) {
+	const me, pub = "39fd", "4886"
+	up := func() string { return pub + "/onboarding" }
+	cases := []struct {
+		name      string
+		from      string
+		installed bool
+		want      string
+	}{
+		{"installed from the publisher: only the publisher's repo", pub + "/onboarding", true, pub + "/onboarding"},
+		{"fork install: own repo, then upstream", me + "/onboarding", true, me + "/onboarding," + pub + "/onboarding"},
+		{"made in own tree: own repo, then upstream", "", true, me + "/onboarding," + pub + "/onboarding"},
+		{"nothing installed: own repo, then upstream", "", false, me + "/onboarding," + pub + "/onboarding"},
+		{"uninstalled publisher copy: own repo first", pub + "/onboarding", false, me + "/onboarding," + pub + "/onboarding"},
+	}
+	for _, c := range cases {
+		got := strings.Join(refRepoCandidates(me, "onboarding", c.from, c.installed, up), ",")
+		if got != c.want {
+			t.Errorf("%s: got %s, want %s", c.name, got, c.want)
+		}
+	}
+	// An upstream equal to the own repo is not tried twice.
+	if got := refRepoCandidates(me, "x", "", false, func() string { return me + "/x" }); len(got) != 1 {
+		t.Errorf("own repo listed twice: %v", got)
+	}
+}
+
+func TestInstalledOriginFromIntents(t *testing.T) {
+	row := func(action, status, payload string) models.MeAppIntent {
+		return models.MeAppIntent{Action: action, Status: status, Payload: payload}
+	}
+	pubInstall := row("install", "done", `{"slug":"4886/onboarding"}`)
+	forkInstall := row("install", "done", `{"slug":"39fd/onboarding","as":"onboarding"}`)
+	cases := []struct {
+		name      string
+		rows      []models.MeAppIntent // newest first
+		wantFrom  string
+		wantInstd bool
+	}{
+		{"none", nil, "", false},
+		{"publisher install after an old fork install", []models.MeAppIntent{pubInstall, row("uninstall", "done", `{"app":"onboarding"}`), forkInstall}, "4886/onboarding", true},
+		{"fork install", []models.MeAppIntent{forkInstall}, "39fd/onboarding", true},
+		{"uninstalled", []models.MeAppIntent{row("uninstall", "done", `{"app":"onboarding"}`), pubInstall}, "", false},
+		{"uninstall pending", []models.MeAppIntent{row("uninstall", "pending", `{"app":"onboarding"}`), pubInstall}, "", false},
+		{"failed uninstall falls through", []models.MeAppIntent{row("uninstall", "failed", `{"app":"onboarding"}`), pubInstall}, "4886/onboarding", true},
+		{"pending install is not an install", []models.MeAppIntent{row("install", "pending", `{"slug":"4886/onboarding"}`), forkInstall}, "39fd/onboarding", true},
+		{"new_app after an install: own tree", []models.MeAppIntent{row("new_app", "done", `{"app":"onboarding"}`), pubInstall}, "", true},
+		{"other apps ignored", []models.MeAppIntent{row("install", "done", `{"slug":"4886/other"}`)}, "", false},
+		{"installed under another name", []models.MeAppIntent{row("install", "done", `{"slug":"4886/onboarding","as":"onb"}`)}, "", false},
+	}
+	for _, c := range cases {
+		from, inst := installedOriginFromIntents(c.rows, "onboarding")
+		if from != c.wantFrom || inst != c.wantInstd {
+			t.Errorf("%s: got (%q,%v), want (%q,%v)", c.name, from, inst, c.wantFrom, c.wantInstd)
+		}
+	}
+}
+
+type renamedRefs struct{ fakeRefs }
+
+func (renamedRefs) Repo(u, app string) (string, string, string, bool) {
+	return "4886/onboarding", "4886", "pub", true
+}
+
+// An install made under another name clones its source repo, and is_owner follows the
+// resolved repo's owner, not the name.
+func TestResolveCloneURLUsesResolvedRepo(t *testing.T) {
+	p, _ := parseRef("app:onb")
+	got, err := resolveRefWith(renamedRefs{fakeRefs{tags: []string{"v0.2.24"}}}, "39fd", p)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if got.IsOwner {
+		t.Errorf("is_owner true for the publisher's repo")
+	}
+	if got.CloneURL != "https://xp.io/4886/onboarding.git" {
+		t.Errorf("clone_url %s", got.CloneURL)
 	}
 }

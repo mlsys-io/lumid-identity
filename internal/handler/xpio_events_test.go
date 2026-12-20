@@ -156,6 +156,30 @@ func TestInstallersFromIntents(t *testing.T) {
 	}
 }
 
+// A person who forked the app they installed (the fork now installed under the same name) is no longer
+// an installer of the publisher's repo: they must not be sent its tags (12-20: the sync failed on a
+// tag the fork does not have). A second install of the publisher's app under another name still is.
+func TestAForkInstalledUnderTheNameShadowsTheOlderInstall(t *testing.T) {
+	e := ev("refs/tags/v1.2.0", true, "v1.2.0")
+	mk := func(action, user, payload string) models.MeAppIntent {
+		return models.MeAppIntent{Action: action, UserSub: user, Payload: payload, Status: "done"}
+	}
+	rows := []models.MeAppIntent{ // newest first
+		mk("install", "u5", `{"slug":"u5/app","as":"app","fork_of":"own/app"}`),
+		mk("install", "u5", `{"slug":"own/app","as":"other"}`),
+		mk("install", "u5", `{"slug":"own/app"}`),
+		mk("install", "u6", `{"slug":"own/app"}`),
+	}
+	got := installersFromIntents(e, rows)
+	names := map[string]bool{}
+	for _, in := range got {
+		names[in.UserSub+"/"+in.AsName] = true
+	}
+	if len(got) != 2 || !names["u5/other"] || !names["u6/app"] || names["u5/app"] {
+		t.Fatalf("installers = %+v", got)
+	}
+}
+
 func TestAppGitFrameSyncStates(t *testing.T) {
 	m := ev("refs/heads/main", false, "").bus("pending")
 	frame := func(status string) map[string]any {

@@ -14,7 +14,11 @@ type fakeRefs struct {
 	runSha   string
 	verSha   string
 	chatApp  string
+	// notInstalled: the caller has nothing under the app's name (Installed answers false).
+	notInstalled bool
 }
+
+func (f fakeRefs) Installed(u, app string) bool { return !f.notInstalled }
 
 func (f fakeRefs) Repo(u, app string) (string, string, string, bool) {
 	if app == "ghost" {
@@ -151,6 +155,16 @@ func TestResolveAppWithoutRepoIsDistinct(t *testing.T) {
 	if _, err := resolveRefWith(fakeRefs{ownerSub: "me"}, "me", p); !errors.Is(err, errRefNoRepo) {
 		t.Fatalf("an app with no xp.io repo = %v, want errRefNoRepo", err)
 	}
+	// Nothing installed under the name: say so, not "it only exists in Studio" (12-20: a published app
+	// the person had not installed yet was described as unpublished).
+	if _, err := resolveRefWith(fakeRefs{ownerSub: "me", notInstalled: true}, "me", p); !errors.Is(err, errRefNotInstalled) {
+		t.Fatalf("an app the caller has not installed = %v, want errRefNotInstalled", err)
+	} else {
+		var ni refNotInstalledError
+		if !errors.As(err, &ni) || ni.app != "ghost" {
+			t.Fatalf("the error must carry the app name: %#v", err)
+		}
+	}
 	// A run that doesn't exist in a real repo stays a plain not-found.
 	p, _ = parseRef("run:demo/screen@20260101T000000Z")
 	if _, err := resolveRefWith(fakeRefs{ownerSub: "me", runSha: "a1"}, "me", p); !errors.Is(err, errRefNotFound) {
@@ -237,5 +251,17 @@ func TestResolveCloneURLUsesResolvedRepo(t *testing.T) {
 	}
 	if got.CloneURL != "https://xp.io/4886/onboarding.git" {
 		t.Errorf("clone_url %s", got.CloneURL)
+	}
+}
+
+func TestNotInstalledWords(t *testing.T) {
+	pub := notInstalledWords("onboarding", true)
+	if !strings.Contains(pub, "onboarding is published") || !strings.Contains(pub, "install") ||
+		strings.Contains(pub, "only exists in Studio") || strings.Contains(pub, "Publish it") {
+		t.Fatalf("published words = %q", pub)
+	}
+	none := notInstalledWords("onbaording", false)
+	if !strings.Contains(none, "no app called onbaording") || strings.Contains(none, "published") {
+		t.Fatalf("unknown-app words = %q", none)
 	}
 }

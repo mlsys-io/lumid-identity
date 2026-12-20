@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -161,6 +162,8 @@ type refSource interface {
 	// sub + display handle for the app as the caller sees it, or ok=false when
 	// the caller has no such app.
 	Repo(userSub, app string) (slug, ownerSub, handle string, ok bool)
+	// Installed: the caller has an install (or their own app) under this name.
+	Installed(userSub, app string) bool
 	// Head is the repo's current main sha ("" unknown).
 	Head(slug string) string
 	// Tags lists the repo's tag names.
@@ -181,6 +184,28 @@ var errRefNotFound = errors.New("not found")
 // errRefNoRepo: the app exists only in Studio and has never been pushed to xp.io, so there is no
 // repository to clone yet. Distinct from errRefNotFound so the dialog can say what to do.
 var errRefNoRepo = errors.New("no repo")
+
+// errRefNotInstalled: the caller has nothing installed under that name and no repo of their own by it
+// (e.g. a published app they have not installed yet). Distinct from errRefNoRepo, whose words ("it only
+// exists in Studio, publish it") are wrong for someone else's published app.
+var errRefNotInstalled = errors.New("not installed")
+
+// refNotInstalledError carries the app name with errRefNotInstalled (a chat ref names its app only
+// after resolution).
+type refNotInstalledError struct{ app string }
+
+func (e refNotInstalledError) Error() string { return "not installed: " + e.app }
+func (e refNotInstalledError) Unwrap() error { return errRefNotInstalled }
+
+// notInstalledWords is what the dialog / Claude Code says for errRefNotInstalled.
+func notInstalledWords(app string, published bool) string {
+	if published {
+		return fmt.Sprintf("%s is published, but you haven't installed it yet. Install it from the Studio "+
+			"marketplace (or with app_install in Claude Code), then open this again.", app)
+	}
+	return fmt.Sprintf("You have no app called %s. Check the name, or install it from the Studio marketplace "+
+		"first, then open this again.", app)
+}
 
 // latestPublishedTag picks the highest vX.Y.Z tag; "" when none.
 func latestPublishedTag(tags []string) string {
@@ -234,6 +259,9 @@ func resolveRefWith(src refSource, userSub string, p parsedRef) (*resolvedRef, e
 	}
 	slug, ownerSub, handle, ok := src.Repo(userSub, app)
 	if !ok {
+		if !src.Installed(userSub, app) {
+			return nil, refNotInstalledError{app}
+		}
 		return nil, errRefNoRepo
 	}
 	out.Owner = handle
@@ -473,6 +501,21 @@ func (liveRefSource) Tags(slug string) []string {
 	return out
 }
 
+func (liveRefSource) Installed(userSub, app string) bool {
+	_, installed := installedOrigin(userSub, app)
+	return installed
+}
+
+// appPublished: an app of exactly this name is listed on xp.io's marketplace.
+func appPublished(app string) bool {
+	for _, row := range agentListMarketplace(url.QueryEscape(app), 20) {
+		if n, _ := row["name"].(string); n == app {
+			return true
+		}
+	}
+	return false
+}
+
 func (liveRefSource) RunGit(userSub, app, wf, ts string) (string, string, bool) {
 	now := time.Now().UTC()
 	since, until := now.Add(-90*24*time.Hour), now.Add(time.Minute)
@@ -546,6 +589,11 @@ func MeRefsResolve(c *gin.Context) {
 		return
 	}
 	res, err := resolveRefWith(liveRefSource{}, userSub, p)
+	var ni refNotInstalledError
+	if errors.As(err, &ni) {
+		fail(c, http.StatusNotFound, 1406, notInstalledWords(ni.app, appPublished(ni.app)))
+		return
+	}
 	if errors.Is(err, errRefNoRepo) {
 		fail(c, http.StatusNotFound, 1405, "This app isn't on xp.io yet: it only exists in Studio. Publish it once from the app's menu to create its git repository, then open this again.")
 		return

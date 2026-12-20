@@ -597,3 +597,49 @@ func TestRemoveLoopFromAppViaIntent(t *testing.T) {
 		t.Errorf("unknown legacy loop: %+v", r)
 	}
 }
+
+// A trash-icon delete is queued as remove_loop. On a git install the
+// scheduler commits it as the user and pushes with their bearer
+// (me_intent_picker _git_edit), so the intent must carry both, like every
+// other edit intent: without them the delete was left uncommitted.
+func TestRemoveLoopIntentCommitsAsUser(t *testing.T) {
+	t.Setenv("LUMID_SCHEDULER_REMOVES_WORKFLOWS", "1")
+	db := setupIntentDB(t)
+	testKeys(t)
+	if err := db.AutoMigrate(&models.User{}, &models.MeAppSpec{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LUMID_OPERATOR_HOME", t.TempDir())
+	user := "u-wfdel-commit"
+	uname := "ann"
+	db.Where("id = ?", user).Delete(&models.User{})
+	if err := db.Create(&models.User{ID: user, Email: "ann@test.invalid", Name: "Ann A",
+		Username: &uname, Role: "user", Status: "active"}).Error; err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	t.Cleanup(func() {
+		db.Where("id = ?", user).Delete(&models.User{})
+		db.Where("user_sub = ?", user).Delete(&models.MeAppSpec{})
+	})
+	wfDeleteSeedInstall(t, user, "simple", wfDeleteSpec)
+
+	r := removeLoopFromApp(user, "simple", "pipeline", false)
+	if r.Status != 200 || r.IntentID == "" || r.SpecWrite {
+		t.Fatalf("delete: %+v", r)
+	}
+	var row models.MeAppIntent
+	if err := db.Where("id = ?", r.IntentID).First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.Action != "remove_loop" || row.Bearer == "" {
+		t.Fatalf("want a remove_loop with a bearer, got action=%q bearer set=%v", row.Action, row.Bearer != "")
+	}
+	var pl map[string]any
+	if err := json.Unmarshal([]byte(row.Payload), &pl); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"app": "simple", "loop": "pipeline", "user_name": "ann", "user_email": "ann@test.invalid"}
+	if !reflect.DeepEqual(pl, want) {
+		t.Errorf("payload = %v, want %v (the bearer never rides in the payload)", pl, want)
+	}
+}

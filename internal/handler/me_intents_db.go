@@ -47,6 +47,7 @@ var actionsNeedingBearer = map[string]bool{
 	"patch_experiment": true,
 	"patch_loop":       true,
 	"app_file_write":   true,
+	"remove_loop":      true, // a trash-icon delete on a git install is the user's commit
 	"sync_install":     true, // clones main or the published tag of the installed repo
 	"run_loop":         true, // cycle's auto_publish pushes to the user's xpcloud repo
 }
@@ -450,6 +451,7 @@ func InternalMeIntentResult(c *gin.Context) {
 // commitsAsUser: intents whose scheduler side writes git as the caller.
 var commitsAsUser = map[string]bool{
 	"patch_experiment": true, "patch_loop": true, "app_file_write": true, "sync_install": true,
+	"remove_loop": true,
 }
 
 // commitAuthor is the git author for a user: username, else display name,

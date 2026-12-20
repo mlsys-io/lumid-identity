@@ -180,8 +180,12 @@ func MeAppFork(c *gin.Context) {
 	// 409 = the fork already exists — converge: still (re)install it.
 	// Install the fork into the caller's tenant so they can edit + run it.
 	forkSlug := userID + "/" + newName
+	// fork_of tells the scheduler which repo the fork copies: when the person
+	// already has that repo installed under newName, it switches that install
+	// to the fork in place (keeping its data) instead of failing "already
+	// installed" (12-20). An older scheduler ignores the key.
 	intentID := writeIntentDirect(userID, "install", map[string]any{
-		"slug": forkSlug, "as": newName, "bearer": bearer,
+		"slug": forkSlug, "as": newName, "bearer": bearer, "fork_of": upstream,
 	})
 	c.JSON(http.StatusAccepted, gin.H{
 		"ret_code": 0, "message": "fork created; installing",

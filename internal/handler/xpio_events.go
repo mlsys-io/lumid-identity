@@ -258,8 +258,17 @@ func (liveXpioDeps) Installers(ev xpioEvent) ([]installer, error) {
 }
 
 // installersFromIntents is the pure part of Installers. rows are newest first.
+//
+// The newest row for a person's install NAME decides it: an uninstall, or an
+// install of some other repo under that name (a fork of this app made after
+// installing it, 12-20), means that name no longer follows this repo, so an
+// older install of this repo under the same name is not an installer. Before,
+// only a matching row counted, so a person who forked the app they had
+// installed was still sent the publisher's tags, and the sync failed on a
+// tag their fork does not have.
 func installersFromIntents(ev xpioEvent, rows []models.MeAppIntent) []installer {
-	seen := map[string]bool{}
+	seen := map[string]bool{} // user + "\x00" + install name, decided by its newest row
+	key := func(user, name string) string { return user + "\x00" + name }
 	var out []installer
 	for _, r := range rows {
 		var p map[string]any
@@ -267,23 +276,27 @@ func installersFromIntents(ev xpioEvent, rows []models.MeAppIntent) []installer 
 		slug, _ := p["slug"].(string)
 		name := installAppName(p)
 		if r.Action == "uninstall" {
-			if n, _ := p["app"].(string); n == ev.App || name == ev.App {
-				seen[r.UserSub] = true // newest action is an uninstall: not an installer
+			n, _ := p["app"].(string)
+			if n == "" {
+				n = name
+			}
+			if n != "" {
+				seen[key(r.UserSub, n)] = true // newest action is an uninstall: not an installer
 			}
 			continue
 		}
-		if seen[r.UserSub] || name == "" {
+		if name == "" || seen[key(r.UserSub, name)] {
 			continue
 		}
+		seen[key(r.UserSub, name)] = true
 		// An owner's own app (new_app, or install of their own slug) or an
 		// install of this repo's slug; a bare slug means the app by name.
 		owns := r.UserSub == ev.OwnerSub && name == ev.App
 		fromRepo := slug == ev.repoSlug() || (slug != "" && !strings.Contains(slug, "/") && slug == ev.App) ||
 			(strings.HasSuffix(slug, "/"+ev.App) && strings.HasPrefix(slug, ev.OwnerSub))
 		if !owns && !fromRepo {
-			continue
+			continue // this name now holds something else: it shadows older rows under it
 		}
-		seen[r.UserSub] = true
 		out = append(out, installer{UserSub: r.UserSub, AsName: name})
 	}
 	return out

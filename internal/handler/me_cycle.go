@@ -251,7 +251,7 @@ func MeCycleDetail(c *gin.Context) {
 	}
 	out := composeCycleDetail(app, loop, ts, data, found, why, jobs, evs, rec)
 	if out == nil {
-		fail(c, http.StatusNotFound, 1404, "cycle not found")
+		fail(c, http.StatusNotFound, 1404, cycleMissingMessage(userID, app, loop, ts))
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": out})

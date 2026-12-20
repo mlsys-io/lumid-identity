@@ -812,10 +812,41 @@ func sessionCreateCPU(c *gin.Context, row *models.SandboxSession, b sessionCreat
 				"in a few minutes.", e.Code)
 		}
 		endSession(row, "it could not be started")
+		go sessionSweepUnrecorded(acct, row.ID)
 		refuse(c, http.StatusServiceUnavailable, "no_capacity", words)
 		return
 	}
 	sessionSbxReady(c, acct, row, box, nil)
+}
+
+// sessionSweepAfter: when a failed create's session is looked for again. A
+// create lum.id gave up on (its own bound ran out while a cold host loaded the
+// template) can still start the box minutes later, tagged with the session's id
+// but recorded nowhere; each sweep kills any such box. It would otherwise hold
+// a card, unbilled and outside the lent-card count, until its own timeout.
+var sessionSweepAfter = []time.Duration{30 * time.Second, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute}
+
+func sessionSweepUnrecorded(acct sbxAccount, sessionID string) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[sandbox-session] %s: sweep panicked: %v", sessionID, r)
+		}
+	}()
+	start := time.Now()
+	for _, at := range sessionSweepAfter {
+		time.Sleep(time.Until(start.Add(at)))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ids, err := acct.findByTag(ctx, "lumid_session", sessionID)
+		for _, id := range ids {
+			if kerr := acct.killNow(ctx, id); kerr == nil {
+				log.Printf("[sandbox-session] %s: killed box %s that started after its create was given up", sessionID, id)
+			}
+		}
+		cancel()
+		if err != nil {
+			log.Printf("[sandbox-session] %s: sweep: %v", sessionID, err)
+		}
+	}
 }
 
 // createContext: a runmesh create outlives the caller hanging up. A client
@@ -935,6 +966,7 @@ func sessionCreateGPUSbx(c *gin.Context, row *models.SandboxSession, b sessionCr
 			}
 		}
 		endSession(row, "it could not be started")
+		go sessionSweepUnrecorded(acct, row.ID)
 		refuse(c, http.StatusServiceUnavailable, "no_capacity", words)
 		return
 	}

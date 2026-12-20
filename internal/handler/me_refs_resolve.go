@@ -6,6 +6,7 @@ package handler
 // Authorized as the caller; a non-owner only ever sees PUBLISHED state.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -239,7 +240,12 @@ func resolveRefWith(src refSource, userSub string, p parsedRef) (*resolvedRef, e
 	out.IsOwner = ownerSub == userSub
 	// The owner's sub, not the username: xpcloud's git routes resolve a handle only when
 	// XPCLOUD_HANDLE_RESOLVER_URL is set (it isn't), so a username URL answered "not found".
-	out.CloneURL = "https://xp.io/" + ownerSub + "/" + app + ".git"
+	// The repo's own name: an install made under another name (`as`) clones its source.
+	repoName := app
+	if i := strings.LastIndex(slug, "/"); i >= 0 && i < len(slug)-1 {
+		repoName = slug[i+1:]
+	}
+	out.CloneURL = "https://xp.io/" + ownerSub + "/" + repoName + ".git"
 	out.StudioURL = studioBase + "/apps/" + app
 
 	// Non-owners are pinned to published state: the latest tag.
@@ -311,21 +317,95 @@ func (liveRefSource) Repo(userSub, app string) (string, string, string, bool) {
 	if err != nil {
 		return "", "", "", false
 	}
-	slug := userSub + "/" + app
-	code, meta, err := xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+slug, bearer, nil)
-	if err != nil || code != 200 {
-		// Not the caller's own repo: an installed copy points at its upstream.
-		slug = appUpstreamSlug(userSub, app)
-		code, meta, err = xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+slug, bearer, nil)
+	from, installed := installedOrigin(userSub, app)
+	for _, slug := range refRepoCandidates(userSub, app, from, installed, func() string { return appUpstreamSlug(userSub, app) }) {
+		code, meta, err := xpcloudJSON(http.MethodGet, xpcloudBaseURL()+"/api/v1/repos/"+slug, bearer, nil)
 		if err != nil || code != 200 {
-			return "", "", "", false
+			continue
+		}
+		owner, _ := splitSlug(slug)
+		if v, _ := meta["owner_sub"].(string); v != "" {
+			owner = v
+		}
+		return slug, owner, handleOfSub(owner), true
+	}
+	return "", "", "", false
+}
+
+// refRepoCandidates: the xp.io repos an app: ref may mean, in the order tried.
+//
+// An app the caller has installed from someone else's repo means THAT repo, and
+// only that one. Trying the caller's own <sub>/<app> first (as this did until
+// 2026-12-20) let a leftover same-named fork win: a tester who once forked
+// onboarding (v0.2.18), then reinstalled the publisher's v0.2.24, was told
+// is_owner:true and handed the stale fork to clone.
+//
+// The caller's own repo comes first only when nothing is installed under that
+// name, when the install IS that repo (a fork install), or when the app was made
+// or restored in the caller's own tree (from == ""); then the upstream.
+func refRepoCandidates(userSub, app, from string, installed bool, upstream func() string) []string {
+	own := userSub + "/" + app
+	if installed && from != "" && from != own {
+		return []string{from}
+	}
+	out := []string{own}
+	if up := upstream(); up != "" && up != own {
+		out = append(out, up)
+	}
+	return out
+}
+
+// installedOrigin: where the caller's live install of app came from, by the
+// newest intent for that name. installed=false when the newest is an uninstall
+// (done or pending) or there is none; from=="" when the app was made (new_app)
+// or restored in the caller's own tree. Identity can't read the tenant volume,
+// so the intent rows are the install record (as for the My Apps cards).
+func installedOrigin(userSub, app string) (from string, installed bool) {
+	if common.DB == nil {
+		return "", false
+	}
+	var rows []models.MeAppIntent
+	if err := common.DB.Select("action, status, payload, created_at").
+		Where("user_sub = ? AND action IN ?", userSub, []string{"install", "uninstall", "new_app", "restore_app"}).
+		Order("created_at desc").Limit(400).Find(&rows).Error; err != nil {
+		return "", false
+	}
+	return installedOriginFromIntents(rows, app)
+}
+
+// installedOriginFromIntents is installedOrigin's decision; rows newest first.
+// A failed uninstall falls through to the install below it (the app is still
+// there); an install that didn't complete is not an install.
+func installedOriginFromIntents(rows []models.MeAppIntent, app string) (string, bool) {
+	for _, r := range rows {
+		var payload map[string]any
+		if r.Payload != "" {
+			_ = json.Unmarshal([]byte(r.Payload), &payload)
+		}
+		if intentAppName(payload) != app {
+			continue
+		}
+		switch r.Action {
+		case "uninstall":
+			if r.Status != "failed" {
+				return "", false
+			}
+		case "install":
+			if r.Status != "done" {
+				continue
+			}
+			slug, _ := payload["slug"].(string)
+			if !repoSlugOK(slug) {
+				return "", true
+			}
+			return slug, true
+		case "new_app", "restore_app":
+			if r.Status == "done" {
+				return "", true
+			}
 		}
 	}
-	owner, _ := splitSlug(slug)
-	if v, _ := meta["owner_sub"].(string); v != "" {
-		owner = v
-	}
-	return slug, owner, handleOfSub(owner), true
+	return "", false
 }
 
 // handleOfSub is the owner's username when chosen, else the sub.

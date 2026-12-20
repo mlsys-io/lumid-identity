@@ -540,7 +540,7 @@ func TestSandboxQuotaAndBudgetRefusals(t *testing.T) {
 func TestSessionDollarCapBoundsTimeout(t *testing.T) {
 	ownerPAT, _, owner, _ := sessionTestSetup(t)
 	newLocalSbx(t)
-	perS := sessionEstimate("cpu", 3600).USD / 3600
+	perS := sessionEstimate("cpu", 3600, 0, "").USD / 3600
 	if perS <= 0 {
 		t.Skip("no CPU rate configured")
 	}
@@ -560,7 +560,9 @@ func TestSessionDollarCapBoundsTimeout(t *testing.T) {
 	}
 	// Almost nothing left: refused in words, not started.
 	t.Setenv("SANDBOX_SESSION_DAILY_USD", fmt.Sprint(perS*30/scale))
-	common.DB.Model(&models.SandboxSession{}).Where("user_sub = ?", owner).Updates(map[string]any{"created_at": time.Now().Add(-48 * time.Hour)})
+	// The first session ended two days ago: neither today's spend nor held by an open session.
+	common.DB.Model(&models.SandboxSession{}).Where("user_sub = ?", owner).Updates(map[string]any{
+		"created_at": time.Now().Add(-48 * time.Hour), "ended_at": time.Now().Add(-47 * time.Hour)})
 	code, _, env = sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":3600,"app":"a"}`, ownerPAT)
 	if words, _ := env["words"].(string); code != 402 || !strings.Contains(words, "less than a minute") {
 		t.Fatalf("under a minute left: %d %v", code, env)
@@ -1040,5 +1042,66 @@ func TestGPUTweetsTemplateAsksForItsSize(t *testing.T) {
 	}
 	if sizeVCPU("c2m2", 2) != 2 || sizeVCPU("", 2) != 2 || sizeVCPU("c16m32", 2) != 16 || sizeVCPU("cxm", 2) != 2 {
 		t.Fatal("sizeVCPU")
+	}
+}
+
+// Operator 2026-12-20: sandboxes are limited by money only. With no count or
+// minute caps set, a person may open several; an open session holds the money
+// for the rest of its life, so a second one cannot be given the same dollars,
+// and closing the first frees them.
+func TestSandboxesAreLimitedByMoneyOnly(t *testing.T) {
+	ownerPAT, _, owner, _ := sessionTestSetup(t)
+	newLocalSbx(t)
+	body := `{"kind":"cpu","timeout_s":300,"app":"a"}`
+	var ids []string
+	for i := 0; i < 4; i++ {
+		code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", body, ownerPAT)
+		if code != 200 {
+			t.Fatalf("session %d with no count cap: %d %v", i+1, code, env)
+		}
+		ids = append(ids, env["data"].(map[string]any)["id"].(string))
+	}
+	for _, id := range ids {
+		sessionCall(t, "DELETE", "/api/v1/me/sandboxes/"+id, "", ownerPAT)
+	}
+	common.DB.Model(&models.SandboxSession{}).Where("user_sub = ?", owner).Updates(map[string]any{
+		"created_at": time.Now().Add(-48 * time.Hour), "ended_at": time.Now().Add(-47 * time.Hour)})
+
+	perS := sessionEstimate("cpu", 3600, 0, "").USD / 3600
+	scale := float64(lineScale(owner))
+	if perS <= 0 || scale <= 0 {
+		t.Skip("no CPU rate or no per-person cap")
+	}
+	t.Setenv("SANDBOX_SESSION_DAILY_USD", fmt.Sprint(perS*600/scale))
+	code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":3600,"app":"a"}`, ownerPAT)
+	if code != 200 {
+		t.Fatalf("first: %d %v", code, env)
+	}
+	first := env["data"].(map[string]any)["id"].(string)
+	code, _, env = sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":3600,"app":"a"}`, ownerPAT)
+	if words, _ := env["words"].(string); code != 402 || !strings.Contains(words, "open sandboxes hold") {
+		t.Fatalf("the first session holds today's money: %d %v", code, env)
+	}
+	sessionCall(t, "DELETE", "/api/v1/me/sandboxes/"+first, "", ownerPAT)
+	if code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"cpu","timeout_s":3600,"app":"a"}`, ownerPAT); code != 200 {
+		t.Fatalf("closing the first frees its money: %d %v", code, env)
+	}
+}
+
+// A third of a card is priced as a third, so it fits three times where a card fits once.
+func TestASessionEstimateCountsItsShareOfACard(t *testing.T) {
+	whole := sessionEstimate("gpu", 3600, 1, "RTX PRO 4000").USD
+	third := sessionEstimate("gpu", 3600, 1.0/3, "RTX PRO 4000").USD
+	if whole <= 0 || third*3 < whole*0.999 || third*3 > whole*1.001 {
+		t.Fatalf("whole %v, third %v", whole, third)
+	}
+	if c, typ := sessionRequestCards(sessionCreateBody{Kind: "gpu", Template: "x", Share: "third"}); c != 1.0/3 || typ == "" {
+		t.Fatalf("third: %v %q", c, typ)
+	}
+	if c, _ := sessionRequestCards(sessionCreateBody{Kind: "gpu", Image: "y"}); c != 1 {
+		t.Fatalf("image: %v", c)
+	}
+	if c, _ := sessionRequestCards(sessionCreateBody{Kind: "cpu"}); c != 0 {
+		t.Fatalf("cpu: %v", c)
 	}
 }

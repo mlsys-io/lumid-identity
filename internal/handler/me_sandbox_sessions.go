@@ -318,8 +318,12 @@ func sessionMinutesToday(sub, kind string) float64 {
 // sessionQuotaRefusal: why the caller may not open another session of kind
 // now (429), "" when they may. Also returns the minutes they have left today
 // (0 = no daily cap), which bounds the session's length.
+//
+// Operator 2026-12-20: sandboxes, CPU or GPU, are limited by money only (sessionBudgetRefusal). The
+// count and minute caps are off unless SANDBOX_SESSION_<KIND>_LIVE / _DAILY_MIN (or their _USERS
+// forms) are set.
 func sessionQuotaRefusal(sub, kind string) (string, float64) {
-	live := sessionLimit(sub, "SANDBOX_SESSION_"+kindUpper(kind)+"_LIVE", map[string]int{"cpu": 3, "gpu": 1}[kind])
+	live := sessionLimit(sub, "SANDBOX_SESSION_"+kindUpper(kind)+"_LIVE", 0)
 	if live > 0 {
 		var n int64
 		common.DB.Model(&models.SandboxSession{}).Where("user_sub = ? AND kind = ? AND measure = '' AND ended_at IS NULL",
@@ -329,7 +333,7 @@ func sessionQuotaRefusal(sub, kind string) (string, float64) {
 				"(DELETE /me/sandboxes/<id>) or wait for one to end.", n, kindUpper(kind)), 0
 		}
 	}
-	daily := sessionLimit(sub, "SANDBOX_SESSION_"+kindUpper(kind)+"_DAILY_MIN", map[string]int{"cpu": 480, "gpu": 120}[kind])
+	daily := sessionLimit(sub, "SANDBOX_SESSION_"+kindUpper(kind)+"_DAILY_MIN", 0)
 	if daily <= 0 {
 		return "", 0
 	}
@@ -342,17 +346,56 @@ func sessionQuotaRefusal(sub, kind string) (string, float64) {
 }
 
 // sessionEstimate: what a session of kind would use if it lived timeoutS
-// seconds (one card for a GPU session; its card type is not known yet, so the
-// default GPU rate prices it).
-func sessionEstimate(kind string, timeoutS int) budgetEstimate {
+// seconds, holding `cards` of a card when it is a GPU one (1 = a whole card, a
+// third = 1/3; 0 counts as one card). gpuType prices it ("" = the default rate).
+func sessionEstimate(kind string, timeoutS int, cards float64, gpuType string) budgetEstimate {
 	var e budgetEstimate
 	if kind == "gpu" {
-		e.GPUS = float64(timeoutS)
+		if cards <= 0 {
+			cards = 1
+		}
+		e.GPUS = float64(timeoutS) * cards
 	} else {
 		e.CPUS = float64(timeoutS) * sessionVCPU()
 	}
-	e.USD = currentRates().cost(e.GPUS, e.CPUS, "")
+	e.USD = currentRates().cost(e.GPUS, e.CPUS, gpuType)
 	return e
+}
+
+// sessionRequestCards: how much of a card a GPU request holds, and its card type
+// when known (a template runs on the runmesh hosts' card; an image on sandbox-control
+// takes a whole card of a type chosen later). 0 for a CPU request.
+func sessionRequestCards(b sessionCreateBody) (float64, string) {
+	if b.Kind != "gpu" {
+		return 0, ""
+	}
+	if strings.TrimSpace(b.Template) == "" {
+		return 1, ""
+	}
+	share := strings.ToLower(strings.TrimSpace(b.Share))
+	if share == "" {
+		share = "card"
+	}
+	if sh, ok := sessionGPUShares[share]; ok {
+		return sh.cards, envStr("SANDBOX_SESSION_SBX_GPU_TYPE", "RTX PRO 4000")
+	}
+	return 1, ""
+}
+
+// sessionReserved: what the caller's open sessions will still cost if each lives
+// to its expiry. The money cap counts it as spent, so several sessions open at
+// once cannot each be given the whole of what is left; it is released when a
+// session ends early.
+func sessionReserved(sub string, now time.Time) float64 {
+	var rows []models.SandboxSession
+	common.DB.Where("user_sub = ? AND measure = '' AND ended_at IS NULL AND expires_at > ?", sub, now).Find(&rows)
+	usd := 0.0
+	for i := range rows {
+		r := &rows[i]
+		left := r.ExpiresAt.Sub(now).Seconds()
+		usd += currentRates().cost(left*sessionCards(r), left*r.VCPU, r.GPUType)
+	}
+	return usd
 }
 
 // sessionBudgetRefusal: why the caller's budget cannot pay for another session
@@ -364,19 +407,29 @@ func sessionEstimate(kind string, timeoutS int) budgetEstimate {
 // A caller with no run claim names the app itself, so it chooses which app's
 // budget is checked. That is the person's own limit on their own app; app code
 // always runs with a run claim, so an app cannot step around its own budget.
-func sessionBudgetRefusal(sub, app, workflow, kind string, timeoutS int) (string, int) {
+func sessionBudgetRefusal(sub, app, workflow, kind string, timeoutS int, cards float64, gpuType string) (string, int) {
 	if scale := lineScale(sub); scale > 0 {
 		if limit := llmEnvFloat("SANDBOX_SESSION_DAILY_USD", 5) * float64(scale); limit > 0 {
-			_, _, spent := sessionSpent(sub, "", "", time.Now().UTC().Truncate(24*time.Hour))
-			if spent >= limit {
-				return fmt.Sprintf("You have used today's %s for sandboxes. It resets at 00:00 UTC.", fmtBudgetUSD(limit)), 0
+			now := time.Now()
+			_, _, spent := sessionSpent(sub, "", "", now.UTC().Truncate(24*time.Hour))
+			held := sessionReserved(sub, now)
+			spent += held
+			// Words for a refusal: open sandboxes hold money until they end, so closing one frees it.
+			holding := ""
+			if held > 0 {
+				holding = fmt.Sprintf(" Your open sandboxes hold %s of it until they end; closing one "+
+					"(DELETE /me/sandboxes/<id>) frees what it has not used.", fmtBudgetUSD(held))
 			}
-			if perS := sessionEstimate(kind, 3600).USD / 3600; perS > 0 {
+			if spent >= limit {
+				return fmt.Sprintf("You have used today's %s for sandboxes. It resets at 00:00 UTC.%s",
+					fmtBudgetUSD(limit), holding), 0
+			}
+			if perS := sessionEstimate(kind, 3600, cards, gpuType).USD / 3600; perS > 0 {
 				if fit := (limit - spent) / perS; fit < float64(timeoutS) {
 					if fit < 60 {
 						return fmt.Sprintf("You have %s of today's %s for sandboxes left, less than a minute of a %s "+
-							"sandbox. It resets at 00:00 UTC.", fmtBudgetUSD(limit-spent), fmtBudgetUSD(limit),
-							kindUpper(kind)), 0
+							"sandbox. It resets at 00:00 UTC.%s", fmtBudgetUSD(limit-spent), fmtBudgetUSD(limit),
+							kindUpper(kind), holding), 0
 					}
 					timeoutS = int(fit) // what is left of today's dollars bounds it
 				}
@@ -386,7 +439,7 @@ func sessionBudgetRefusal(sub, app, workflow, kind string, timeoutS int) (string
 	if app == "" {
 		return "", timeoutS
 	}
-	est := sessionEstimate(kind, timeoutS)
+	est := sessionEstimate(kind, timeoutS, cards, gpuType)
 	sb := appBudgets(sub, app)
 	check := func(b computeBudget, scope, wf string) string {
 		if b.empty() {
@@ -708,7 +761,8 @@ func MeSandboxCreate(c *gin.Context) {
 	if minutesLeft > 0 && float64(timeout) > minutesLeft*60 {
 		timeout = int(minutesLeft * 60) // what is left of today's minutes bounds it
 	}
-	why, timeout = sessionBudgetRefusal(sub, b.App, workflow, b.Kind, timeout)
+	cards, gpuType := sessionRequestCards(b)
+	why, timeout = sessionBudgetRefusal(sub, b.App, workflow, b.Kind, timeout, cards, gpuType)
 	if why != "" {
 		refuse(c, http.StatusPaymentRequired, "budget", why)
 		return

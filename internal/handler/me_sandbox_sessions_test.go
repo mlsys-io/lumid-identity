@@ -517,9 +517,18 @@ func TestSandboxQuotaAndBudgetRefusals(t *testing.T) {
 	if words, _ := env["words"].(string); code != 429 || !strings.Contains(words, "30 CPU sandbox minutes") {
 		t.Fatalf("over the daily minutes: %d %v", code, env)
 	}
-	// Budget: today's sandbox dollars are spent.
+	// Budget: today's sandbox dollars are spent. The budget counts sessions made since UTC
+	// midnight, so the session above (90 min ago) is yesterday's between 00:00 and 01:30 UTC
+	// (CI failed there on 2026-12-20). Seed one that is always today's, and a cap it exceeds.
+	now := time.Now()
+	start := now.Add(-30 * time.Minute)
+	if day := now.UTC().Truncate(24 * time.Hour); start.Before(day) {
+		start = day
+	}
+	common.DB.Create(&models.SandboxSession{ID: newSessionID(), UserSub: owner, Kind: "cpu", Executor: "sbx",
+		VCPU: 2, Status: "ended", CreatedAt: start, ExpiresAt: now, EndedAt: &now})
 	t.Setenv("SANDBOX_SESSION_CPU_DAILY_MIN", "100000")
-	t.Setenv("SANDBOX_SESSION_DAILY_USD", "0.001")
+	t.Setenv("SANDBOX_SESSION_DAILY_USD", "0.000000001")
 	code, _, env = sessionCall(t, "POST", "/api/v1/me/sandboxes", body, ownerPAT)
 	if words, _ := env["words"].(string); code != 402 || env["error"] != "budget" || !strings.Contains(words, "today's") {
 		t.Fatalf("over the daily budget: %d %v", code, env)

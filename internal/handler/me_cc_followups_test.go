@@ -145,7 +145,7 @@ func TestRunLogsRowsFromCycleDir(t *testing.T) {
 }
 
 func TestCommitIdentityOnEditIntents(t *testing.T) {
-	for _, a := range []string{"patch_experiment", "patch_loop", "app_file_write", "sync_install"} {
+	for _, a := range []string{"patch_experiment", "patch_loop", "app_file_write", "sync_install", "remove_loop"} {
 		if !commitsAsUser[a] || !actionsNeedingBearer[a] {
 			t.Errorf("%s: commitsAsUser=%v needsBearer=%v", a, commitsAsUser[a], actionsNeedingBearer[a])
 		}

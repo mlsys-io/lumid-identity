@@ -140,6 +140,8 @@ func Register(r *gin.Engine) {
 		v1.POST("/identity/sandbox-admit", RequireSandboxRoleSecret(), SandboxAdmit)
 		// The SSH front door: "whose key is this fingerprint?" Own secret, see ssh_key_owner.go.
 		v1.POST("/identity/ssh-key-owner", RequireSSHKeyOwnerSecret(), SSHKeyOwner)
+		// The sbx SSH gateway: "which account is this lum.id username?" Own secret, see user_by_username.go.
+		v1.POST("/identity/user-by-username", RequireUserLookupSecret(), UserByUsername)
 		// Drives the PAT mint dialog scope picker — tells the UI what
 		// services + levels the caller can actually grant.
 		v1.GET("/identity/grantable-scopes", GrantableScopesHandler)

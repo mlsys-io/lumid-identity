@@ -325,7 +325,7 @@ func runLogsView(c *gin.Context, userID, runID, app, loop, ts string) {
 			case err == nil:
 				rows, data["running"], data["source"] = r, running, "scheduler"
 			case errors.Is(err, errCycleNotOnScheduler):
-				fail(c, http.StatusNotFound, 1404, "cycle not found")
+				fail(c, http.StatusNotFound, 1404, cycleMissingMessage(userID, app, loop, ts))
 				return
 			default:
 				data["unavailable"] = "logs could not be read from the scheduler: " + err.Error()

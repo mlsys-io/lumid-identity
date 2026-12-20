@@ -315,7 +315,7 @@ func MeRunDetail(c *gin.Context) {
 				c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": data})
 				return
 			case errors.Is(err, errCycleNotOnScheduler):
-				fail(c, http.StatusNotFound, 1404, "cycle not found")
+				fail(c, http.StatusNotFound, 1404, cycleMissingMessage(userID, app, loop, ts))
 				return
 			default:
 				c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": gin.H{
@@ -341,7 +341,7 @@ func MeRunDetail(c *gin.Context) {
 			}})
 			return
 		}
-		fail(c, http.StatusNotFound, 1404, "cycle not found")
+		fail(c, http.StatusNotFound, 1404, cycleMissingMessage(userID, app, loop, ts))
 		return
 	}
 

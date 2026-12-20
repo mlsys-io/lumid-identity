@@ -113,7 +113,24 @@ func insertIntentTx(db *gorm.DB, action, userSub string, payload map[string]any)
 	if err := db.Create(&row).Error; err != nil {
 		return "", err
 	}
+	if action == "uninstall" {
+		if app, _ := payload["app"].(string); app != "" {
+			clearGuideProgress(db, userSub, app)
+		}
+	}
 	return row.ID, nil
+}
+
+// clearGuideProgress forgets every guide tick the user has for app. An uninstall
+// ends that install's story: its ticks (a copy made, workflows added, "done in
+// Claude Code") described an app and a fork that may be gone, and a fresh install
+// must start the guide from the top (12-20: a reset account showed the own-copy
+// step ticked from a deleted fork). Best effort: a store without the table is fine.
+func clearGuideProgress(db *gorm.DB, userSub, app string) {
+	if db == nil {
+		return
+	}
+	db.Where("user_sub = ? AND app = ?", userSub, app).Delete(&models.MeGuideProgress{})
 }
 
 type claimedIntent struct {

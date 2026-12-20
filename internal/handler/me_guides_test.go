@@ -322,3 +322,47 @@ func TestGuideFrameOnRunsStream(t *testing.T) {
 		}
 	}
 }
+
+// An uninstall forgets the app's guide ticks (every guide of that app, nothing
+// else): 12-20, a reset account opened the guide with "Make your own copy"
+// ticked "done in Claude Code" from a fork that had since been deleted.
+func TestUninstallClearsTheAppsGuideProgress(t *testing.T) {
+	setupGuideDB(t)
+	db := common.DB
+	u, other := "u-guide-uninst", "u-guide-other"
+	t.Cleanup(func() { db.Where("user_sub IN ?", []string{u, other}).Delete(&models.MeAppIntent{}) })
+	now := time.Now()
+	for _, r := range []models.MeGuideProgress{
+		{UserSub: u, App: "onboarding", Guide: "lumid-101", Step: "own-copy", Via: "cli", DoneAt: now},
+		{UserSub: u, App: "onboarding", Guide: "lumid-101", Step: "install", Via: "auto", DoneAt: now},
+		{UserSub: u, App: "onboarding", Guide: "extra", Step: "a", Via: "ui", DoneAt: now},
+		{UserSub: u, App: "other-app", Guide: "lumid-101", Step: "own-copy", Via: "ui", DoneAt: now},
+		{UserSub: other, App: "onboarding", Guide: "lumid-101", Step: "own-copy", Via: "ui", DoneAt: now},
+	} {
+		r := r
+		if err := db.Create(&r).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := insertIntent("uninstall", u, map[string]any{"app": "onboarding"}); err != nil {
+		t.Fatal(err)
+	}
+	left := func(user, app string) int64 {
+		var n int64
+		db.Model(&models.MeGuideProgress{}).Where("user_sub = ? AND app = ?", user, app).Count(&n)
+		return n
+	}
+	if n := left(u, "onboarding"); n != 0 {
+		t.Errorf("%d onboarding ticks left after uninstall", n)
+	}
+	if left(u, "other-app") != 1 || left(other, "onboarding") != 1 {
+		t.Error("an uninstall cleared ticks of another app or another person")
+	}
+	// Any other intent leaves the ticks alone.
+	if _, err := insertIntent("sync_install", u, map[string]any{"app": "other-app"}); err != nil {
+		t.Fatal(err)
+	}
+	if left(u, "other-app") != 1 {
+		t.Error("a non-uninstall intent cleared ticks")
+	}
+}

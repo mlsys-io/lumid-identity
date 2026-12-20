@@ -923,7 +923,10 @@ func sessionCreateGPUSbx(c *gin.Context, row *models.SandboxSession, b sessionCr
 		if e, isCode := err.(*sbxCreateError); isCode {
 			switch {
 			case e.Slug == "no_capacity" || e.Code == http.StatusServiceUnavailable:
-				words = busy()
+				// The service's own refusal, not lum.id's lent cards (that one comes before the create): a host
+				// had no room, or a cold host could not load the template inside the service's start limit.
+				words = "No GPU host could start this sandbox right now (none had room, or the host could not load " +
+					"it in time). Try again in a few minutes."
 			case e.Code == http.StatusForbidden:
 				words = "GPU sandboxes are not allowed for this platform account yet; tell the operator."
 			default:

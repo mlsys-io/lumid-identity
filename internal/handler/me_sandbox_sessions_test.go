@@ -975,6 +975,38 @@ func TestGPUSandboxFromTemplateRunsOnSbx(t *testing.T) {
 	}
 }
 
+// A caller that hangs up mid-create (the app's own wait ran out during a cold
+// pull) must not leave a box nobody can kill: the create finishes, the box is
+// recorded on its row, and the reaper ends it.
+func TestGPUCreateOutlivesTheCallerHangingUp(t *testing.T) {
+	ownerPAT, _, owner, _ := sessionTestSetup(t)
+	fake := newLocalSbx(t)
+	ctx, hangUp := context.WithCancel(context.Background())
+	defer hangUp()
+	fake.onCreate = func() { hangUp(); time.Sleep(50 * time.Millisecond) }
+
+	r := httptest.NewRequest("POST", "/api/v1/me/sandboxes", strings.NewReader(
+		`{"kind":"gpu","template":"gpu-cuda","timeout_s":300,"app":"onboarding"}`)).WithContext(ctx)
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer "+ownerPAT)
+	sessionRouter().ServeHTTP(httptest.NewRecorder(), r)
+
+	var row models.SandboxSession
+	if err := common.DB.Where("user_sub = ?", owner).Order("created_at DESC").First(&row).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.Native != "sb1" || row.EndedAt != nil || row.Status != "ready" {
+		t.Fatalf("the box was not recorded: %+v", row)
+	}
+	common.DB.Model(&models.SandboxSession{}).Where("id = ?", row.ID).Update("expires_at", time.Now().Add(-time.Minute))
+	if n := sessionReap(owner); n != 1 {
+		t.Fatalf("reaped %d", n)
+	}
+	if _, kills := fake.counts(); kills != 1 {
+		t.Fatalf("kills = %d", kills)
+	}
+}
+
 func TestGPUTemplateRefusals(t *testing.T) {
 	ownerPAT, _, _, _ := sessionTestSetup(t)
 	fake := newLocalSbx(t)

@@ -801,7 +801,7 @@ func sessionCreateCPU(c *gin.Context, row *models.SandboxSession, b sessionCreat
 		refuse(c, http.StatusServiceUnavailable, "no_capacity", "The sandbox could not be recorded; try again.")
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(createContext(c), 90*time.Second)
 	defer cancel()
 	life := int(time.Until(row.ExpiresAt).Seconds()) + 60 // the service reaps it even if lum.id does not
 	box, err := acct.create(ctx, b.Template, life, map[string]string{"lumid_session": row.ID, "app": row.App})
@@ -816,6 +816,16 @@ func sessionCreateCPU(c *gin.Context, row *models.SandboxSession, b sessionCreat
 		return
 	}
 	sessionSbxReady(c, acct, row, box, nil)
+}
+
+// createContext: a runmesh create outlives the caller hanging up. A client
+// that gives up (the onboarding app waits 90 s for a GPU) would otherwise
+// abort the call after runmesh had started the box, and the row would end
+// with no box id to kill: a card held, unbilled and outside the lent-card
+// count, until the box's own timeout. Finished, the box is recorded on its
+// row, and the reaper ends it with its run or its time.
+func createContext(c *gin.Context) context.Context {
+	return context.WithoutCancel(c.Request.Context())
 }
 
 // sessionSbxReady records a runmesh sandbox on its session and answers the
@@ -903,7 +913,7 @@ func sessionCreateGPUSbx(c *gin.Context, row *models.SandboxSession, b sessionCr
 		refuse(c, http.StatusServiceUnavailable, "no_capacity", busy())
 		return
 	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(createContext(c), 3*time.Minute)
 	defer cancel()
 	life := int(time.Until(row.ExpiresAt).Seconds()) + 60 // the service reaps it even if lum.id does not
 	box, err := acct.createWith(ctx, b.Template, life, map[string]string{"lumid_session": row.ID, "app": row.App},

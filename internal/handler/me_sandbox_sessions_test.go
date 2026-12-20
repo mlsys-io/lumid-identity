@@ -48,6 +48,11 @@ type localSbx struct {
 	// lastCreate: the body of the newest create; refuseSlug: the code a refusal names.
 	lastCreate map[string]any
 	refuseSlug string
+	// live: boxes the service runs, id -> metadata (listed by GET, removed by DELETE);
+	// startAnyway: a refused create still starts its box (a cold host finishing late).
+	live        map[string]map[string]string
+	startAnyway bool
+	lists       int
 }
 
 func newLocalSbx(t *testing.T) *localSbx {
@@ -56,6 +61,17 @@ func newLocalSbx(t *testing.T) *localSbx {
 	mux.HandleFunc("/api/v1/sandboxes", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-API-Key") != testSbxKey {
 			w.WriteHeader(403)
+			return
+		}
+		if r.Method == http.MethodGet {
+			f.mu.Lock()
+			f.lists++
+			out := []map[string]any{}
+			for id, md := range f.live {
+				out = append(out, map[string]any{"id": id, "state": "running", "metadata": md})
+			}
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"sandboxes": out})
 			return
 		}
 		var body map[string]any
@@ -68,6 +84,20 @@ func newLocalSbx(t *testing.T) *localSbx {
 		if during != nil {
 			during()
 		}
+		md := map[string]string{}
+		if m, isMap := body["metadata"].(map[string]any); isMap {
+			for k, v := range m {
+				md[k] = fmt.Sprint(v)
+			}
+		}
+		f.mu.Lock()
+		if f.live == nil {
+			f.live = map[string]map[string]string{}
+		}
+		if refuse == 0 || f.startAnyway {
+			f.live[fmt.Sprintf("sb%d", n)] = md
+		}
+		f.mu.Unlock()
 		if refuse != 0 {
 			w.WriteHeader(refuse)
 			if slug != "" {
@@ -89,6 +119,7 @@ func newLocalSbx(t *testing.T) *localSbx {
 				f.failDels--
 			} else {
 				f.kills++
+				delete(f.live, strings.TrimPrefix(r.URL.Path, "/api/v1/sandboxes/"))
 			}
 			f.mu.Unlock()
 			if fail {
@@ -1004,6 +1035,48 @@ func TestGPUCreateOutlivesTheCallerHangingUp(t *testing.T) {
 	}
 	if _, kills := fake.counts(); kills != 1 {
 		t.Fatalf("kills = %d", kills)
+	}
+}
+
+// A create lum.id gave up on can still start its box later (a cold host loading
+// the template past the service's own deadline). Nothing records that box, so a
+// sweep finds it by its session tag and kills it; other boxes are left alone.
+func TestARefusedCreateThatStartsAnywayIsSwept(t *testing.T) {
+	ownerPAT, _, owner, _ := sessionTestSetup(t)
+	fake := newLocalSbx(t)
+	old := sessionSweepAfter
+	sessionSweepAfter = []time.Duration{20 * time.Millisecond, 60 * time.Millisecond}
+	t.Cleanup(func() { sessionSweepAfter = old })
+	fake.mu.Lock()
+	fake.live = map[string]map[string]string{"other": {"lumid_session": "sbs_someone_else"}, "untagged": {}}
+	fake.refuse, fake.refuseSlug, fake.startAnyway = 503, "no_capacity", true
+	fake.mu.Unlock()
+
+	code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"gpu","template":"gpu-cuda","timeout_s":120,"app":"a"}`, ownerPAT)
+	if code != 503 || env["error"] != "no_capacity" {
+		t.Fatalf("create: %d %v", code, env)
+	}
+	var row models.SandboxSession
+	common.DB.Where("user_sub = ?", owner).Order("created_at DESC").First(&row)
+	if row.EndedAt == nil || row.Native != "" {
+		t.Fatalf("row = %+v", row)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		fake.mu.Lock()
+		_, still := fake.live["sb1"]
+		lists, others := fake.lists, len(fake.live)
+		fake.mu.Unlock()
+		if !still && lists >= 2 {
+			if others != 2 {
+				t.Fatalf("the sweep touched other boxes: %d left", others)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the late box was not swept (still=%v lists=%d)", still, lists)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

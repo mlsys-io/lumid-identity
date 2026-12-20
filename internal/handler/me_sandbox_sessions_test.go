@@ -1025,7 +1025,8 @@ func TestGPUTemplateRefusals(t *testing.T) {
 	// The service's own no_capacity: said in words, asked once, the row ended.
 	fake.refuse, fake.refuseSlug = 503, "no_capacity"
 	code, _, env := sessionCall(t, "POST", "/api/v1/me/sandboxes", `{"kind":"gpu","template":"gpu-cuda","timeout_s":120,"app":"a"}`, ownerPAT)
-	if code != 503 || env["error"] != "no_capacity" || !strings.Contains(fmt.Sprint(env["words"]), "busy") {
+	if w := fmt.Sprint(env["words"]); code != 503 || env["error"] != "no_capacity" || !strings.Contains(w, "No GPU host could start") ||
+		strings.Contains(w, "lent to Lumid apps") {
 		t.Fatalf("no_capacity: %d %v", code, env)
 	}
 	if creates, _ := fake.counts(); creates != 1 {

@@ -7,6 +7,7 @@ package handler
 //
 //	create   POST {api}/api/v1/sandboxes  (X-API-Key)  → {id, envd_url, envd_access_token}
 //	kill     DELETE {api}/api/v1/sandboxes/{id}
+//	list     GET {api}/api/v1/sandboxes?state=live  (each with its metadata)
 //	files    POST/GET {envd}/files?path=…  (X-Access-Token)
 //	process  POST {envd}/process.Process/Start  (Connect, JSON envelopes)
 //
@@ -183,6 +184,53 @@ func (a sbxAccount) killNow(ctx context.Context, id string) error {
 	}
 	return nil
 }
+
+// findByTag: the ids of this account's live sandboxes whose metadata[key] is
+// value. The service's list has no metadata filter, so the match is made here,
+// over at most sbxListPages pages of 200.
+func (a sbxAccount) findByTag(ctx context.Context, key, value string) ([]string, error) {
+	if a.Key == "" || value == "" {
+		return nil, nil
+	}
+	var ids []string
+	cursor := ""
+	for page := 0; page < sbxListPages; page++ {
+		q := url.Values{"state": {"live"}, "limit": {"200"}}
+		if cursor != "" {
+			q.Set("cursor", cursor)
+		}
+		raw, code, err := a.call(ctx, http.MethodGet, a.API+"/api/v1/sandboxes?"+q.Encode(), nil,
+			map[string]string{"X-API-Key": a.Key}, 8<<20)
+		if err != nil {
+			return ids, err
+		}
+		if code != http.StatusOK {
+			return ids, fmt.Errorf("sandbox list: HTTP %d", code)
+		}
+		var r struct {
+			Sandboxes []struct {
+				ID       string            `json:"id"`
+				Metadata map[string]string `json:"metadata"`
+			} `json:"sandboxes"`
+			NextCursor string `json:"next_cursor"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return ids, fmt.Errorf("sandbox list: %v", err)
+		}
+		for _, sb := range r.Sandboxes {
+			if sb.ID != "" && sb.Metadata[key] == value {
+				ids = append(ids, sb.ID)
+			}
+		}
+		if r.NextCursor == "" {
+			break
+		}
+		cursor = r.NextCursor
+	}
+	return ids, nil
+}
+
+const sbxListPages = 10
 
 // kill deletes in the background: nothing waits for it.
 func (a sbxAccount) kill(box sbxBox) {

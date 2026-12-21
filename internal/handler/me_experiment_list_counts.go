@@ -257,9 +257,7 @@ func countListFromDetailSeries(userSub, app, appDir string, m expManifest, cands
 		if len(loops) == 0 {
 			return
 		}
-		if common.DB.Select("`loop`", "run_ts", "metrics").
-			Where("user_sub = ? AND app IN ? AND `loop` IN ?", userSub, appAliases(app), loops).
-			Order("run_ts DESC").Limit(expRunSeriesCap).Find(&batch).Error != nil {
+		if expRunStoreQuery(userSub, app, loops).Find(&batch).Error != nil {
 			batch = nil
 			batchFull = true // unknown: let each experiment ask as the detail does
 			return

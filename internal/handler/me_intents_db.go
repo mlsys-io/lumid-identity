@@ -462,6 +462,11 @@ func InternalMeIntentResult(c *gin.Context) {
 	if action == serviceCommandAction {
 		appCommandSettleIntent(id, rb)
 	}
+	// A finished sync_install tells the person's Studio stream it landed (or
+	// why not), so the git badge stops saying "updating" (xpio_sync_done.go).
+	if action == "sync_install" {
+		announceSyncDone(id)
+	}
 	ok_(c, "recorded", gin.H{"intent_id": id, "status": status})
 }
 

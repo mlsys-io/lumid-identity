@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -195,5 +196,38 @@ func TestExperimentListCountsFromBridgedTail(t *testing.T) {
 		if vs[arm].(map[string]any)["n"] != float64(n) {
 			t.Fatalf("variant %s disagrees: %v vs %d", arm, vs[arm], n)
 		}
+	}
+}
+
+// The list counts only runs since the current install, as the detail does: a
+// reinstall starts a fresh ledger (2026-12-21 onboarding: the list said 6 from
+// the previous install while the detail and verdict said 0).
+func TestExperimentListCountsOnlySinceInstall(t *testing.T) {
+	db := setupSeriesDB(t)
+	xp := httptest.NewServer(http.NotFoundHandler())
+	defer xp.Close()
+	t.Setenv("XPCLOUD_URL", xp.URL)
+	sub, pat, dir := seriesTenant(t, db, "series-app")
+	writeExpState(t, dir, "kol_alpha", `{"metric":"realized_pnl_ticks","n_results":0,"variants":{}}`)
+	seedRuns(t, db, sub, "series-app",
+		seriesRun(1763000001, `{"arm":"current","experiment":"current","realized_pnl_ticks":1}`),
+		seriesRun(1763000002, `{"arm":"musk_v1","experiment":"musk_v1","realized_pnl_ticks":4}`),
+		seriesRun(1763000100, `{"arm":"musk_v1","experiment":"musk_v1","realized_pnl_ticks":6}`),
+	)
+	in := doneAt(intentRow("install", "series-app", "done", 0), time.Unix(1763000050, 0).UTC())
+	in.ID = sub + "-install"
+	in.UserSub = sub
+	if err := db.Create(&in).Error; err != nil {
+		t.Fatalf("seed intent: %v", err)
+	}
+	t.Cleanup(func() { db.Where("user_sub = ?", sub).Delete(&models.MeAppIntent{}) })
+
+	k := getExpList(t, pat, "series-app")["kol_alpha"]
+	if k["n_results"] != 1.0 {
+		t.Fatalf("list counted runs from before the install: %v", k)
+	}
+	vs := k["variants"].(map[string]any)
+	if _, has := vs["current"]; has || vs["musk_v1"].(map[string]any)["n"] != 1.0 {
+		t.Fatalf("variants = %v", vs)
 	}
 }

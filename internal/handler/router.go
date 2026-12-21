@@ -142,6 +142,8 @@ func Register(r *gin.Engine) {
 		v1.POST("/identity/ssh-key-owner", RequireSSHKeyOwnerSecret(), SSHKeyOwner)
 		// The sbx SSH gateway: "which account is this lum.id username?" Own secret, see user_by_username.go.
 		v1.POST("/identity/user-by-username", RequireUserLookupSecret(), UserByUsername)
+		// …and its reverse for the sbx legacy-site adapter: "which username is this user id?" Same secret, see username_by_id.go.
+		v1.POST("/identity/username-by-id", RequireUserLookupSecret(), UsernameByID)
 		// Drives the PAT mint dialog scope picker — tells the UI what
 		// services + levels the caller can actually grant.
 		v1.GET("/identity/grantable-scopes", GrantableScopesHandler)

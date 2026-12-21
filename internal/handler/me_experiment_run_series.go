@@ -192,9 +192,15 @@ func expRunStoreSeries(userSub, app, expID, metricName string, loops, declared, 
 	var runs []models.MeAppRun
 	// `loop` is a MySQL reserved word — backtick-quote. Alias-aware like
 	// appRunsFor: a renamed app must not lose its history.
-	if err := common.DB.Select("`loop`", "run_ts", "metrics").
-		Where("user_sub = ? AND app IN ? AND `loop` IN ?", userSub, appAliases(app), loops).
-		Order("run_ts DESC").Limit(expRunSeriesCap).Find(&runs).Error; err != nil {
+	q := common.DB.Select("`loop`", "run_ts", "metrics").
+		Where("user_sub = ? AND app IN ? AND `loop` IN ?", userSub, appAliases(app), loops)
+	// Only this install's runs. A reinstall starts a fresh ledger (the scheduler
+	// archives the old one), so counting older runs here made the list say "6
+	// results" while the verdict said "0 of 3" (2026-12-21, onboarding).
+	if t, ok := installedAtFromIntents(installIntentRows(userSub))[app]; ok {
+		q = q.Where("run_ts >= ?", t.Unix())
+	}
+	if err := q.Order("run_ts DESC").Limit(expRunSeriesCap).Find(&runs).Error; err != nil {
 		return nil, 0, false
 	}
 	series, total := expSeriesFromRuns(runs, expID, metricName, expRunSeriesCap, declared, rivals)

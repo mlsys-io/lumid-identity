@@ -297,6 +297,11 @@ func Register(r *gin.Engine) {
 			// vocabulary (me_fleet_jobs.go). Writes run as the caller.
 			// Sandbox servers at every site (admin; proxies the broker roster).
 			me.GET("/fleet/sbx-roster", MeFleetSbxRoster)
+			// Studio's own sbx sandboxes: create / list / kill via the broker's MCP
+			// bridge (me_sbx_sandboxes.go). Signed-in users; the broker polices.
+			me.POST("/sbx/sandboxes", MeSbxSandboxCreate)
+			me.GET("/sbx/sandboxes", MeSbxSandboxList)
+			me.DELETE("/sbx/sandboxes/:id", MeSbxSandboxKill)
 			me.POST("/fleet/jobs", MeFleetJobRun)
 			me.GET("/fleet/jobs", MeFleetJobList)
 			me.GET("/fleet/jobs/:id", MeFleetJobGet)

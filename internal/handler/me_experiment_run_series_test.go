@@ -467,3 +467,30 @@ func TestExpSeriesFromRunsSkipsUnnamedRunsOfASharedArm(t *testing.T) {
 		t.Fatalf("no rivals: total=%d, want 3", n)
 	}
 }
+
+// A reinstall starts a fresh ledger, so the run-store fallback counts only runs
+// since the CURRENT install (2026-12-21 onboarding: the list said 6 results from
+// the previous install while the verdict said 0 of 3).
+func TestDetailRunStoreSeriesOnlySinceInstall(t *testing.T) {
+	db := setupSeriesDB(t)
+	sub, pat, _ := seriesTenant(t, db, "series-app")
+	installed := time.Unix(1763000050, 0).UTC()
+	in := doneAt(intentRow("install", "series-app", "done", 0), installed)
+	in.ID = sub + "-install"
+	in.UserSub = sub
+	if err := db.Create(&in).Error; err != nil {
+		t.Fatalf("seed intent: %v", err)
+	}
+	t.Cleanup(func() { db.Where("user_sub = ?", sub).Delete(&models.MeAppIntent{}) })
+	seedRuns(t, db, sub, "series-app",
+		models.MeAppRun{Loop: "kol_strategy", RunTs: 1763000000, Metrics: `{"arm":"musk_v1","experiment":"kol_alpha","realized_pnl_ticks":4.5}`},
+		models.MeAppRun{Loop: "kol_strategy", RunTs: 1763000100, Metrics: `{"arm":"musk_v1","experiment":"kol_alpha","realized_pnl_ticks":2}`},
+	)
+
+	d := getDetail(t, pat, "series-app", "kol_alpha")
+	b, _ := json.Marshal(d["series"])
+	want := `[{"points":[{"ts":"2025-11-13T02:15:00Z","v":2}],"variant_id":"musk_v1"}]`
+	if string(b) != want {
+		t.Fatalf("series =\n%s\nwant (the run before the install left out)\n%s", b, want)
+	}
+}

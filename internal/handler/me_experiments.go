@@ -419,11 +419,19 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 	m := readExpManifest(appDir)
 	loops := expLoops(m)
 	out := make([]gin.H, 0, len(m.Experiments))
-	for _, d := range m.Experiments {
+	type pendingMarks struct {
+		row  gin.H
+		decl *expDecl
+		st   map[string]any
+	}
+	var marks []pendingMarks
+	var recount []expListCand
+	for i := range m.Experiments {
+		d := &m.Experiments[i]
 		if d.ID == "" {
 			continue
 		}
-		st := sharedExpState(&d, app, readExpStateFor(userSub, app, appDir, d.ID))
+		st := sharedExpState(d, app, readExpStateFor(userSub, app, appDir, d.ID))
 		row := gin.H{
 			"id": d.ID, "hypothesis": d.Hypothesis, "kind": d.Kind,
 			"dataset_id": d.DatasetID, "metric": d.Metric,
@@ -447,7 +455,7 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 		if len(d.Dispatch) > 0 {
 			row["dispatch"] = d.Dispatch
 		}
-		setForkedFrom(row, &d)
+		setForkedFrom(row, d)
 		for _, k := range []string{
 			"n_results", "variants", "best_variant", "baseline_value",
 			"delta", "delta_pp", "criteria_met", "criteria_reason",
@@ -492,8 +500,20 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 				row[k] = v
 			}
 		}
-		markZeroReasons(row, userSub, app, &d, st, loops[d.ID])
 		out = append(out, row)
+		marks = append(marks, pendingMarks{row, d, st})
+		// Not a state computed under an older metric: markStaleState says that one.
+		was, _ := st["metric"].(string)
+		stale := specMetricName(d) != "" && was != "" && was != specMetricName(d)
+		if !d.Shared && !stale && expRowCountsNothing(row) {
+			recount = append(recount, expListCand{row: row, decl: d, st: st, metric: expListMetric(d, st)})
+		}
+	}
+	// A row whose state counts nothing is counted from the detail's own series
+	// (me_experiment_list_counts.go), batched, before the zero markers read it.
+	countListFromDetailSeries(userSub, app, appDir, m, recount)
+	for _, pm := range marks {
+		markZeroReasons(pm.row, userSub, app, pm.decl, pm.st, loops[pm.decl.ID])
 	}
 	return out
 }
@@ -1037,56 +1057,15 @@ func loadExperimentDetailFor(userSub, app, appDir, id string) (gin.H, bool) {
 		metricName = spec
 	}
 
-	// per-variant series over the primary metric (same point shape as
-	// MeMetricSeries so the UI reuses sparkline/curve code)
-	seriesBy := map[string][]gin.H{}
-	for _, r := range rows {
-		v, ok := r.Metrics[metricName]
-		if !ok {
-			continue
-		}
-		// case/q rows are grouped under cases below; the variant series
-		// uses run-level rows (no dims) when any exist, else everything.
-		seriesBy[r.VariantID] = append(seriesBy[r.VariantID], gin.H{"ts": r.TS, "v": v})
-	}
-	series := make([]gin.H, 0, len(seriesBy))
-	for vid, pts := range seriesBy {
-		series = append(series, gin.H{"variant_id": vid, "points": pts})
-	}
-	sort.Slice(series, func(i, j int) bool {
-		return series[i]["variant_id"].(string) < series[j]["variant_id"].(string)
+	// per-variant series over the primary metric, best source first
+	// (expPickSeries). The list counts a zero-count experiment from this same
+	// pick (expCountsFromSeries in loadAppExperimentsFor), so both agree.
+	pick := expPickSeries(rows, metricName, st, func() ([]gin.H, int, bool) {
+		feeding := feederLoops(decl, expLoops(m)[decl.ID])
+		return expRunStoreSeries(userSub, app, decl.ID, metricName, feeding, declaredArmIDs(decl), rivalArms(m, decl, feeding))
 	})
-	// No ledger rows at all → the ledger is on a volume identity cannot read
-	// (every cloud install). Rebuild the curve from the run store the cycles
-	// self-report into. Only when the ledger is EMPTY: a ledger whose rows lack
-	// the metric is authoritative about that, and the run store must not paper
-	// over it. See me_experiment_run_series.go.
-	// Where the curve comes from, best first:
-	//   1. the ledger on disk — but only if it produced points. A ledger whose
-	//      rows carry no value for the declared metric (doc-readability) used
-	//      to end the search with an empty curve;
-	//   2. the scheduler's own per-arm history (state.history) — RUNNING MEANS
-	//      from the same fenced rows as the means beside it;
-	//   3. a rebuild from the run store, which knows an arm only when the run
-	//      named one.
-	seriesSource, seriesKind := "results_ledger", "raw"
-	seriesTotal, seriesTruncated := 0, false
-	if len(series) == 0 {
-		if hs := expSeriesFromStateHistory(st); len(hs) > 0 {
-			series, seriesSource, seriesKind = hs, "state_history", "running_mean"
-		} else {
-			feeding := feederLoops(decl, expLoops(m)[decl.ID])
-			declared := make([]string, 0, len(decl.Arms))
-			for _, a := range decl.Arms {
-				if id, _ := a["id"].(string); id != "" {
-					declared = append(declared, id)
-				}
-			}
-			if s, n, tr := expRunStoreSeries(userSub, app, decl.ID, metricName, feeding, declared, rivalArms(m, decl, feeding)); len(s) > 0 {
-				series, seriesTotal, seriesTruncated, seriesSource = s, n, tr, "run_store"
-			}
-		}
-	}
+	series, seriesSource, seriesKind := pick.series, pick.source, pick.kind
+	seriesTotal, seriesTruncated := pick.total, pick.truncated
 
 	// cases: rows with dims.case_id and NO q_id (case-level), grouped —
 	// the casebook view payload.

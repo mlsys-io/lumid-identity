@@ -143,7 +143,9 @@ func parseSyncConflict(result string) *syncConflict {
 	return &c
 }
 
-// liveSyncConflict: the newest sync_install result for this app, if it was a conflict.
+// liveSyncConflict: what the newest sync_install result for this app says went
+// wrong: its conflict report, or for any other failure its error in words
+// (syncProblem), as the app_git frame sent when it finished says it.
 func liveSyncConflict(userSub, app string) *syncConflict {
 	var row models.MeAppIntent
 	err := common.DB.Select("result").
@@ -152,7 +154,7 @@ func liveSyncConflict(userSub, app string) *syncConflict {
 	if err != nil {
 		return nil
 	}
-	return parseSyncConflict(row.Result)
+	return syncProblem(row.Result)
 }
 
 // MeAppGitSync — POST /me/apps/:app/git/sync {"drop_local": bool}

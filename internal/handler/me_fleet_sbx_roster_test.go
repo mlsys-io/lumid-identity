@@ -44,7 +44,7 @@ func rosterGet(r *gin.Engine, auth string) *httptest.ResponseRecorder {
 	return w
 }
 
-var rosterAdmin = sbxRosterCaller{Sub: "u-1", Email: "a@x.io", Verified: true, Admin: true}
+var rosterAdmin = sbxRosterCaller{Sub: "u-1", Email: "a@x.io", Role: "admin", Verified: true, Admin: true}
 
 func TestSbxRosterAdminPassesThroughWithBridgeHeaders(t *testing.T) {
 	const payload = `{"v":1,"nodes":[],"sites":[]}`
@@ -62,7 +62,8 @@ func TestSbxRosterAdminPassesThroughWithBridgeHeaders(t *testing.T) {
 		t.Errorf("path %q", path)
 	}
 	if got.Get("X-Bridge-Secret") != rosterTestSecret || got.Get("X-Lumid-Sub") != "u-1" ||
-		got.Get("X-Lumid-Email") != "a@x.io" || got.Get("X-Lumid-Email-Verified") != "true" {
+		got.Get("X-Lumid-Email") != "a@x.io" || got.Get("X-Lumid-Email-Verified") != "true" ||
+		got.Get("X-Lumid-Role") != "admin" {
 		t.Errorf("bridge headers wrong: %v", got)
 	}
 	if got.Get("Authorization") != "" {

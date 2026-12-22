@@ -37,6 +37,12 @@ type ClaudeSession struct {
 	// directly to Anthropic from the cluster. Session-level value is
 	// last-writer-wins; per-turn truth lives on ClaudeSessionTurn.FieldBox.
 	FieldBox string `gorm:"column:field_box;size:64"                                   json:"field_box"`
+	// SandboxID is the runmesh sandbox the session's Claude Code runs in (the
+	// proxy's X-Lumid-Sandbox header). LAST NON-EMPTY writer wins: a turn
+	// without it (e.g. a side call) never clears an established link. NULL =
+	// never seen from a sandbox. Client-supplied, so it is a label, not proof
+	// of ownership — the /me filter stays scoped to the caller's own sessions.
+	SandboxID *string `gorm:"column:sandbox_id;size:40;index" json:"sandbox_id,omitempty"`
 	// ViaRelay: did the MOST RECENT turn actually egress through that box?
 	// FieldBox is intent (the lease Label); this is delivery. Labeled but
 	// ViaRelay=false = the relay hop silently degraded to direct dispatch.
@@ -101,6 +107,10 @@ type ClaudeSessionTurn struct {
 	//
 	// Empty on rows written before 2026-08-17 and by any older proxy.
 	SessionID string `gorm:"column:session_id;size:64;index:idx_cturn_session,priority:1" json:"session_id"`
+	// SandboxID: the runmesh sandbox THIS turn came from (X-Lumid-Sandbox via
+	// claude-proxy, validated there and again here). NULL = not from a
+	// sandbox, or written by an older proxy.
+	SandboxID *string `gorm:"column:sandbox_id;size:40;index" json:"sandbox_id,omitempty"`
 	// TRUE wire bytes for this turn. ResponseBytes is counted per-chunk by the
 	// proxy, so it is NOT limited by the transcript blob cap — a truncated
 	// recording still reports its real size.

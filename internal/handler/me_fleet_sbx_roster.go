@@ -22,7 +22,8 @@ import (
 // the broker (no CORS, bridge-only trust), so identity does the hop server
 // side: it sends the broker's lum.id bridge headers (X-Bridge-Secret plus the
 // caller's sub and email) to GET /api/sbx/roster and passes the JSON through
-// unchanged. The broker applies its own admin list on top of ours.
+// unchanged. X-Lumid-Role carries the caller's lum.id role, read here from our
+// own users table: the broker shows the roster to every lum.id admin.
 //
 // Config (all optional; unset secret = 503 "not set up here"):
 //
@@ -38,6 +39,7 @@ const (
 
 type sbxRosterCaller struct {
 	Sub, Email string
+	Role       string
 	Verified   bool
 	Admin      bool
 }
@@ -53,7 +55,7 @@ var sbxRosterCallerFn = func(c *gin.Context) (sbxRosterCaller, bool) {
 	if err := common.DB.Select("id", "email", "email_verified", "role").Where("id = ?", sub).First(&u).Error; err != nil {
 		return sbxRosterCaller{Sub: sub}, true
 	}
-	return sbxRosterCaller{Sub: sub, Email: u.Email, Verified: u.EmailVerified, Admin: isAdminRole(u.Role)}, true
+	return sbxRosterCaller{Sub: sub, Email: u.Email, Role: u.Role, Verified: u.EmailVerified, Admin: isAdminRole(u.Role)}, true
 }
 
 var sbxRosterCache = struct {
@@ -126,6 +128,9 @@ func sbxRosterFetch(ctx context.Context, secret string, who sbxRosterCaller) ([]
 	req.Header.Set("X-Lumid-Email", who.Email)
 	if who.Verified {
 		req.Header.Set("X-Lumid-Email-Verified", "true")
+	}
+	if who.Admin { // MeFleetSbxRoster refuses anyone else before this
+		req.Header.Set("X-Lumid-Role", who.Role)
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := (&http.Client{}).Do(req)

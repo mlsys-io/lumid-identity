@@ -164,6 +164,21 @@ func MeSbxSandboxKill(c *gin.Context) {
 	c.JSON(http.StatusOK, out)
 }
 
+// MeSbxHardware — GET /api/v1/me/sbx/hardware: the servers the caller's
+// sandboxes may run on now (site, CPU model, GPU model, what is free), in the
+// words a create accepts as site, server, cpu_model and gpu.model.
+func MeSbxHardware(c *gin.Context) {
+	who, secret, ok := sbxMeGate(c)
+	if !ok {
+		return
+	}
+	out, ok := sbxMeCall(c, secret, who, "sandbox_hardware", map[string]any{}, sbxMeTimeout)
+	if !ok {
+		return
+	}
+	c.JSON(http.StatusOK, out)
+}
+
 // sbxMeGate resolves the caller and the bridge secret (401 / 503).
 func sbxMeGate(c *gin.Context) (sbxRosterCaller, string, bool) {
 	who, authed := sbxRosterCallerFn(c)

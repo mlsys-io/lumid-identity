@@ -301,6 +301,7 @@ func Register(r *gin.Engine) {
 			// bridge (me_sbx_sandboxes.go). Signed-in users; the broker polices.
 			me.POST("/sbx/sandboxes", MeSbxSandboxCreate)
 			me.GET("/sbx/sandboxes", MeSbxSandboxList)
+			me.GET("/sbx/hardware", MeSbxHardware)
 			me.DELETE("/sbx/sandboxes/:id", MeSbxSandboxKill)
 			me.POST("/fleet/jobs", MeFleetJobRun)
 			me.GET("/fleet/jobs", MeFleetJobList)

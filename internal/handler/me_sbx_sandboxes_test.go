@@ -18,6 +18,7 @@ func sbxMeSetup(t *testing.T, who sbxRosterCaller, authed bool, h http.HandlerFu
 	r.POST("/api/v1/me/sbx/sandboxes", MeSbxSandboxCreate)
 	r.GET("/api/v1/me/sbx/sandboxes", MeSbxSandboxList)
 	r.DELETE("/api/v1/me/sbx/sandboxes/:id", MeSbxSandboxKill)
+	r.GET("/api/v1/me/sbx/hardware", MeSbxHardware)
 	return r, hits
 }
 
@@ -199,5 +200,43 @@ func TestSbxMeUnauthenticatedAndNoSecret(t *testing.T) {
 		if w := sbxMeDo(r2, m, "/api/v1/me/sbx/sandboxes", "{}", ""); w.Code != 503 {
 			t.Errorf("%s no secret -> %d", m, w.Code)
 		}
+	}
+}
+
+func TestSbxMeHardwareAndChoicePassThrough(t *testing.T) {
+	var got []string
+	var args map[string]any
+	r, _ := sbxMeSetup(t, sbxMeUser, true, func(w http.ResponseWriter, req *http.Request) {
+		var rpc struct {
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		json.NewDecoder(req.Body).Decode(&rpc)
+		got, args = append(got, rpc.Params.Name), rpc.Params.Arguments
+		if rpc.Params.Name == "sandbox_hardware" {
+			mcpOK(w, `{"servers":[{"server":"s0","site":"nus","gpu_model":"H200 NVL","gpus_free_whole":2}]}`)
+			return
+		}
+		mcpOK(w, `{"id":"abc","server":"s0"}`)
+	})
+	if w := sbxMeDo(r, "GET", "/api/v1/me/sbx/hardware", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"server":"s0"`) {
+		t.Fatalf("code %d body %s", w.Code, w.Body.String())
+	}
+	w := sbxMeDo(r, "POST", "/api/v1/me/sbx/sandboxes",
+		`{"site":"nus","server":"s0","cpu_model":"AMD EPYC 9755","gpu":{"count":2,"model":"H200 NVL"}}`, "")
+	gpu, _ := args["gpu"].(map[string]any)
+	if w.Code != 200 || args["site"] != "nus" || args["server"] != "s0" || args["cpu_model"] != "AMD EPYC 9755" ||
+		gpu["count"] != float64(2) || gpu["model"] != "H200 NVL" {
+		t.Errorf("code %d arguments %v", w.Code, args)
+	}
+	if strings.Join(got, ",") != "sandbox_hardware,sandbox_create" {
+		t.Errorf("tools %v", got)
+	}
+
+	r, _ = sbxMeSetup(t, sbxMeUser, false, func(http.ResponseWriter, *http.Request) { t.Error("the broker was asked") })
+	if w := sbxMeDo(r, "GET", "/api/v1/me/sbx/hardware", "", ""); w.Code != 401 {
+		t.Errorf("signed out: %d", w.Code)
 	}
 }

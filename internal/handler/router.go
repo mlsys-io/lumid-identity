@@ -865,6 +865,8 @@ func Register(r *gin.Engine) {
 			// Reset the per-user SHORT-window quota clock. super_admin, not admin:
 			// it hands capacity back to users, which is a budget decision.
 			superAdmin.POST("/claude-pool/reset-window", AdminClaudePoolResetWindow)
+			// Add prepaid credit (sandboxes, GPU machines) to one person: handing out money.
+			superAdmin.POST("/user-credits/:email/grant", AdminUserCreditGrant)
 			// FIXED 2026-09-02 (security audit finding): these three used to sit
 			// in adminQuota below, reachable by plain `admin`. That contradicted
 			// BOTH the public docs (claude_pool.md's "Session recording" section:
@@ -909,6 +911,7 @@ func Register(r *gin.Engine) {
 			adminQuota.POST("/claude-api-usage/clear", AdminClaudeAPIUsageClear)
 			adminQuota.GET("/openrouter-balance", AdminOpenRouterBalance)
 			adminQuota.GET("/vast-balance", AdminVastBalance)
+			adminQuota.GET("/user-credits", AdminUserCredits) // what each person has left (lum.id/code, Users tab)
 			adminQuota.GET("/onprem-gpu-stats", AdminOnpremGpuStats)
 			adminQuota.GET("/claude-account-users", AdminClaudeAccountUsers)
 			adminQuota.POST("/claude-token", AdminClaudeTokenAdd)

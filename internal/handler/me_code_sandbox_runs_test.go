@@ -222,3 +222,13 @@ func TestSandboxRunsBadParams(t *testing.T) {
 		t.Fatal("broker called with a bad param")
 	}
 }
+
+func TestSandboxRunsBrokerRefusalIsTheCallersError(t *testing.T) {
+	r, _, _ := runsSetup(t, sbxRosterCaller{Sub: runsAlice}, true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(400) }))
+	defer srv.Close()
+	t.Setenv("SBX_BROKER_URL", srv.URL)
+	if code, body := runsQuery(r, "cursor=zz"); code != http.StatusBadRequest {
+		t.Fatalf("%d %s", code, body)
+	}
+}

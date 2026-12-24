@@ -280,6 +280,9 @@ func Register(r *gin.Engine) {
 			me.GET("/code/model-usage", MeCodeModelUsage)
 			me.GET("/code/token-totals", MeCodeTokenTotals)
 			me.GET("/code/soc-usage", MeCodeSocUsage)
+			// Sandbox runs: own for a person, all for an admin (me_code_sandbox_runs.go).
+			me.GET("/code/sandbox-runs", MeCodeSandboxRuns)
+			me.GET("/code/sandbox-stats", MeCodeSandboxStats)
 			// Job status for the workflow canvas. The browser cannot reach
 			// Lumilake directly — /ll/<site>/ wants a PAT, the SPA carries a
 			// session, and session-bearer rejects PATs — so the hop is here.

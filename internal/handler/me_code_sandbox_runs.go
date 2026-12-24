@@ -2,11 +2,13 @@ package handler
 
 // Every sandbox run, on lum.id/code:
 //
-//	GET /api/v1/me/code/sandbox-runs?limit=&cursor=
+//	GET /api/v1/me/code/sandbox-runs?limit=&cursor=&sort=&order=&type=&state=&site=&started_by=&q=
 //	GET /api/v1/me/code/sandbox-stats
 //
 // A person sees their own; a lum.id admin (isAdminRole, the role /code already
-// uses) sees everyone's. The rows come from the broker's read-only view
+// uses) sees everyone's. The broker filters, searches and sorts the rows in
+// that scope; only identity knows emails, so for an admin who searches or sorts
+// by person it sends them along. The rows come from the broker's read-only view
 // (lumid-broker docs/sbx/runs-view.md) with SBX_RUNS_VIEW_TOKEN, a token that
 // opens nothing else; the broker applies the scope we ask for. Identity adds
 // what only it knows: which person each sandbox it made under a service
@@ -24,6 +26,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -77,6 +80,32 @@ var sbxRunsNamesFn = func(ctx context.Context, hexSubs []string) (map[string]str
 	return out, nil
 }
 
+// sbxRunsEmailsFn maps every user id without dashes to its email, for an
+// admin's search and sort by person. A variable so tests run without a database.
+var sbxRunsEmailsFn = func(ctx context.Context) (map[string]string, error) {
+	var users []models.User
+	if err := common.DB.WithContext(ctx).Select("id", "email").Limit(100_000).Find(&users).Error; err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(users))
+	for _, u := range users {
+		out[strings.ReplaceAll(u.ID, "-", "")] = u.Email
+	}
+	return out, nil
+}
+
+// sbxRunsQuery is the list's filter and order params and what each may hold;
+// nil = free text. The broker checks them again.
+var sbxRunsQuery = map[string][]string{
+	"sort":       {"created", "who", "started_by", "type", "size", "where", "duration", "state", "cost", "sandbox"},
+	"order":      {"asc", "desc"},
+	"type":       {"cpu", "gpu"},
+	"state":      {"running", "paused", "ok", "failed", "never_started"},
+	"started_by": {"job", "evaluation", "app_session", "app_cycle", "chat", "lumid", "api_key", "console", "ssh", "test", "service"},
+	"site":       nil,
+	"q":          nil,
+}
+
 // dashedSub puts a UUID's dashes back.
 func dashedSub(h string) string {
 	if len(h) != 32 {
@@ -127,13 +156,16 @@ type sbxBucket struct {
 }
 
 type sbxWindow struct {
-	Total      sbxBucket   `json:"total"`
-	ByStarted  []sbxBucket `json:"by_started"`
-	BySite     []sbxBucket `json:"by_site"`
-	ByServer   []sbxBucket `json:"by_server"`
-	ByPerson   []sbxBucket `json:"by_person,omitempty"`
-	StartP50MS *float64    `json:"start_p50_ms"`
-	StartP95MS *float64    `json:"start_p95_ms"`
+	// Sandboxes that never started, in no other figure. Absent from an older
+	// broker, which counts them in Total.
+	NeverStarted *int        `json:"never_started,omitempty"`
+	Total        sbxBucket   `json:"total"`
+	ByStarted    []sbxBucket `json:"by_started"`
+	BySite       []sbxBucket `json:"by_site"`
+	ByServer     []sbxBucket `json:"by_server"`
+	ByPerson     []sbxBucket `json:"by_person,omitempty"`
+	StartP50MS   *float64    `json:"start_p50_ms"`
+	StartP95MS   *float64    `json:"start_p95_ms"`
 }
 
 type sbxRunsCaller struct {
@@ -186,6 +218,11 @@ func sbxRunsGate(c *gin.Context) (sbxRunsCaller, bool) {
 
 func (who sbxRunsCaller) fetch(ctx context.Context, req map[string]any, out any) error {
 	req["viewer_sub"], req["all"], req["owners"] = who.sub, who.all, who.owners
+	evaluation := make([]string, 0, len(who.evaluation))
+	for id := range who.evaluation {
+		evaluation = append(evaluation, id)
+	}
+	req["evaluation"] = evaluation
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err
@@ -217,7 +254,7 @@ func sbxRunsUpstreamFail(c *gin.Context, err error) {
 	fail(c, http.StatusBadGateway, 1502, "sandbox runs are unavailable right now")
 }
 
-// MeCodeSandboxRuns is one page of runs, newest first.
+// MeCodeSandboxRuns is one page of runs, newest first unless asked otherwise.
 func MeCodeSandboxRuns(c *gin.Context) {
 	who, okk := sbxRunsGate(c)
 	if !okk {
@@ -225,15 +262,46 @@ func MeCodeSandboxRuns(c *gin.Context) {
 	}
 	limit, _ := strconv.Atoi(c.Query("limit"))
 	cursor := c.Query("cursor")
-	if len(cursor) > 512 {
+	if len(cursor) > 2048 {
 		fail(c, http.StatusBadRequest, 1001, "cursor is too long")
 		return
+	}
+	req := map[string]any{"view": "list", "limit": limit, "cursor": cursor}
+	for name, allowed := range sbxRunsQuery {
+		v := strings.TrimSpace(c.Query(name))
+		if v == "" {
+			continue
+		}
+		if len(v) > 200 || (allowed != nil && !slices.Contains(allowed, v)) {
+			fail(c, http.StatusBadRequest, 1001, "bad "+name)
+			return
+		}
+		req[name] = v
+	}
+	if !who.all && req["sort"] == "who" {
+		fail(c, http.StatusBadRequest, 1001, "bad sort")
+		return
+	}
+	if who.all && (req["q"] != nil || req["sort"] == "who") {
+		emails, err := sbxRunsEmailsFn(ginReqCtx(c))
+		if err != nil {
+			log.Printf("[sandbox-runs] emails: %v", err)
+			fail(c, http.StatusInternalServerError, 1500, "could not read the sandbox runs")
+			return
+		}
+		req["names"] = emails
 	}
 	var got struct {
 		Runs []sbxRun `json:"runs"`
 		Next string   `json:"next"`
+		// Absent from a broker that cannot filter; passed on only when present.
+		Total  *int `json:"total"`
+		Facets *struct {
+			Sites     []string `json:"sites"`
+			StartedBy []string `json:"started_by"`
+		} `json:"facets"`
 	}
-	if err := who.fetch(ginReqCtx(c), map[string]any{"view": "list", "limit": limit, "cursor": cursor}, &got); err != nil {
+	if err := who.fetch(ginReqCtx(c), req, &got); err != nil {
 		sbxRunsUpstreamFail(c, err)
 		return
 	}
@@ -271,7 +339,11 @@ func MeCodeSandboxRuns(c *gin.Context) {
 		runs = append(runs, r)
 	}
 	c.Header("Cache-Control", "no-store")
-	ok(c, "ok", gin.H{"runs": runs, "next": got.Next, "all": who.all})
+	out := gin.H{"runs": runs, "next": got.Next, "all": who.all}
+	if got.Total != nil && got.Facets != nil {
+		out["total"], out["facets"] = *got.Total, got.Facets
+	}
+	ok(c, "ok", out)
 }
 
 // MeCodeSandboxStats is the statistics over 24 h, 7 d and all time.

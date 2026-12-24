@@ -23,6 +23,11 @@ type runsSent struct {
 	All       bool              `json:"all"`
 	Owners    map[string]string `json:"owners"`
 	View      string            `json:"view"`
+
+	Sort, Order, Type, State, Site, Q string
+	StartedBy                         string            `json:"started_by"`
+	Names                             map[string]string `json:"names"`
+	Evaluation                        []string          `json:"evaluation"`
 }
 
 // runsSetup serves a broker that leaks on purpose: another person's run, an
@@ -42,11 +47,11 @@ func runsSetup(t *testing.T, who sbxRosterCaller, authed bool) (*gin.Engine, *[]
 		_ = json.Unmarshal(raw, &s)
 		sent = append(sent, s)
 		if s.View == "stats" {
-			_, _ = w.Write([]byte(`{"windows":{"all":{"total":{"runs":2},"by_person":[{"key":"` + runsBHex +
+			_, _ = w.Write([]byte(`{"windows":{"all":{"never_started":7,"total":{"runs":2},"by_person":[{"key":"` + runsBHex +
 				`","runs":1},{"key":"acct_lumid_jobs","runs":1}]}}}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"next":"n1","runs":[
+		_, _ = w.Write([]byte(`{"next":"n1","total":3,"facets":{"sites":["nus"],"started_by":["job"]},"runs":[
 			{"id":"sbx_a","owner_sub":"` + runsAHex + `","account_id":"acct_lumid_sessions","started_by":"app_session",
 			 "envd_access_token":"SECRET-VALUE","metadata":{"k":"SECRET-VALUE"}},
 			{"id":"sbx_b","owner_sub":"` + runsBHex + `","account_id":"acct_` + runsBHex + `","started_by":"lumid"},
@@ -130,6 +135,9 @@ func TestSandboxRunsAdminSeesAll(t *testing.T) {
 			t.Fatalf("%s: %d %s", role, code, body)
 		}
 		_, body = runsGet(r, "/stats")
+		if !strings.Contains(body, `"never_started":7`) {
+			t.Fatal(body)
+		}
 		if !strings.Contains(body, "bob@x.io") || !strings.Contains(body, "Not attributed (lumid_jobs)") {
 			t.Fatal(body)
 		}
@@ -144,5 +152,73 @@ func TestSandboxRunsUnsetToken(t *testing.T) {
 	t.Setenv("SBX_RUNS_VIEW_TOKEN", "")
 	if code, _ := runsGet(r, "/runs"); code != http.StatusServiceUnavailable || len(*sent) != 0 {
 		t.Fatalf("%d", code)
+	}
+}
+
+func runsQuery(r *gin.Engine, query string) (int, string) {
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest("GET", "/runs?"+query, nil))
+	return w.Code, w.Body.String()
+}
+
+func runsEmails(t *testing.T) *int {
+	t.Helper()
+	n, old := 0, sbxRunsEmailsFn
+	sbxRunsEmailsFn = func(context.Context) (map[string]string, error) {
+		n++
+		return map[string]string{runsAHex: "alice@x.io", runsBHex: "bob@x.io"}, nil
+	}
+	t.Cleanup(func() { sbxRunsEmailsFn = old })
+	return &n
+}
+
+func TestSandboxRunsFiltersPassOnAndNoEmailsForAPerson(t *testing.T) {
+	r, sent, _ := runsSetup(t, sbxRosterCaller{Sub: runsAlice, Role: "user"}, true)
+	read := runsEmails(t)
+	code, body := runsQuery(r, "sort=cost&order=asc&type=gpu&state=failed&site=nus&started_by=job&q=bob&all=true&names=x&viewer_sub=other")
+	if code != 200 || !strings.Contains(body, `"total":3`) || strings.Contains(body, "bob@x.io") {
+		t.Fatalf("%d %s", code, body)
+	}
+	got := (*sent)[0]
+	if got.All || got.ViewerSub != runsAlice || got.Sort != "cost" || got.Order != "asc" || got.Type != "gpu" ||
+		got.State != "failed" || got.Site != "nus" || got.StartedBy != "job" || got.Q != "bob" || got.Names != nil {
+		t.Fatalf("sent %+v", got)
+	}
+	if code, _ := runsQuery(r, "sort=who"); code != http.StatusBadRequest {
+		t.Fatalf("a person may not sort by person: %d", code)
+	}
+	if *read != 0 || len(*sent) != 1 {
+		t.Fatalf("emails read %d, broker calls %d", *read, len(*sent))
+	}
+}
+
+func TestSandboxRunsAdminSearchSendsEmails(t *testing.T) {
+	r, sent, _ := runsSetup(t, sbxRosterCaller{Sub: runsAlice, Role: "admin", Admin: true}, true)
+	read := runsEmails(t)
+	for _, q := range []string{"", "sort=cost"} {
+		runsQuery(r, q)
+	}
+	if *read != 0 {
+		t.Fatal("emails read without a search or sort by person")
+	}
+	runsQuery(r, "q=bob")
+	runsQuery(r, "sort=who")
+	for _, s := range (*sent)[2:] {
+		if s.Names[runsBHex] != "bob@x.io" || len(s.Evaluation) != 1 || s.Evaluation[0] != "sbx_a" {
+			t.Fatalf("sent %+v", s)
+		}
+	}
+}
+
+func TestSandboxRunsBadParams(t *testing.T) {
+	r, sent, _ := runsSetup(t, sbxRosterCaller{Sub: runsAlice, Admin: true}, true)
+	for _, q := range []string{"sort=id%3BDROP", "order=up", "type=x", "state=x", "started_by=x",
+		"q=" + strings.Repeat("a", 201), "site=" + strings.Repeat("a", 201)} {
+		if code, _ := runsQuery(r, q); code != http.StatusBadRequest {
+			t.Fatalf("%s: %d", q, code)
+		}
+	}
+	if len(*sent) != 0 {
+		t.Fatal("broker called with a bad param")
 	}
 }

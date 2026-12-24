@@ -106,6 +106,10 @@ var sbxRunsQuery = map[string][]string{
 	"q":          nil,
 }
 
+// errSbxRunsBadQuery is the broker refusing what was asked (an unreadable
+// cursor, or one made under another sort): the caller's error, not an outage.
+var errSbxRunsBadQuery = errors.New("bad query")
+
 // dashedSub puts a UUID's dashes back.
 func dashedSub(h string) string {
 	if len(h) != 32 {
@@ -241,6 +245,9 @@ func (who sbxRunsCaller) fetch(ctx context.Context, req map[string]any, out any)
 		return err // names the URL only
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusBadRequest {
+		return errSbxRunsBadQuery
+	}
 	if resp.StatusCode != http.StatusOK {
 		return errors.New("broker answered " + resp.Status)
 	}
@@ -248,6 +255,10 @@ func (who sbxRunsCaller) fetch(ctx context.Context, req map[string]any, out any)
 }
 
 func sbxRunsUpstreamFail(c *gin.Context, err error) {
+	if errors.Is(err, errSbxRunsBadQuery) {
+		fail(c, http.StatusBadRequest, 1001, "bad query or cursor")
+		return
+	}
 	if !errors.Is(err, context.Canceled) {
 		log.Printf("[sandbox-runs] broker: %v", err)
 	}

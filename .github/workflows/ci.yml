@@ -6,10 +6,13 @@ on:
   pull_request:
     branches: [main, dev]
 
+# Repository variable SBX_CI = `on`: pushes run on our own one-job sandboxes (label `sbx-lumid-identity`) instead. This repository is
+# public, so pull requests always stay on GitHub's machines: they can carry anyone's code, and a sandbox refuses them.
+# Unset = as before. Dispatcher: deploy_infra k8s-lift/sbx-jobs.
 jobs:
   test:
     name: Build & test
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.SBX_CI == 'on' && github.event_name == 'push') && 'sbx-lumid-identity' || 'ubuntu-latest' }}
 
     # A DATABASE, because without one this package's DB-backed tests SKIP and a
     # green run means almost nothing. Measured 2026-09-06: 17 of 32 pool tests
@@ -20,7 +23,8 @@ jobs:
     # only because common.DB was nil.
     services:
       mysql:
-        image: mysql:8.0
+        # A sandbox has no Docker: an empty image means "do not start this", and a step below installs MySQL instead.
+        image: ${{ (vars.SBX_CI != 'on' || github.event_name != 'push') && 'mysql:8.0' || '' }}
         env:
           MYSQL_ROOT_PASSWORD: ci
           MYSQL_DATABASE: lumid_identity
@@ -43,6 +47,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The same MySQL 8.0 with the same name and password as the service above.
+      - name: Start MySQL (sandbox only)
+        if: runner.environment == 'self-hosted'
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends mysql-server-8.0 >/dev/null
+          sudo mkdir -p /run/mysqld && sudo chown mysql:mysql /run/mysqld
+          pgrep -x mysqld >/dev/null || sudo mysqld --user=mysql --daemonize
+          for i in $(seq 1 30); do sudo mysqladmin ping --silent && break; sleep 1; done
+          sudo mysql -e "ALTER USER root@localhost IDENTIFIED WITH caching_sha2_password BY 'ci'; CREATE DATABASE lumid_identity"
+          mysql -h 127.0.0.1 -uroot -pci -e 'select version()' lumid_identity
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -56,7 +72,7 @@ jobs:
         run: go build -v ./...
 
       - name: Test
-        run: go test -v -race ./...
+        run: go test -v -race -timeout 30m ./... # Go's own limit is 10 minutes a package; sandboxes are slower
 
       - name: Run gofmt
         run: |

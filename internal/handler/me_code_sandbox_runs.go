@@ -99,7 +99,7 @@ var sbxRunsEmailsFn = func(ctx context.Context) (map[string]string, error) {
 var sbxRunsQuery = map[string][]string{
 	"sort":       {"created", "who", "started_by", "type", "size", "where", "duration", "state", "cost", "sandbox"},
 	"order":      {"asc", "desc"},
-	"type":       {"cpu", "gpu"},
+	"type":       {"cpu", "gpu", "docker"},
 	"state":      {"running", "paused", "ok", "failed", "never_started"},
 	"started_by": {"job", "evaluation", "app_session", "app_cycle", "chat", "lumid", "api_key", "console", "ssh", "test", "service"},
 	"site":       nil,
@@ -144,6 +144,9 @@ type sbxRun struct {
 	Seconds   float64  `json:"seconds"`
 	CostMicro int64    `json:"cost_micro"`
 	StartMS   *float64 `json:"start_ms,omitempty"`
+	Docker    bool     `json:"docker,omitempty"`    // it was asked to run Docker
+	BesideOf  string   `json:"beside_of,omitempty"` // the sandbox it was started beside
+	Stack     string   `json:"stack,omitempty"`     // the stack it is a service of
 }
 
 type sbxBucket struct {

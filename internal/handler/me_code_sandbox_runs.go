@@ -100,7 +100,7 @@ var sbxRunsQuery = map[string][]string{
 	"sort":       {"created", "who", "started_by", "type", "size", "where", "duration", "state", "cost", "sandbox"},
 	"order":      {"asc", "desc"},
 	"type":       {"cpu", "gpu", "docker"},
-	"state":      {"running", "paused", "ok", "failed", "never_started"},
+	"state":      {"running", "paused", "ok", "failed", "waiting", "never_started"},
 	"started_by": {"job", "evaluation", "app_session", "app_cycle", "chat", "lumid", "api_key", "console", "ssh", "test", "service"},
 	"site":       nil,
 	"q":          nil,
@@ -147,6 +147,9 @@ type sbxRun struct {
 	Docker    bool     `json:"docker,omitempty"`    // it was asked to run Docker
 	BesideOf  string   `json:"beside_of,omitempty"` // the sandbox it was started beside
 	Stack     string   `json:"stack,omitempty"`     // the stack it is a service of
+	// Outcome waiting: refused for lack of room; the request and its retries are one entry.
+	Tries       int     `json:"tries,omitempty"`
+	WaitSeconds float64 `json:"wait_seconds,omitempty"`
 }
 
 type sbxBucket struct {
@@ -166,6 +169,8 @@ type sbxWindow struct {
 	// Sandboxes that never started, in no other figure. Absent from an older
 	// broker, which counts them in Total.
 	NeverStarted *int        `json:"never_started,omitempty"`
+	Waits        *int        `json:"waits,omitempty"` // waited for room; absent from an older broker
+	WaitTries    *int        `json:"wait_tries,omitempty"`
 	Total        sbxBucket   `json:"total"`
 	ByStarted    []sbxBucket `json:"by_started"`
 	BySite       []sbxBucket `json:"by_site"`

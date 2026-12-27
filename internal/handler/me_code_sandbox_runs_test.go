@@ -47,7 +47,7 @@ func runsSetup(t *testing.T, who sbxRosterCaller, authed bool) (*gin.Engine, *[]
 		_ = json.Unmarshal(raw, &s)
 		sent = append(sent, s)
 		if s.View == "stats" {
-			_, _ = w.Write([]byte(`{"windows":{"all":{"never_started":7,"total":{"runs":2},"by_person":[{"key":"` + runsBHex +
+			_, _ = w.Write([]byte(`{"windows":{"all":{"never_started":7,"waits":4,"wait_tries":90,"total":{"runs":2},"by_person":[{"key":"` + runsBHex +
 				`","runs":1},{"key":"acct_lumid_jobs","runs":1}]}}}`))
 			return
 		}
@@ -55,7 +55,7 @@ func runsSetup(t *testing.T, who sbxRosterCaller, authed bool) (*gin.Engine, *[]
 			{"id":"sbx_a","owner_sub":"` + runsAHex + `","account_id":"acct_lumid_sessions","started_by":"app_session",
 			 "envd_access_token":"SECRET-VALUE","metadata":{"k":"SECRET-VALUE"}},
 			{"id":"sbx_b","owner_sub":"` + runsBHex + `","account_id":"acct_` + runsBHex + `","started_by":"lumid"},
-			{"id":"sbx_job","account_id":"acct_lumid_jobs","started_by":"job","job":"nightly"}]}`))
+			{"id":"sbx_job","account_id":"acct_lumid_jobs","started_by":"job","job":"nightly","outcome":"waiting","tries":12,"wait_seconds":180.5}]}`))
 	}))
 	t.Cleanup(srv.Close)
 	t.Setenv("SBX_BROKER_URL", srv.URL)
@@ -131,11 +131,11 @@ func TestSandboxRunsAdminSeesAll(t *testing.T) {
 		r, sent, _ := runsSetup(t, sbxRosterCaller{Sub: runsAlice, Role: role, Admin: true}, true)
 		code, body := runsGet(r, "/runs")
 		if code != 200 || !strings.Contains(body, "sbx_job") || !strings.Contains(body, "bob@x.io") ||
-			!strings.Contains(body, "acct_lumid_jobs") || strings.Contains(body, "SECRET-VALUE") {
+			!strings.Contains(body, "acct_lumid_jobs") || !strings.Contains(body, `"tries":12,"wait_seconds":180.5`) || strings.Contains(body, "SECRET-VALUE") {
 			t.Fatalf("%s: %d %s", role, code, body)
 		}
 		_, body = runsGet(r, "/stats")
-		if !strings.Contains(body, `"never_started":7`) {
+		if !strings.Contains(body, `"never_started":7,"waits":4,"wait_tries":90`) {
 			t.Fatal(body)
 		}
 		if !strings.Contains(body, "bob@x.io") || !strings.Contains(body, "Not attributed (lumid_jobs)") {

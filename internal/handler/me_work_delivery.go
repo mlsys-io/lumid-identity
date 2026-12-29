@@ -160,9 +160,6 @@ func readDelivery(r argoRun) (key string, d workDelivery, ok bool) {
 		if n.DisplayName == n.Template {
 			byStep[n.Template] = n
 		}
-		if strings.HasPrefix(n.result(), "REPORT-ONLY") {
-			d.Trial = true
-		}
 	}
 	m := deliveryPRRe.FindStringSubmatch(byStep["validate"].result())
 	if m == nil {
@@ -170,6 +167,8 @@ func readDelivery(r argoRun) (key string, d workDelivery, ok bool) {
 	}
 	pr, _ := strconv.Atoi(m[2])
 	d.Commit = m[3]
+	// The pipeline has only a trial mode today. A live run will have to say that it is one.
+	d.Trial = !strings.Contains(byStep["validate"].result(), ", mode live")
 	d.AsOf = latest
 	switch r.Status.Phase {
 	case "Succeeded":
@@ -191,7 +190,7 @@ func readDelivery(r argoRun) (key string, d workDelivery, ok bool) {
 				st = "skipped"
 			}
 			if st == "failed" && d.Detail == "" {
-				d.Detail = cleanLabel(n.result(), 200)
+				d.Detail = cleanLabel(strings.TrimPrefix(n.result(), "no: "), 200)
 			}
 		}
 		busy = busy || st == "running"

@@ -61,8 +61,12 @@ func TestReadDeliveries(t *testing.T) {
 	}
 	failed := oneDelivery(t, argoRunJSON(t1, "Failed", "", validated, tNode{"Retry", "checks", "Failed", "no: Build & test failed\u202e"},
 		tNode{"Skipped", "preview", "Omitted", ""}))
-	if failed.State != "failed" || failed.Detail != "no: Build & test failed" || !strings.HasPrefix(stepsOf(failed), "checks=failed image=pending preview=skipped") {
+	if failed.State != "failed" || failed.Detail != "Build & test failed" || !failed.Trial || !strings.HasPrefix(stepsOf(failed), "checks=failed image=pending preview=skipped") {
 		t.Fatalf("failed: %+v", failed)
+	}
+	live := tNode{"Retry", "validate", "Succeeded", "o/r#7 at 1f06899130bc, gate click, lane tag, mode live"}
+	if d := oneDelivery(t, argoRunJSON(t1, "Running", "", live)); d.Trial || d.State != "running" {
+		t.Fatalf("a live run: %+v", d)
 	}
 	stopped := oneDelivery(t, argoRunJSON(t1, "Failed", "Stop", validated, tNode{"Suspend", "gate", "Failed", ""}))
 	if stopped.State != "stopped" || !strings.Contains(stepsOf(stopped), "gate=skipped") {

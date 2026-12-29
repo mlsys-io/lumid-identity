@@ -1,0 +1,14 @@
+{
+  "check": {
+    "vet": {
+      "run": "curl -sSfL https://go.dev/dl/go1.25.0.linux-amd64.tar.gz | tar xz -C /tmp && export PATH=/tmp/go/bin:$PATH && test -z \"$(gofmt -l .)\" && go mod verify && go vet ./...",
+      "size": "c4m8"
+    },
+    "tests": {
+      "docker": true,
+      "size": "c4m8",
+      "minutes": 40,
+      "run": "export DEBIAN_FRONTEND=noninteractive && apt-get update -qq && apt-get install -y -qq --no-install-recommends mysql-server-8.0 gcc libc6-dev >/dev/null && mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld && (pgrep -x mysqld || mysqld --user=mysql --daemonize) && mysqladmin --wait=30 ping && mysql -e \"ALTER USER root@localhost IDENTIFIED WITH caching_sha2_password BY 'ci'; CREATE DATABASE lumid_identity\" && curl -sSfL https://go.dev/dl/go1.25.0.linux-amd64.tar.gz | tar xz -C /tmp && export PATH=/tmp/go/bin:$PATH && TEST_MYSQL_DSN='root:ci@tcp(127.0.0.1:3306)/lumid_identity?parseTime=true&charset=utf8mb4' go test -race -timeout 30m ./..."
+    }
+  }
+}

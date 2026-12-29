@@ -180,3 +180,16 @@ func TestSyncInstallPayloadTagForNonOwners(t *testing.T) {
 		t.Fatalf("owner payload = %v", p)
 	}
 }
+
+func TestFilterRunsByApp(t *testing.T) {
+	rows := []RunRow{{RunID: "a", App: "x"}, {RunID: "b", App: "y"}, {RunID: "c"}}
+	if got := filterRunsByApp(rows, "x"); len(got) != 1 || got[0].RunID != "a" {
+		t.Fatalf("app x: %+v", got)
+	}
+	if got := filterRunsByApp(rows, "none"); len(got) != 0 {
+		t.Fatalf("an unknown app must give no rows: %+v", got)
+	}
+	if len(filterRunsByApp(rows, "")) != 3 {
+		t.Fatal("no filter must keep every row")
+	}
+}

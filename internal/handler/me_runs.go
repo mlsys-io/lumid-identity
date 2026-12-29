@@ -57,7 +57,7 @@ type RunRow struct {
 	Client string         `json:"client,omitempty"`
 }
 
-// MeRuns — GET /me/runs[?state=&workflow=&since=&until=&limit=&cursor=&before=]
+// MeRuns — GET /me/runs[?state=&app=&workflow=&since=&until=&limit=&cursor=&before=]
 //
 // Pagination (see me_runs_page.go): rows are ordered newest first by
 // (started_at DESC, run_id DESC). `next_cursor` is an opaque KEYSET token for
@@ -87,6 +87,7 @@ func MeRuns(c *gin.Context) {
 	c.Header("Server-Timing", col.serverTiming())
 
 	filtered := filterRuns(col.rows, stateFilter, workflowFilter)
+	filtered = filterRunsByApp(filtered, strings.TrimSpace(c.Query("app")))
 	filtered = filterRunsByGitRef(filtered, strings.TrimSpace(c.Query("git_ref")))
 	sortRunsNewestFirst(filtered)
 

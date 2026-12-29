@@ -80,6 +80,20 @@ func detailProvenance(d map[string]any, summary any) {
 	}
 }
 
+// filterRunsByApp keeps the rows of one app; "" keeps all.
+func filterRunsByApp(rows []RunRow, app string) []RunRow {
+	if app == "" {
+		return rows
+	}
+	out := make([]RunRow, 0, len(rows))
+	for _, r := range rows {
+		if r.App == app {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // filterRunsByGitRef keeps rows whose git.ref equals ref (draft runs:
 // ?git_ref=cc/topic). An empty ref keeps everything; rows without git data
 // never match a non-empty ref.

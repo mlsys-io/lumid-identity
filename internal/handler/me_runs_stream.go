@@ -11,7 +11,8 @@
 //          "run":{...RunRow}}\n\n
 //
 // Also on this stream: "app_git" (xpio_stream.go) and the frames of the
-// per-user bus (me_stream_bus.go), e.g. {"type":"guide",app,guide,step,done}.
+// per-user bus (me_stream_bus.go), e.g. {"type":"guide",app,guide,step,done},
+// "terminal", "terminal_request" and "work" (me_terminals.go).
 //
 // Closes cleanly on client disconnect.
 
@@ -32,6 +33,14 @@ func MeRunsStream(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
 	}
+
+	// Terminals check for requests often while a stream is open (me_terminals.go).
+	presenceDone := make(chan struct{})
+	go func() {
+		defer close(presenceDone)
+		keepStreamPresence(c.Request.Context(), userID)
+	}()
+	defer func() { <-presenceDone }() // returns as soon as the request ends
 
 	// SSE headers.
 	c.Writer.Header().Set("Content-Type", "text/event-stream")

@@ -411,11 +411,14 @@ func MeAppNew(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "the title is at most 120 characters and the summary 500")
 		return
 	}
+	if id, builtin := fromTemplate["template"].(string); builtin && summary == "" {
+		summary = builtinSummary[id]
+	}
 	payload := map[string]any{
 		"as": name, "name": name, "title": title, "summary": summary,
 		"kind": "autoresearch", "template": "default",
 	}
-	// From a published template: template becomes {app, owner, id} (instead of
+	// From a built-in template: template becomes its id. From a published one: it becomes {app, owner, id} (instead of
 	// the starter's name) and fields carries the form's values.
 	for k, v := range fromTemplate {
 		payload[k] = v

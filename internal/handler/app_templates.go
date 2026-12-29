@@ -289,6 +289,37 @@ func specTemplatesError(doc map[string]any) error {
 	return err
 }
 
+// ── Templates that ship with LumidOS ─────────────────────────────────────
+
+// builtinTemplateApp stands where a published app's name stands. No app can
+// take it: a published template always has an owner, a built-in one never.
+const builtinTemplateApp = "lumid"
+
+// builtinTemplates are starters of LumidOS itself (sdk/apps/templates/
+// autoresearch/<id>), so there is no published app to read them from. The
+// scheduler makes them by id. private_repo asks New app to publish the new app
+// privately at once: a Workspace is written through its git repository.
+var builtinTemplates = []publishedTemplate{{
+	App: builtinTemplateApp,
+	appTemplate: appTemplate{
+		ID:     "workspace",
+		Fields: []templateField{{Name: "title", Default: "Workspace"}},
+		Declared: map[string]any{
+			"id":    "workspace",
+			"title": "Workspace",
+			"about": "Keep track of your Claude Code sessions. Each one is a node with its goal, notes and pull requests, " +
+				"and a button opens it in your terminal. Needs the Lumid plugin for Claude Code.",
+			"fields":       []any{map[string]any{"name": "title", "label": "Name", "default": "Workspace"}},
+			"private_repo": true,
+		},
+	},
+}}
+
+// builtinSummary is a new app's summary when the person wrote none.
+var builtinSummary = map[string]string{
+	"workspace": "Your Claude Code sessions as a research graph.",
+}
+
 // ── The listing ──────────────────────────────────────────────────────────
 
 // publishedTemplate is a listed template: its declared entry plus where it
@@ -361,7 +392,10 @@ func MeAppTemplates(c *gin.Context) {
 		return
 	}
 	list, status := publishedTemplates()
-	out := make([]gin.H, 0, len(list))
+	out := make([]gin.H, 0, len(builtinTemplates)+len(list))
+	for _, t := range builtinTemplates {
+		out = append(out, t.listing())
+	}
 	for _, t := range list {
 		out = append(out, t.listing())
 	}
@@ -370,6 +404,13 @@ func MeAppTemplates(c *gin.Context) {
 
 // findTemplate: the listed template app/id (owner, when given, must match).
 func findTemplate(app, id, owner string) (publishedTemplate, bool) {
+	if app == builtinTemplateApp && owner == "" {
+		for _, t := range builtinTemplates {
+			if t.ID == id {
+				return t, true
+			}
+		}
+	}
 	list, _ := publishedTemplates()
 	for _, t := range list {
 		if t.App == app && t.ID == id && (owner == "" || owner == t.Owner) {
@@ -452,6 +493,10 @@ func templateIntentFields(b newAppTemplateBody) (map[string]any, int, string) {
 		if _, set := fields[f.Name]; !set && f.Default != nil {
 			fields[f.Name] = f.Default
 		}
+	}
+	if t.App == builtinTemplateApp && t.Owner == "" {
+		// By its id; the title and summary travel as they do for an empty app.
+		return map[string]any{"template": t.ID}, 0, ""
 	}
 	return map[string]any{"template": map[string]any{"app": t.App, "owner": t.Owner, "id": t.ID},
 		"fields": fields}, 0, ""

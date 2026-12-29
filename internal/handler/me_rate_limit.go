@@ -19,12 +19,14 @@ package handler
 //   - Counter overflow → 429 with Retry-After: <seconds_to_reset>.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -88,7 +90,12 @@ func callerKey(c *gin.Context) string {
 // MeRateLimit returns a Gin middleware enforcing per-caller limits on
 // the /me/* surface. Apply to the `me := v1.Group("/me", …)` block.
 func MeRateLimit() gin.HandlerFunc {
-	limit := rateLimitN()
+	return meRateLimitWith("rl:me:", rateLimitN(), 0)
+}
+
+// meRateLimitWith is MeRateLimit with its own bucket prefix and limit, and a
+// bound on the wait for Redis (0 = none beyond the client's own).
+func meRateLimitWith(prefix string, limit int, wait time.Duration) gin.HandlerFunc {
 	windowS := defaultRateWindowS
 	return func(c *gin.Context) {
 		if common.Redis == nil {
@@ -99,8 +106,13 @@ func MeRateLimit() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		key := "rl:me:" + callerKey(c)
+		key := prefix + callerKey(c)
 		ctx := c.Request.Context()
+		if wait > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, wait)
+			defer cancel()
+		}
 		// INCR + guarantee a TTL, atomically. The old shape only set EXPIRE when
 		// n==1; if that EXPIRE was ever lost (Redis hiccup, or a window-start
 		// that never came), the key lived FOREVER — accumulating past the limit

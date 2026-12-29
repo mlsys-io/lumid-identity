@@ -243,6 +243,10 @@ func Register(r *gin.Engine) {
 			admin.PATCH("/storage-quota", AdminStorageQuotaPatch)
 		}
 
+		// /me/terminals and /me/apps/:app/work (me_terminals.go): beside the group
+		// below, because they bring their own rate limit and bound every Redis wait.
+		registerTerminalRoutes(v1)
+
 		// User-scoped write surface for the new web-first UI (xp.io/go/*
 		// during P0 — landing at /app/* later). All routes here are
 		// gated by currentUserID() (session JWT or PAT). CORS is open

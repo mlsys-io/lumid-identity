@@ -144,6 +144,10 @@ type resolvedRef struct {
 	// Chat refs only: whether branch cc/<thread> exists on xp.io yet (set when
 	// the source can tell; absent otherwise).
 	Pushed *bool `json:"pushed,omitempty"`
+	// Experiment refs with working notes only (owner only): where the newest
+	// Claude Code session of that work ran (me_refs_notes.go).
+	Machine    string `json:"machine,omitempty"`
+	ProjectDir string `json:"project_dir,omitempty"`
 }
 
 // branchPusher is an optional refSource capability.
@@ -300,6 +304,16 @@ func resolveRefWith(src refSource, userSub string, p parsedRef) (*resolvedRef, e
 	case "experiment":
 		out.Path = "experiments/" + p.Experiment + ".yaml"
 		out.StudioURL = studioBase + "/library/experiments?app=" + app + "&id=" + p.Experiment
+		if nr, ok := src.(notesReader); ok && out.IsOwner {
+			if n, ok := nr.ExperimentNotes(slug, p.Experiment); ok {
+				out.Checkout = refCheckout{"branch", notesBranch(p.Experiment)}
+				out.Path = notesPath(p.Experiment)
+				if n.SessionID != "" {
+					out.SessionID = &n.SessionID
+				}
+				out.Machine, out.ProjectDir = n.Machine, n.ProjectDir
+			}
+		}
 	case "version":
 		out.Path = "experiments/" + p.Experiment + ".yaml"
 		out.StudioURL = studioBase + "/library/experiments?app=" + app + "&id=" + p.Experiment
@@ -589,18 +603,22 @@ func MeRefsResolve(c *gin.Context) {
 		return
 	}
 	res, err := resolveRefWith(liveRefSource{}, userSub, p)
-	var ni refNotInstalledError
-	if errors.As(err, &ni) {
-		fail(c, http.StatusNotFound, 1406, notInstalledWords(ni.app, appPublished(ni.app)))
-		return
-	}
-	if errors.Is(err, errRefNoRepo) {
-		fail(c, http.StatusNotFound, 1405, "This app isn't on xp.io yet: it only exists in Studio. Publish it once from the app's menu to create its git repository, then open this again.")
-		return
-	}
 	if err != nil {
-		fail(c, http.StatusNotFound, 1404, "ref not found (or not published)")
+		failRefResolve(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, res)
+}
+
+// failRefResolve answers a resolveRefWith error in words.
+func failRefResolve(c *gin.Context, err error) {
+	var ni refNotInstalledError
+	switch {
+	case errors.As(err, &ni):
+		fail(c, http.StatusNotFound, 1406, notInstalledWords(ni.app, appPublished(ni.app)))
+	case errors.Is(err, errRefNoRepo):
+		fail(c, http.StatusNotFound, 1405, "This app isn't on xp.io yet: it only exists in Studio. Publish it once from the app's menu to create its git repository, then open this again.")
+	default:
+		fail(c, http.StatusNotFound, 1404, "ref not found (or not published)")
+	}
 }

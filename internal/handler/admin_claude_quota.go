@@ -2174,9 +2174,9 @@ func InternalClaudeTokenLease(c *gin.Context) {
 //
 // GET /api/v1/admin/claude-user-usage  (RequireAdmin)
 // claudeUserUsageCache: the table is computed at most once per claudeUserUsageTTL and shared by every viewer. The
-// bulk query scans a week of usage_events (~340k rows, 6-11 s on the data node, 2026-11-29) and the DB connection's
-// readTimeout is 10 s, so an uncached call per viewer every 2 min turned into intermittent 500s — and /code then
-// silently showed no per-user table at all. A failed refresh serves the last good table (marked stale) instead.
+// first compute after a start reads a week of usage_events (864k rows on 2026-12-31), one day per query so none comes
+// near the DB connection's 10 s readTimeout; later ones reuse the finished days (admin_claude_usage_slices.go).
+// A failed refresh serves the last good table (marked stale) instead.
 var (
 	claudeUserUsageMu     sync.Mutex
 	claudeUserUsageData   gin.H
@@ -2242,171 +2242,17 @@ func withCacheAge(d gin.H, at time.Time, stale bool) gin.H {
 // claudeUserUsageCompute builds the per-user pool table (the expensive part).
 func claudeUserUsageCompute() (gin.H, error) {
 	now := time.Now().UTC()
-	far := now.AddDate(100, 0, 0)
 
-	// One row per user who has ever committed a claude_proxy charge — a
-	// claude_pool_windows row only exists once ClaudePoolCommit has run,
-	// which only happens right after a usage_events row for that user was
-	// created, so the INNER JOIN below never drops a real user.
-	//
-	// five_eff/seven_eff are each either the LIVE anchor (still within its
-	// window) or the far-future sentinel — mirrors ClaudePoolUsage's
-	// per-user logic, just computed once for the whole table instead of a
-	// query per user. Model inclusion is left broader than poolCapApplies
-	// deliberately (this admin table intentionally surfaces ALL claude_proxy
-	// spend per user, not just what counts against the pool cap).
-	rows := []struct {
-		UserSub       string
-		Email         string
-		Role          string
-		FiveTokens    int
-		SevenTokens   int
-		ClaudeFive    int
-		ClaudeSeven   int
-		OpusFive      int
-		OpusSeven     int
-		RawInput      int
-		RawOutput     int
-		RawCacheRead  int
-		RawCacheWrite int
-		CostCents     int
-		Reqs          int
-		// True rolling windows, anchor-independent. See the query comment.
-		Trailing4hRaw       int
-		Trailing7dRaw       int
-		Trailing4hWeighted  int
-		Trailing7dWeighted  int
-		Trailing7dReqs      int
-		Trailing4hClaudeRaw int
-		Trailing7dClaudeRaw int
-		LastTs              time.Time
-	}{}
-	// Model-weighted, using the SAME shared expression the gate uses. If this
-	// table and ClaudePoolUsage disagreed about how much someone has drawn, the
-	// dashboard would show a user comfortably inside their cap while the proxy
-	// 429s them — the same class of bug as the 5h/4h window skew.
-	// Trailing bounds for the anchor-independent totals.
-	trail4h := now.Add(-common.ClaudePoolShortWindow())
-	trail7d := now.Add(-7 * 24 * time.Hour)
-
-	wsql := common.ClaudeWeightedTokensSQL("ue.")
-	// Claude-only weighted draw: the same expression gated to claude-* models.
-	// The 4h/7d bars reflect POOLED CLAUDE ONLY (the gate's enforcePoolQuota
-	// exempts deepseek/on-prem from the cap), so the dashboard must not show
-	// OpenRouter/on-prem drawing against the Claude budget.
-	claudeOnly := `CASE WHEN ue.model LIKE 'claude-%' THEN 1 ELSE 0 END`
-	err := common.DB.Raw(fmt.Sprintf(`
-		SELECT /*+ MAX_EXECUTION_TIME(9500) */ ue.user_sub                             AS user_sub,
-		       COALESCE(u.email, ue.user_sub)                                           AS email,
-		       COALESCE(u.role, '')                                                     AS role,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.five_eff  THEN %[1]s ELSE 0 END), 0) AS five_tokens,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff THEN %[1]s ELSE 0 END), 0) AS seven_tokens,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.five_eff  THEN %[1]s * %[2]s ELSE 0 END), 0) AS claude_five,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff THEN %[1]s * %[2]s ELSE 0 END), 0) AS claude_seven,
-		       -- Opus-only, same windows/weighting as the per-admin Opus cap
-		       -- (common.ClaudePoolUsage / ClaudeOpusLimitsForRole).
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.five_eff  AND ue.model LIKE 'claude-opus%%' THEN %[1]s ELSE 0 END), 0) AS opus_five,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff AND ue.model LIKE 'claude-opus%%' THEN %[1]s ELSE 0 END), 0) AS opus_seven,
-		       -- RAW totals alongside the weighted ones, so the quota number can be
-		       -- reconciled against Anthropic's own record instead of taken on trust.
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff THEN ue.input_tokens ELSE 0 END), 0)         AS raw_input,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff THEN ue.output_tokens ELSE 0 END), 0)        AS raw_output,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff THEN ue.cache_read_tokens ELSE 0 END), 0)    AS raw_cache_read,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff THEN ue.cache_creation_tokens ELSE 0 END), 0) AS raw_cache_write,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff THEN ue.cost_cents ELSE 0 END), 0)                      AS cost_cents,
-		       COALESCE(SUM(CASE WHEN ue.ts >= w.seven_eff THEN 1 ELSE 0 END), 0)                                  AS reqs,
-		       -- TRAILING totals: a true rolling 4h / 7d, independent of the anchor.
-		       --
-		       -- Everything above is WINDOW-scoped, which is right for the cap and
-		       -- wrong for the question "how much has this person used". The window
-		       -- opens on first charge and rolls only once fully elapsed, so a
-		       -- continuously-active user's "7d" figure can cover as little as an
-		       -- hour: measured 2026-08-24, admin@lum.id's 7d anchor was 18h old and
-		       -- the column read 1.8B tokens against 6.6B actually used in seven
-		       -- days -- understated 3.7x. Worse, an EXPIRED window contributes
-		       -- nothing at all, so two users who had burned ~1.7B tokens between
-		       -- them rendered as 0/0, i.e. indistinguishable from idle.
-		       COALESCE(SUM(CASE WHEN ue.ts >= ? THEN ue.input_tokens + ue.output_tokens
-		                        + ue.cache_read_tokens + ue.cache_creation_tokens ELSE 0 END), 0) AS trailing4h_raw,
-		       COALESCE(SUM(CASE WHEN ue.ts >= ? THEN ue.input_tokens + ue.output_tokens
-		                        + ue.cache_read_tokens + ue.cache_creation_tokens ELSE 0 END), 0) AS trailing7d_raw,
-		       COALESCE(SUM(CASE WHEN ue.ts >= ? THEN %[1]s ELSE 0 END), 0) AS trailing4h_weighted,
-		       COALESCE(SUM(CASE WHEN ue.ts >= ? THEN %[1]s ELSE 0 END), 0) AS trailing7d_weighted,
-		       COALESCE(SUM(CASE WHEN ue.ts >= ? THEN 1 ELSE 0 END), 0)     AS trailing7d_reqs,
-		       -- POOL-ONLY trailing totals. This table is "per-user POOL usage", and
-		       -- the pool is the Anthropic accounts: enforcePoolQuota exempts
-		       -- deepseek/on-prem, so counting it here overstates what the shared
-		       -- resource actually bore. Measured 2026-08-24, suzhengy's headline
-		       -- was 26%% non-pool traffic (1.7B of 6.5B tokens).
-		       COALESCE(SUM(CASE WHEN ue.ts >= ? AND ue.model LIKE 'claude-%%'
-		                    THEN ue.input_tokens + ue.output_tokens
-		                       + ue.cache_read_tokens + ue.cache_creation_tokens ELSE 0 END), 0) AS trailing4h_claude_raw,
-		       COALESCE(SUM(CASE WHEN ue.ts >= ? AND ue.model LIKE 'claude-%%'
-		                    THEN ue.input_tokens + ue.output_tokens
-		                       + ue.cache_read_tokens + ue.cache_creation_tokens ELSE 0 END), 0) AS trailing7d_claude_raw,
-		       MAX(ue.ts)                                                               AS last_ts
-		FROM   usage_events ue
-		JOIN  (SELECT user_sub,
-		              CASE WHEN five_hour_anchor + INTERVAL ? SECOND > ? THEN five_hour_anchor ELSE ? END AS five_eff,
-		              CASE WHEN seven_day_anchor + INTERVAL 7 DAY > ? THEN seven_day_anchor ELSE ? END AS seven_eff
-		       FROM   claude_pool_windows) w ON w.user_sub = ue.user_sub
-		LEFT JOIN users u ON u.id = ue.user_sub
-		-- LEAST must include the trailing bound too: the anchor can be far more
-		-- recent than 7 days ago, and without this the trailing sums above would
-		-- silently see only the rows the WINDOW already admitted -- reproducing
-		-- the very understatement they exist to correct.
-		WHERE  ue.kind = 'claude_proxy' AND ue.ts >= LEAST(w.five_eff, w.seven_eff, ?)
-		GROUP  BY ue.user_sub, u.email`, wsql, claudeOnly),
-		// ORDER IS BY POSITION IN THE SQL TEXT, not by logical grouping. The five
-		// trailing placeholders sit in the SELECT list, which precedes the JOIN
-		// subquery, so they bind FIRST. Appending them after the window args (the
-		// obvious-looking thing) silently shifts every parameter by five and the
-		// query still runs — it just returns wrong numbers. Caught by
-		// TestAdminClaudeUserUsage_FixedWindowJoin, which saw an expired window
-		// report 599 tokens instead of 0.
-		trail4h, trail7d, trail4h, trail7d, trail7d, // SELECT: trailing sums (raw 4h/7d, weighted 4h/7d, reqs)
-		trail4h, trail7d, // SELECT: pool-only trailing sums
-		int(common.ClaudePoolShortWindow().Seconds()), now, far, now, far, // JOIN: window anchors
-		trail7d). // WHERE: widened lower bound
-		Scan(&rows).Error
+	// Anchor rows: a small table (at most one row per user who has ever used the pool).
+	var anchorRows []models.ClaudePoolWindow
+	if err := common.DB.Find(&anchorRows).Error; err != nil {
+		return nil, fmt.Errorf("query windows: %w", err)
+	}
+	// Every total below, per user and per model, comes from these slices.
+	slices, err := claudeUsageSlices(now, anchorRows)
 	if err != nil {
 		return nil, fmt.Errorf("query usage: %w", err)
 	}
-
-	// Per-model breakdown, anchor-bounded to the 7d window (same seven_eff
-	// shape as above, recomputed inline since this is a separate query).
-	modelRows := []struct {
-		UserSub        string
-		Model          string
-		Tokens         int
-		WeightedTokens int
-		CostCents      int
-	}{}
-	common.DB.Raw(fmt.Sprintf(`
-		SELECT /*+ MAX_EXECUTION_TIME(9500) */ ue.user_sub        AS user_sub,
-		       COALESCE(ue.model, '')                             AS model,
-		       -- RAW tokens, on the SAME basis for every model.
-		       --
-		       -- This used to be input+output only, which silently put Claude and
-		       -- non-Claude rows on DIFFERENT footings in the same table: a Claude
-		       -- Code turn is 90-95%% cache-read (see the proxy's meteredInput), so
-		       -- omitting the cache columns showed Claude at a twentieth of its real
-		       -- volume, while deepseek/kimi -- which do no prompt caching and carry
-		       -- their whole prompt in input_tokens -- showed at ~100%%. Ranking one
-		       -- against the other was therefore meaningless.
-		       COALESCE(SUM(ue.input_tokens + ue.output_tokens
-		                    + ue.cache_read_tokens + ue.cache_creation_tokens), 0) AS tokens,
-		       -- Weighted quota units, the same expression the gate and the
-		       -- top-level columns use, so per-model rows sum to the user total.
-		       COALESCE(SUM(%[1]s), 0)                AS weighted_tokens,
-		       COALESCE(SUM(ue.cost_cents), 0)                    AS cost_cents
-		FROM   usage_events ue
-		JOIN  (SELECT user_sub,
-		              CASE WHEN seven_day_anchor + INTERVAL 7 DAY > ? THEN seven_day_anchor ELSE ? END AS seven_eff
-		       FROM   claude_pool_windows) w ON w.user_sub = ue.user_sub
-		WHERE  ue.kind = 'claude_proxy' AND ue.ts >= w.seven_eff
-		GROUP  BY ue.user_sub, ue.model`, wsql),
-		now, far).Scan(&modelRows)
 
 	// Also find users who hold a claude:proxy (or wildcard) PAT used recently
 	// — they show even if chargeUser failed (0/0 token rows).
@@ -2432,13 +2278,6 @@ func claudeUserUsageCompute() (gin.H, error) {
 		now.Add(-7*24*time.Hour)).Scan(&patHolders)
 
 	cap5, cap7 := common.ClaudePoolLimits()
-
-	// Anchor rows, for the reset instants — a trivial small-table read
-	// (claude_pool_windows has at most one row per user who's ever used the
-	// pool, PK-indexed) plus a Go-side ClaudeWindowLive per row, replacing
-	// the old oldest-event query entirely.
-	var anchorRows []models.ClaudePoolWindow
-	common.DB.Find(&anchorRows)
 
 	type modelUsage struct {
 		// Tokens is RAW tokens (input+output+cache), identical in meaning for
@@ -2531,33 +2370,99 @@ func claudeUserUsageCompute() (gin.H, error) {
 		PrimaryPool string   `json:"primary_pool,omitempty"`
 	}
 	byUser := map[string]*userUsage{}
-	for _, r := range rows {
+	spelling := map[string]string{} // MySQL groups a model's spellings together, but only within one query
+	for _, r := range slices {
 		u, ok := byUser[r.UserSub]
 		if !ok {
-			u = &userUsage{Email: r.Email, Role: r.Role, Models: map[string]modelUsage{}, Providers: map[string]modelUsage{}}
+			u = &userUsage{Email: r.UserSub, Models: map[string]modelUsage{}, Providers: map[string]modelUsage{}}
 			byUser[r.UserSub] = u
 		}
-		u.FiveHour = r.FiveTokens
-		u.SevenDay = r.SevenTokens
-		u.ClaudeFive = r.ClaudeFive
-		u.ClaudeSeven = r.ClaudeSeven
-		u.OpusFive, u.OpusSeven = r.OpusFive, r.OpusSeven
-		u.OpusFiveLimit, u.OpusSevenLimit = common.ClaudeOpusLimitsForRole(r.Role)
+		raw, weighted := r.raw(), r.weighted()
+		// Pool-only: the gate exempts deepseek and on-prem models, so they must
+		// not show as drawing on the Claude budget.
+		model := strings.ToLower(r.Model)
+		if _, seen := spelling[model]; !seen {
+			spelling[model] = r.Model
+		}
+		name := spelling[model]
+		claude, opus := strings.HasPrefix(model, "claude-"), strings.HasPrefix(model, "claude-opus")
+		if r.InFive {
+			u.FiveHour += weighted
+			if claude {
+				u.ClaudeFive += weighted
+			}
+			if opus {
+				u.OpusFive += weighted
+			}
+		}
+		if r.InSeven {
+			u.SevenDay += weighted
+			if claude {
+				u.ClaudeSeven += weighted
+			}
+			if opus {
+				u.OpusSeven += weighted
+			}
+			u.RawInput += r.InputTokens
+			u.RawOutput += r.OutputTokens
+			u.RawCacheRead += r.CacheRead
+			u.RawCacheWrite += r.CacheWrite
+			u.RawTotal += raw
+			u.CostCents7d += r.CostCents
+			u.Requests += r.Reqs
+			// RAW tokens on the SAME basis for every model, cache included: a
+			// Claude Code turn is 90-95% cache reads, so input+output alone
+			// showed Claude at a twentieth of its volume next to deepseek.
+			add := func(m modelUsage) modelUsage {
+				m.Tokens += raw
+				m.WeightedTokens += weighted
+				m.CostCents += r.CostCents
+				return m
+			}
+			u.Models[name] = add(u.Models[name])
+			prov := string(common.ClassifyProvider(r.Model))
+			u.Providers[prov] = add(u.Providers[prov])
+		}
+		// TRAILING totals: a true rolling 4h / 7d, independent of the anchor. The
+		// window opens on first charge, so a busy user's "7d" can cover an hour
+		// and an expired window reads 0 (2026-08-24: understated 3.7x).
+		if r.InTrail4h {
+			u.Trailing4hTokens += raw
+			u.Trailing4hWeighted += weighted
+			if claude {
+				u.Trailing4hClaudeTokens += raw
+			}
+		}
+		u.Trailing7dTokens += raw
+		u.Trailing7dWeighted += weighted
+		u.Trailing7dReqs += r.Reqs
+		if claude {
+			u.Trailing7dClaudeTokens += raw
+		}
+		if r.LastTs.After(u.LastTs) {
+			u.LastTs = r.LastTs
+		}
+	}
+	// Who they are, and their Opus cap.
+	usageSubs := make([]string, 0, len(byUser))
+	for sub := range byUser {
+		usageSubs = append(usageSubs, sub)
+	}
+	if len(usageSubs) > 0 {
+		var people []models.User
+		if err := common.DB.Select("id", "email", "role").Where("id IN ?", usageSubs).Find(&people).Error; err != nil {
+			return nil, fmt.Errorf("query users: %w", err)
+		}
+		for _, p := range people {
+			if u, ok := byUser[p.ID]; ok {
+				u.Email, u.Role = p.Email, p.Role
+			}
+		}
+	}
+	for _, u := range byUser {
+		u.OpusFiveLimit, u.OpusSevenLimit = common.ClaudeOpusLimitsForRole(u.Role)
 		u.OpusExhausted = (u.OpusSevenLimit > 0 && u.OpusSeven >= u.OpusSevenLimit) ||
 			(u.OpusFiveLimit > 0 && u.OpusFive >= u.OpusFiveLimit)
-		u.RawInput, u.RawOutput = r.RawInput, r.RawOutput
-		u.RawCacheRead, u.RawCacheWrite = r.RawCacheRead, r.RawCacheWrite
-		u.RawTotal = r.RawInput + r.RawOutput + r.RawCacheRead + r.RawCacheWrite
-		u.Trailing4hTokens = r.Trailing4hRaw
-		u.Trailing7dTokens = r.Trailing7dRaw
-		u.Trailing4hWeighted = r.Trailing4hWeighted
-		u.Trailing7dWeighted = r.Trailing7dWeighted
-		u.Trailing7dReqs = r.Trailing7dReqs
-		u.Trailing4hClaudeTokens = r.Trailing4hClaudeRaw
-		u.Trailing7dClaudeTokens = r.Trailing7dClaudeRaw
-		u.CostCents7d = r.CostCents
-		u.Requests = r.Reqs
-		u.LastTs = r.LastTs
 	}
 	// Attach per-user reset times from the anchor table.
 	for _, win := range anchorRows {
@@ -2583,24 +2488,6 @@ func claudeUserUsageCompute() (gin.H, error) {
 			u.SevenDayReset = resetAt.UTC().Format(time.RFC3339)
 			u.SevenWindowAgeSec = int(now.Sub(win.SevenDayAnchor).Seconds())
 		}
-	}
-	// Attach per-model breakdown + aggregate into provider subtotals.
-	for _, mr := range modelRows {
-		u, ok := byUser[mr.UserSub]
-		if !ok {
-			continue
-		}
-		m := u.Models[mr.Model]
-		m.Tokens += mr.Tokens
-		m.WeightedTokens += mr.WeightedTokens
-		m.CostCents += mr.CostCents
-		u.Models[mr.Model] = m
-		// Provider grouping — same classification the chips use.
-		p := u.Providers[string(common.ClassifyProvider(mr.Model))]
-		p.Tokens += mr.Tokens
-		p.WeightedTokens += mr.WeightedTokens
-		p.CostCents += mr.CostCents
-		u.Providers[string(common.ClassifyProvider(mr.Model))] = p
 	}
 	// Merge PAT holders who haven't charged tokens yet.
 	for _, ph := range patHolders {

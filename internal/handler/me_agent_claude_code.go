@@ -1077,6 +1077,11 @@ func (t *claudeTranslator) handleResult(event map[string]any) bool {
 	// non-zero exit — so the CLI's OWN failure subtypes fell through and
 	// the turn silently reported success.
 	msg, _ := event["result"].(string)
+	// Why a turn ended badly was never recorded: error_during_execution carries its reason in `errors` (and
+	// `terminal_reason`), which the person-facing words below do not use, so "stopped after 50 steps" could not be
+	// told apart from a context overflow, a timeout or an API failure (2026-12-17). Log it, truncated; not shown.
+	log.Printf("claude turn ended: user=%s subtype=%s is_error=%v num_turns=%v tool_calls=%d terminal_reason=%v errors=%s result=%s",
+		t.userID, subtype, isErr, event["num_turns"], len(t.toolNameByID), event["terminal_reason"], clipForLog(event["errors"], 300), clipForLog(msg, 200))
 	switch subtype {
 	case "error_max_turns":
 		if msg == "" {
@@ -1246,4 +1251,29 @@ func MeAgentAdminTenant(c *gin.Context) {
 	c.Header("Content-Type", resp.Header.Get("Content-Type"))
 	c.Status(resp.StatusCode)
 	io.Copy(c.Writer, resp.Body)
+}
+
+// clipForLog renders v for a log line on one line, at most n runes.
+func clipForLog(v any, n int) string {
+	var s string
+	switch x := v.(type) {
+	case nil:
+		return "-"
+	case string:
+		s = x
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return "?"
+		}
+		s = string(b)
+	}
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > n {
+		s = string(r[:n]) + "…"
+	}
+	if s == "" {
+		return "-"
+	}
+	return s
 }

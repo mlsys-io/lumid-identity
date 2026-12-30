@@ -17,13 +17,20 @@ type fakeS3 struct {
 	objects map[string][]byte
 	deletes []string
 	corrupt bool // GET returns altered bytes (verification-failure tests)
+	flaky   int  // the first this many tries of every call answer 503
+	tried   map[string]int
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
-	f := &fakeS3{objects: map[string][]byte{}}
+	f := &fakeS3{objects: map[string][]byte{}, tried: map[string]int{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if call := r.Method + " " + r.URL.Path; f.tried[call] < f.flaky {
+			f.tried[call]++
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		switch r.Method {
 		case http.MethodGet:
 			b, ok := f.objects[r.URL.Path]

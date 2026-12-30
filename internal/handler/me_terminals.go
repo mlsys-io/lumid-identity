@@ -648,5 +648,9 @@ func MeAppWork(c *gin.Context) {
 		failTerminalStore(c)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"work": work})
+	var runs map[string]workDelivery
+	if hasWorkPR(work) && userIsAdmin(sub) {
+		runs = deliveryRuns()
+	}
+	c.JSON(http.StatusOK, gin.H{"work": workViews(work, runs)})
 }

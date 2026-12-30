@@ -170,7 +170,7 @@ func InternalClaudePoolHealth(c *gin.Context) {
 			if row.RefreshTokenEncrypted != "" {
 				refreshable++
 				var snap models.ClaudeQuotaSnapshot
-				if common.DB.Where("email = ?", row.Email).Order("ts DESC").First(&snap).Error == nil &&
+				if common.DB.Where("email = ?", row.Email).Order("ts DESC, id DESC").Take(&snap).Error == nil &&
 					snapshotIsExhausted(&snap, now) {
 					exhausted++
 				}

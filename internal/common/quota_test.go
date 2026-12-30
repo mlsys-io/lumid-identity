@@ -96,6 +96,44 @@ func TestQuota_CyclesDaily(t *testing.T) {
 	}
 }
 
+// A hand-started run (RecordOnly) is counted even over the cycle cap, while the
+// verdict still says over; a dry run and a claude_proxy RecordOnly never write.
+func TestQuota_RecordOnlyCountsPastTheCap(t *testing.T) {
+	t.Setenv("LUMID_QUOTA_CYCLES_DAILY", "2")
+	db := connectTestDB(t)
+	sub := fmt.Sprintf("qt-recordonly-%d", time.Now().UnixNano())
+	t.Cleanup(func() { cleanupSub(t, db, sub) })
+	count := func() int64 {
+		var n int64
+		db.Model(&models.UsageEvent{}).Where("user_sub = ?", sub).Count(&n)
+		return n
+	}
+	for i := 1; i <= 3; i++ {
+		res, err := CheckAndCharge(db, ChargeReq{UserSub: sub, Kind: "cycle_start", RecordOnly: true})
+		if err != nil {
+			t.Fatalf("charge %d: %v", i, err)
+		}
+		if (i <= 2) != res.Allowed {
+			t.Fatalf("charge %d: allowed=%v", i, res.Allowed)
+		}
+	}
+	if n := count(); n != 3 {
+		t.Fatalf("rows = %d, want 3 (the over-cap run is counted)", n)
+	}
+	totals, _ := FetchTodayTotals(db, sub)
+	if totals.Cycles != 3 {
+		t.Fatalf("today.cycles = %d, want 3", totals.Cycles)
+	}
+	_, _ = CheckAndCharge(db, ChargeReq{UserSub: sub, Kind: "cycle_start", RecordOnly: true, DryRun: true})
+	if n := count(); n != 3 {
+		t.Fatalf("a dry run wrote: %d rows", n)
+	}
+	// Without RecordOnly the cap still refuses and writes nothing.
+	if res, _ := CheckAndCharge(db, ChargeReq{UserSub: sub, Kind: "cycle_start"}); res.Allowed || count() != 3 {
+		t.Fatalf("a plain over-cap charge: allowed=%v rows=%d", res.Allowed, count())
+	}
+}
+
 func TestQuota_LLMTokens(t *testing.T) {
 	t.Setenv("LUMID_QUOTA_CYCLES_DAILY", "100000")
 	t.Setenv("LUMID_QUOTA_LLM_TOKENS_DAILY", "500000")

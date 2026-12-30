@@ -29,6 +29,8 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"strings"
 	"time"
 
 	"lumid_identity/models"
@@ -111,6 +113,7 @@ func cycleRowFromStore(r models.MeAppRun) (cycleListItem, bool) {
 		if v, ok := m["parent_run_id"].(string); ok {
 			item.ParentRunID = v
 		}
+		item.Args = runArgsFrom(m["args"])
 		// The run's OWN declared metric, as the runner recorded it.
 		//
 		// The runs table scored a run from the trajectory endpoint alone, so a
@@ -121,6 +124,7 @@ func cycleRowFromStore(r models.MeAppRun) (cycleListItem, bool) {
 		// one caller to re-derive them, which is what made the display depend
 		// on a second request at all.
 		item.KeyMetric = primaryMetricFromBlob(m)
+		item.Reused, item.MeasuredOn = measuredFromBlob(m)
 	}
 	// StepCount and Running stay zero/false on purpose. The store has no
 	// per-step rows, and a run still in flight has not reported yet — claiming
@@ -201,6 +205,26 @@ func runRowsFromDBScan(userSub string, since, until time.Time) ([]RunRow, bool, 
 // is what that name measured. Nothing here has to guess an app's metric name, so
 // it stays app-agnostic. Returns nil when the run recorded none (a loop with no
 // declared metric, or a run that never reached the analysis step).
+// measuredFromBlob reads where a run's number came from, as the run said it
+// in its metrics: `reused` only when literally true, `measured_on` only when a
+// non-empty string — never inferred.
+//
+// Two shapes carry it. cycle.json nests the app's metrics under "metrics"; the
+// run store's blob is the scheduler's self-report, which FLATTENS them to the
+// top level (app_runner: metrics.update(summary["metrics"])). Reading only the
+// nested shape left every scheduler-run cycle without its reuse mark on a cloud
+// pod, where the store is the only source (2026-11-27: a repeat answered in
+// 0.04 s from the stored measurement listed as a plain run).
+func measuredFromBlob(m map[string]any) (bool, string) {
+	src, nested := m["metrics"].(map[string]any)
+	if !nested {
+		src = m
+	}
+	reused, _ := src["reused"].(bool)
+	on, _ := src["measured_on"].(string)
+	return reused, fleetClip(strings.TrimSpace(on), 200)
+}
+
 func primaryMetricFromBlob(m map[string]any) *cycleKeyMetric {
 	pm, ok := m["primary_metric"].(map[string]any)
 	if !ok {
@@ -267,6 +291,8 @@ func runRowFromStore(r models.MeAppRun) (RunRow, bool) {
 	}
 	var m map[string]any
 	if r.Metrics != "" && json.Unmarshal([]byte(r.Metrics), &m) == nil {
+		row.Version = runVersionOf(map[string]any{"metrics": m})
+		row.setProvenance(provenanceOf(m))
 		// SPECIFIC BEATS TERSE — and this used to run the other way round:
 		// `outcome` ("bad_cases") overwrote a step error already found above,
 		// replacing the CAUSE with its CATEGORY.
@@ -290,7 +316,35 @@ func mergeRunRows(disk, db []RunRow) []RunRow {
 	for _, d := range disk {
 		seen[d.RunID] = true
 	}
+	// The store knows a run's version even when the journal row does not
+	// (a stopped cycle's journal line carries only its error): fill it in.
+	ver := make(map[string]string, len(db))
+	for _, d := range db {
+		if d.Version != "" {
+			ver[d.RunID] = d.Version
+		}
+	}
+	prov := make(map[string]RunRow, len(db))
+	for _, d := range db {
+		prov[d.RunID] = d
+	}
 	out := disk
+	for i := range out {
+		if d, ok := prov[out[i].RunID]; ok {
+			if out[i].Git == nil {
+				out[i].Git = d.Git
+			}
+			if out[i].Inputs == nil {
+				out[i].Inputs = d.Inputs
+			}
+			if out[i].Client == "" {
+				out[i].Client = d.Client
+			}
+		}
+		if out[i].Version == "" {
+			out[i].Version = ver[out[i].RunID]
+		}
+	}
 	for _, d := range db {
 		if !seen[d.RunID] {
 			out = append(out, d)
@@ -298,6 +352,26 @@ func mergeRunRows(disk, db []RunRow) []RunRow {
 	}
 	return out
 }
+
+// runVersionOf — the experiment version a run row (journal line or store
+// metrics) ran: its branch_label, else the variant's arm. "" for a plain run.
+//
+// The arm first: a chain's stage runs carry branch_label "stage 1 of screen",
+// which names the stage, not a version (seen live 2026-11-29).
+func runVersionOf(r map[string]any) string {
+	m, _ := r["metrics"].(map[string]any)
+	if s, _ := m["arm"].(string); s != "" {
+		return s
+	}
+	for _, s := range []any{r["branch_label"], m["branch_label"]} {
+		if v, _ := s.(string); v != "" && !stageLabelRe.MatchString(v) {
+			return v
+		}
+	}
+	return ""
+}
+
+var stageLabelRe = regexp.MustCompile(`^stage \d+ of `)
 
 // runFailureReason — the most specific explanation a failed cycle offers.
 //

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"lumid_identity/internal/common"
 	"lumid_identity/models"
@@ -38,6 +39,9 @@ type expRunPoint struct {
 	runTs int64
 	arm   string
 	v     float64
+	// named: the run's own record says it belongs to THIS experiment. An arm-only
+	// run (named false) says nothing about which experiment of its workflow it fed.
+	named bool
 }
 
 // expRunPoints extracts this experiment's (arm, value) observations from one run.
@@ -70,7 +74,7 @@ func expRunPoints(r models.MeAppRun, expID, metricName string) []expRunPoint {
 			return nil
 		}
 		if v, _ := metricFromDocPath(m, metricName); v != nil {
-			return []expRunPoint{{runTs: r.RunTs, arm: topArm, v: *v}}
+			return []expRunPoint{{runTs: r.RunTs, arm: topArm, v: *v, named: topExp == expID}}
 		}
 		return nil
 	}
@@ -94,7 +98,7 @@ func expRunPoints(r models.MeAppRun, expID, metricName string) []expRunPoint {
 		}
 		armedHere = true
 		if v, _ := metricFromDocPath(rm, metricName); v != nil {
-			pts = append(pts, expRunPoint{runTs: r.RunTs, arm: arm, v: *v})
+			pts = append(pts, expRunPoint{runTs: r.RunTs, arm: arm, v: *v, named: strings.TrimSpace(exp) == expID})
 		}
 	}
 	if armedHere {
@@ -116,10 +120,46 @@ func expRunPoints(r models.MeAppRun, expID, metricName string) []expRunPoint {
 // expSeriesFromRuns groups run-store observations into the detail's series
 // shape. `runs` may arrive in any order; points come out oldest-first per arm,
 // arms sorted by id (as the disk path sorts them). Keeps the newest capN points.
-func expSeriesFromRuns(runs []models.MeAppRun, expID, metricName string, capN int) ([]gin.H, int) {
+//
+// `declared` is the experiment's own arm ids. When it is non-empty, a point
+// under any OTHER arm is dropped: one loop feeds several experiments and many
+// runs name their arm but not their experiment (mlsys-research `simulate`
+// feeds five; on 2026-11-25 "SLA concurrency" charted sla_model_size's
+// llm_1_7b as its best while none of its own arms had run). The `foreign`
+// check in expRunPoints can only catch runs that name another experiment.
+//
+// `rivals` is the arm ids declared by OTHER experiments fed by the same loops.
+// Version names are only unique inside an experiment: a new experiment that
+// reuses "concurrency 4" would otherwise chart every older run of that arm in
+// the workflow (round 16: a never-run experiment beside a 136-result chart).
+// A run that does not name its experiment is therefore this one's only when no
+// rival declares its arm — the scheduler's own rule (`_gate_ledger_target`: the
+// one experiment that declares the version). Ambiguous runs are left out: a
+// missing point is honest, a borrowed one is drawn as fact.
+func expSeriesFromRuns(runs []models.MeAppRun, expID, metricName string, capN int, declared, rivals []string) ([]gin.H, int) {
+	own := map[string]bool{}
+	for _, a := range declared {
+		if a = strings.TrimSpace(a); a != "" {
+			own[a] = true
+		}
+	}
+	shared := map[string]bool{}
+	for _, a := range rivals {
+		if a = strings.TrimSpace(a); a != "" {
+			shared[a] = true
+		}
+	}
 	var all []expRunPoint
 	for _, r := range runs {
-		all = append(all, expRunPoints(r, expID, metricName)...)
+		for _, p := range expRunPoints(r, expID, metricName) {
+			if len(own) > 0 && !own[p.arm] {
+				continue
+			}
+			if !p.named && shared[p.arm] {
+				continue
+			}
+			all = append(all, p)
+		}
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].runTs < all[j].runTs })
 	total := len(all)
@@ -146,20 +186,32 @@ func expSeriesFromRuns(runs []models.MeAppRun, expID, metricName string, capN in
 // builds the series. `total` is the points found in the runs read; `truncated`
 // is true when either cap (runs read, points kept) cut something off. (nil, 0,
 // false) when there is nothing to read or no DB.
-func expRunStoreSeries(userSub, app, expID, metricName string, loops []string) ([]gin.H, int, bool) {
+func expRunStoreSeries(userSub, app, expID, metricName string, loops, declared, rivals []string) ([]gin.H, int, bool) {
 	if userSub == "" || app == "" || metricName == "" || len(loops) == 0 || common.DB == nil {
 		return nil, 0, false
 	}
 	var runs []models.MeAppRun
 	// `loop` is a MySQL reserved word — backtick-quote. Alias-aware like
 	// appRunsFor: a renamed app must not lose its history.
-	if err := common.DB.Select("`loop`", "run_ts", "metrics").
-		Where("user_sub = ? AND app IN ? AND `loop` IN ?", userSub, appAliases(app), loops).
-		Order("run_ts DESC").Limit(expRunSeriesCap).Find(&runs).Error; err != nil {
+	if err := expRunStoreQuery(userSub, app, loops).Find(&runs).Error; err != nil {
 		return nil, 0, false
 	}
-	series, total := expSeriesFromRuns(runs, expID, metricName, expRunSeriesCap)
+	series, total := expSeriesFromRuns(runs, expID, metricName, expRunSeriesCap, declared, rivals)
 	return series, total, len(runs) >= expRunSeriesCap || total > expRunSeriesCap
+}
+
+// expRunStoreQuery is the run-store read behind an experiment's series, shared
+// by the detail and the list: the newest runs of these loops for this tenant,
+// and only this install's. A reinstall starts a fresh ledger (the scheduler
+// archives the old one), so counting older runs made the list say "6 results"
+// while the verdict said "0 of 3" (2026-12-21, onboarding).
+func expRunStoreQuery(userSub, app string, loops []string) *gorm.DB {
+	q := common.DB.Select("`loop`", "run_ts", "metrics").
+		Where("user_sub = ? AND app IN ? AND `loop` IN ?", userSub, appAliases(app), loops)
+	if t, ok := installedAtFromIntents(installIntentRows(userSub))[app]; ok {
+		q = q.Where("run_ts >= ?", t.Unix())
+	}
+	return q.Order("run_ts DESC").Limit(expRunSeriesCap)
 }
 
 // expSeriesFromStateHistory turns the scheduler's own per-arm history

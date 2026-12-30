@@ -38,7 +38,7 @@ func canonicalToolDefs() []map[string]any {
 		{
 			"name": "workflow_run",
 			"description": "Run one of the user's workflows. mode \"now\" (default) fires one run immediately — when the user asks to run a workflow, call this in the same turn. " +
-				"mode \"queue\" queues runs of one experiment of a study (study + experiment + samples). Pass the workflow's own parameters in `args` — the SUBJECT of the run; many workflows do nothing useful without them (quant-research's backtest needs {\"action\":\"submit\",\"symbol\":…,\"strategy\":…}). " +
+				"mode \"queue\" queues runs of one version of an experiment (experiment + version + samples). Pass the workflow's own parameters in `args` — the SUBJECT of the run; many workflows do nothing useful without them (quant-research's backtest needs {\"action\":\"submit\",\"symbol\":…,\"strategy\":…}). " +
 				"Do NOT run to answer a question — read results with run_get instead.",
 			"input_schema": map[string]any{
 				"type": "object",
@@ -48,8 +48,8 @@ func canonicalToolDefs() []map[string]any {
 					"mode":       map[string]any{"type": "string", "enum": []string{"now", "queue"}},
 					"args":       obj("the workflow's invocation args (its {{ args.* }})"),
 					"cases":      str("optional item scope: an id or comma-separated ids"),
-					"study":      str("mode queue: the study id"),
-					"experiment": str("mode queue: the experiment of that study to run"),
+					"experiment": str("mode queue: the experiment id"),
+					"version":    str("mode queue: the version of that experiment to run"),
 					"samples":    map[string]any{"type": "integer", "description": "mode queue: runs to queue (default 1, max 20)"},
 				},
 				"required": []string{"agent"},
@@ -180,10 +180,19 @@ func resolveCanonicalTool(name string, args map[string]any) (string, map[string]
 		if argStr(args, "mode") == "queue" {
 			copyArgs(out, args, "samples", "cases", "args")
 			out["app"] = argStr(args, "agent")
-			out["experiment"] = argStr(args, "study")
-			out["arm"] = argStr(args, "experiment")
+			// "study" is retired (alias of experiment). Old shape: study = the
+			// experiment id, experiment = the arm. New shape: experiment +
+			// version. The old shape still works and is counted.
+			if argStr(args, "study") != "" {
+				recordDeprecatedUse("chat_tool_arg", "workflow_run.study", "")
+				out["experiment"] = argStr(args, "study")
+				out["arm"] = argStr(args, "experiment")
+			} else {
+				out["experiment"] = argStr(args, "experiment")
+				out["arm"] = argStr(args, "version")
+			}
 			if out["experiment"] == "" || out["arm"] == "" {
-				return "", nil, fmt.Errorf("workflow_run mode \"queue\" needs study and experiment")
+				return "", nil, fmt.Errorf("workflow_run mode \"queue\" needs experiment and version")
 			}
 			if w := argStr(args, "workflow"); w != "" {
 				out["loop"] = w
@@ -193,7 +202,7 @@ func resolveCanonicalTool(name string, args map[string]any) (string, map[string]
 		copyArgs(out, args, "args", "cases")
 		out["app"], out["loop"] = argStr(args, "agent"), argStr(args, "workflow")
 		if out["loop"] == "" {
-			return "", nil, fmt.Errorf("workflow_run needs workflow (or mode \"queue\" with study and experiment)")
+			return "", nil, fmt.Errorf("workflow_run needs workflow (or mode \"queue\" with experiment and version)")
 		}
 		return "run_loop_now", out, nil
 	case "workflow_get":

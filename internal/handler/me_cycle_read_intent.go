@@ -34,6 +34,13 @@ import (
 
 const cycleReadAction = "cycle_read"
 
+// cycleReadTimeout: how long a run's page waits for the scheduler before it answers from the run store (the
+// fallback every caller already has — composeCycleDetail's `unavailable`). It was the generic 20 s, so while the
+// scheduler was busy every run page took 20 s to say what the run store knew at once (2026-12-13). An answer that
+// comes later is not lost: the row stays queued and the next open takes it (readIntentPending). A var so tests can
+// tighten it.
+var cycleReadTimeout = 4 * time.Second
+
 // A FINISHED cycle's files do not change, and the pages that draw run history
 // (GoalTrend, LearningVelocity, CompareRuns) fetch one detail per run. The
 // generic read-intent cache holds 15 s; a finished cycle is kept longer so a
@@ -101,7 +108,7 @@ func cycleFilesViaScheduler(ctx context.Context, userID, app, loop, ts string, t
 	if hint, ok := cycleStartHint(userID, app, loop, ts); ok {
 		payload["start_hint"] = hint
 	}
-	data, err := runReadIntent(ctx, userID, cycleReadAction, payload, readIntentDefaultTimeout)
+	data, err := runReadIntent(ctx, userID, cycleReadAction, payload, cycleReadTimeout)
 	if err != nil {
 		return cycleReadResult{}, err
 	}
@@ -111,6 +118,11 @@ func cycleFilesViaScheduler(ctx context.Context, userID, app, loop, ts string, t
 	res := cycleReadResult{files: cycleFiles{}}
 	res.running, _ = data["running"].(bool)
 	res.resolvedTs, _ = data["resolved_ts"].(string)
+	if !acceptResolvedCycle(ts, res.resolvedTs, res.running, func() bool {
+		return runStoreHasRun(userID, app, loop, ts)
+	}) {
+		return cycleReadResult{}, errCycleNotOnScheduler
+	}
 	if fm, ok := data["files"].(map[string]any); ok {
 		for name, v := range fm {
 			if s, ok := v.(string); ok && safeSeg(name) {
@@ -182,6 +194,39 @@ func cycleDetailResolved(ctx context.Context, userID, app, loop, ts string) (dat
 		}
 	}
 	return nil, false, unavailableReason(resolveAppDir(userID, app), "per-step cycle detail")
+}
+
+// acceptResolvedCycle: may the scheduler's dir `resolved` answer for the run
+// id `ts`? The picker maps an id with no dir of its own to the newest dir that
+// started up to 6 h before it. That is right for a run-store id (stamped when
+// the run REPORTS, at its end) and for a moment inside a run still going, but
+// for any other id it served the latest run's files under an id that names no
+// run. So a different dir is accepted only when it is still running or the id
+// is in the caller's run store; otherwise the id is not found.
+func acceptResolvedCycle(ts, resolved string, running bool, inRunStore func() bool) bool {
+	if resolved == "" || resolved == ts || running {
+		return true
+	}
+	return inRunStore()
+}
+
+// runStoreHasRun: the caller's run store has a run of app/loop that reported
+// at ts.
+func runStoreHasRun(userID, app, loop, ts string) bool {
+	if common.DB == nil {
+		return false
+	}
+	t, err := time.Parse("20060102T150405Z", ts)
+	if err != nil {
+		return false
+	}
+	var n int64
+	if common.DB.Model(&models.MeAppRun{}).
+		Where("user_sub = ? AND app IN ? AND `loop` = ? AND run_ts = ?", userID, appAliases(app), loop, t.Unix()).
+		Limit(1).Count(&n).Error != nil {
+		return false
+	}
+	return n > 0
 }
 
 // cycleStartHint is when the run named by a run-store id STARTED, as unix

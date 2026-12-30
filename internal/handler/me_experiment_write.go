@@ -77,7 +77,7 @@ func loopRunsComputeGraph(userID, app, loop string) bool {
 	}
 	for _, w := range workflows {
 		if w.Name == loop {
-			return computeGraphEngines[w.Engine.Type]
+			return w.runsAreThePopulation()
 		}
 	}
 	return false

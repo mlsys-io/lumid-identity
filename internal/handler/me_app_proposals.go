@@ -31,6 +31,7 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"lumid_identity/internal/common"
@@ -167,6 +168,16 @@ func MeAppProposalsStage(c *gin.Context) {
 	}
 	if slate == nil {
 		fail(c, http.StatusBadRequest, 1400, "slate required (or post the annotate output directly)")
+		return
+	}
+	// Checked before it lands: a card that dispatches to a missing workflow, or
+	// varies a setting its workflow doesn't read, would create an experiment
+	// that measures nothing (me_app_proposals_check.go).
+	if problems := proposalProblems(slate, readAppSpecBytes(userID, app, ""), func(rel string) []byte {
+		b, _, _ := readAppFileFor(userID, app, rel)
+		return b
+	}); len(problems) > 0 {
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"ret_code": 1422, "message": "not staged: " + strings.Join(problems, " · "), "data": gin.H{"problems": problems}})
 		return
 	}
 	out, err := saveProposalSlate(userID, app, slate)

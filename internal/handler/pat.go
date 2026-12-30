@@ -52,6 +52,32 @@ type patMintReq struct {
 	Name    string   `json:"name"`
 	Scopes  []string `json:"scopes"`
 	TTLDays int      `json:"ttl_days"` // 0 = no expiry
+	// Preset names a server-side token recipe. "claude_code" mints mcp + xp:git
+	// with a 90-day expiry and source=claude_code; Name stays the user's label.
+	Preset string `json:"preset,omitempty"`
+}
+
+const (
+	patPresetClaudeCode  = "claude_code"
+	claudeCodePATSource  = "claude_code"
+	claudeCodePATTTLDays = 90
+)
+
+// applyPATPreset expands req.Preset into scopes/TTL and returns the token
+// source. An unknown preset is an error; no preset returns "native".
+func applyPATPreset(req *patMintReq) (string, error) {
+	switch req.Preset {
+	case "":
+		return "native", nil
+	case patPresetClaudeCode:
+		req.Scopes = []string{"mcp", "xp:git"}
+		req.TTLDays = claudeCodePATTTLDays
+		if strings.TrimSpace(req.Name) == "" {
+			req.Name = "Claude Code " + time.Now().Format("2006-01-02")
+		}
+		return claudeCodePATSource, nil
+	}
+	return "", fmt.Errorf("unknown preset %q", req.Preset)
 }
 
 type patMintResp struct {
@@ -65,6 +91,7 @@ type patMintResp struct {
 	// credential. Empty means it was skipped (not entitled, or no role
 	// provisioned) — the PAT itself is unaffected either way.
 	FindataSQLRole string `json:"findata_sql_role,omitempty"`
+	Source         string `json:"source,omitempty"`
 }
 
 // JSON shape matches the lumid_auth_ui PATInfo TS interface verbatim.
@@ -130,39 +157,60 @@ func patLookupKey(cleartext string) string {
 // Tries argon2id path (new tokens) via lookup_key, then falls back to SHA-256
 // (legacy sha256 tokens from before the argon2id migration).
 func findPATRow(tok string) (*models.Token, bool) {
+	row, ok, _ := findPATRowKDF(tok)
+	return row, ok
+}
+
+// findPATRowKDF is findPATRow that also reports whether argon2id ran. The row
+// is always read fresh from the DB; only the KDF result is cached
+// (pat_verify_cache.go), so revocation/expiry checks see the live row.
+func findPATRowKDF(tok string) (*models.Token, bool, bool) {
+	kdf := false
 	// argon2id path: narrow by lookup_key, then verify hash.
 	if lk := patLookupKey(tok); lk != "" {
 		var rows []models.Token
 		common.DB.Where("lookup_key = ? AND hash_alg = ?", lk, "argon2id").Find(&rows)
-		for i := range rows {
-			if argon2idVerify(tok, rows[i].Hash) {
-				return &rows[i], true
-			}
+		row, ok, ran := matchArgonRow(tok, rows)
+		if ok {
+			return row, true, ran
 		}
+		kdf = ran
 	}
 	// SHA-256 fallback for legacy lm_pat_* / rm_pat_* tokens.
 	sum := sha256.Sum256([]byte(tok))
 	hash := hex.EncodeToString(sum[:])
 	var row models.Token
 	if err := common.DB.Where("hash = ? AND hash_alg = ?", hash, "sha256").First(&row).Error; err == nil {
-		return &row, true
+		return &row, true, kdf
 	}
-	return nil, false
+	return nil, false, kdf
 }
 
 // lookupPAT resolves a token to an active (not revoked, not expired) DB row.
 func lookupPAT(tok string) (*models.Token, bool) {
-	row, ok := findPATRow(tok)
-	if !ok {
-		return nil, false
+	row, ok, _ := lookupPATKDF(tok)
+	return row, ok
+}
+
+// lookupPATKDF is lookupPAT that also reports whether argon2id ran.
+func lookupPATKDF(tok string) (*models.Token, bool, bool) {
+	row, ok, kdf := findPATRowKDF(tok)
+	if !ok || !patRowUsable(row, time.Now()) {
+		return nil, false, kdf
 	}
+	return row, true, kdf
+}
+
+// patRowUsable: not revoked, not expired. Read off the row findPATRow just
+// fetched, so a revoke or expiry is seen on the very next request.
+func patRowUsable(row *models.Token, now time.Time) bool {
 	if row.RevokedAt != nil {
-		return nil, false
+		return false
 	}
-	if row.ExpiresAt != nil && row.ExpiresAt.Before(time.Now()) {
-		return nil, false
+	if row.ExpiresAt != nil && row.ExpiresAt.Before(now) {
+		return false
 	}
-	return row, true
+	return true
 }
 
 // ── rate limiting ────────────────────────────────────────────────────────────
@@ -205,6 +253,11 @@ func PATMintHandler(c *gin.Context) {
 	var req patMintReq
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, 1001, "invalid body")
+		return
+	}
+	source, perr := applyPATPreset(&req)
+	if perr != nil {
+		fail(c, http.StatusBadRequest, 1001, perr.Error())
 		return
 	}
 	if len(req.Scopes) == 0 {
@@ -257,7 +310,7 @@ func PATMintHandler(c *gin.Context) {
 		t := time.Now().AddDate(0, 0, req.TTLDays)
 		expAt = &t
 	}
-	cleartext, row, err := mintPATForUser(userID, req.Name, req.Scopes, expAt, "native")
+	cleartext, row, err := mintPATForUser(userID, req.Name, req.Scopes, expAt, source)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, err.Error())
 		return
@@ -280,6 +333,7 @@ func PATMintHandler(c *gin.Context) {
 		Name: row.Name, Scopes: req.Scopes, ExpiresAt: expAt,
 	}
 	resp.FindataSQLRole = sqlRole
+	resp.Source = source
 	ok_(c, "minted", resp)
 }
 
@@ -534,10 +588,31 @@ func callerHasLumidWrite(c *gin.Context) bool {
 // currentUserID resolves the session cookie, Bearer JWT, or lm_pat_*
 // PAT to a user id. Returns (id, true) on success.
 func currentUserID(c *gin.Context) (string, bool) {
+	return currentUserIDFor(c, common.IdentityAudiences...)
+}
+
+// currentUserIDFor is currentUserID with an explicit audience set — only for routes that deliberately accept a
+// narrower bridge audience too (see common.SSHKeyReadAudiences).
+func currentUserIDFor(c *gin.Context, audiences ...string) (string, bool) {
 	tok := bearerToken(c)
 	if tok == "" {
 		return "", false
 	}
+	// Same bearer, same audience set, same request → same answer. Saves the
+	// repeat resolutions a handler chain makes (currentUserRole, poolAccessFor
+	// …) — on a PAT each used to run argon2id again. Scoped to this one
+	// request, so it cannot extend any token's life. (Direct lookupPAT callers
+	// such as callerHasLumidWrite skip the KDF via patVerifyCache instead.)
+	fp, aud := patFingerprint(tok), audKey(audiences)
+	if m, ok := loadAuthMemo(c, fp, aud); ok {
+		return m.uid, m.ok
+	}
+	uid, ok, kind := resolveBearer(c, tok, audiences)
+	storeAuthMemo(c, authMemo{tok: fp, aud: aud, uid: uid, ok: ok, kind: kind})
+	return uid, ok
+}
+
+func resolveBearer(c *gin.Context, tok string, audiences []string) (string, bool, string) {
 	// JWT path — fast, no DB hit, plus a sub-millisecond revocation check.
 	//
 	// Signature alone is NOT enough. ChangePasswordHandler has always written
@@ -547,19 +622,28 @@ func currentUserID(c *gin.Context) (string, bool) {
 	// identity runs 2 replicas and an in-process cache would let the other one
 	// keep honouring a session this one just killed; it fails OPEN, so a Redis
 	// blip degrades to the old behaviour rather than locking every user out.
-	if claims, err := common.VerifyJWT(tok); err == nil {
+	// Identity audiences only (common.IdentityAudiences): a JWT minted for
+	// another service, or an OIDC id_token for a client, is not a lum.id
+	// credential.
+	if claims, err := common.VerifyJWTFor(tok, audiences...); err == nil {
 		if common.IsSessionRevoked(c.Request.Context(), claims.ID) {
-			return "", false
+			return "", false, "jwt"
 		}
-		return claims.Subject, true
+		return claims.Subject, true, "jwt"
 	}
 	// PAT path (lm_pat_* and rm_pat_*).
 	if strings.HasPrefix(tok, "lm_pat_") || strings.HasPrefix(tok, "rm_pat_") {
-		if row, ok := lookupPAT(tok); ok {
-			return row.UserID, true
+		row, ok, kdf := lookupPATKDF(tok)
+		kind := "pat"
+		if kdf {
+			kind = "pat-kdf"
 		}
+		if ok {
+			return row.UserID, true, kind
+		}
+		return "", false, kind
 	}
-	return "", false
+	return "", false, "none"
 }
 
 func randHex(n int) (string, error) {

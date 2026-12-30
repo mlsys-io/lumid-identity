@@ -120,7 +120,7 @@ type appUI struct {
 // Best-effort: any read/parse error (or no ui block) → nil, never fatal.
 func readAppUI(appDir string) *appUI {
 	specPath, _ := ResolveSpecPath(appDir)
-	b, err := os.ReadFile(specPath)
+	b, err := readSpecAware(specPath)
 	if err != nil {
 		return nil
 	}
@@ -146,7 +146,7 @@ func parseAppUI(b []byte) *appUI {
 // from config instead of hard-coded directive values. Best-effort → nil.
 func readAppConfig(appDir string) map[string]any {
 	specPath, _ := ResolveSpecPath(appDir)
-	b, err := os.ReadFile(specPath)
+	b, err := readSpecAware(specPath)
 	if err != nil {
 		return nil
 	}
@@ -165,10 +165,40 @@ func parseAppConfigBytes(b []byte) map[string]any {
 	return doc.Config
 }
 
+// specNameOf returns the spec's own `name:` ("" when absent or unparseable).
+func specNameOf(b []byte) string {
+	var doc struct {
+		Name string `yaml:"name"`
+	}
+	_ = yaml.Unmarshal(b, &doc)
+	return strings.TrimSpace(doc.Name)
+}
+
+// rebindPageApp points a page spec written for the app's published name at
+// the name it is installed under. Pages address their app by name — a button's
+// run_loop.app, a source's ?app=, a row link's /studio/apps/<name> — so an
+// install under another name (quant-research installed as quant-research-e2e)
+// read and DROVE the original: its Deploy and Run backtest buttons queued runs
+// in the user's other copy (2026-11-27). Only exact references to the published
+// name move; the editable source served beside the compiled page is untouched.
+func rebindPageApp(pb []byte, specName, installed string) []byte {
+	if specName == "" || installed == "" || specName == installed || !slugRe.MatchString(specName) {
+		return pb
+	}
+	q := regexp.QuoteMeta(specName)
+	out := regexp.MustCompile(`(?m)^(\s*(?:-\s+)?app:[ \t]*)(['"]?)`+q+`(['"]?[ \t]*(?:#.*)?)$`).
+		ReplaceAll(pb, []byte("${1}${2}"+installed+"${3}"))
+	out = regexp.MustCompile(`([{,][ \t]*app:[ \t]*)(['"]?)`+q+`(['"]?[ \t]*[,}])`).
+		ReplaceAll(out, []byte("${1}${2}"+installed+"${3}"))
+	out = regexp.MustCompile(`([?&]app=)`+q+`([^A-Za-z0-9_-]|$)`).ReplaceAll(out, []byte("${1}"+installed+"${2}"))
+	out = regexp.MustCompile(`(/studio/apps/)`+q+`([^A-Za-z0-9_-]|$)`).ReplaceAll(out, []byte("${1}"+installed+"${2}"))
+	return out
+}
+
 // readForkOf returns the fork_of field from an app's xpcloud.yaml, or "".
 func readForkOf(appDir string) string {
 	specPath, _ := ResolveSpecPath(appDir)
-	b, err := os.ReadFile(specPath)
+	b, err := readSpecAware(specPath)
 	if err != nil {
 		return ""
 	}
@@ -268,20 +298,35 @@ func serveAppSurface(c *gin.Context, surfaceName string) {
 
 	var ui *appUI
 	var appCfg map[string]any
+	// The name the spec calls itself — the PUBLISHED name. Its pages address
+	// that name (run_loop.app, ?app=, /studio/apps/<name>); an install under
+	// another name rebinds them to itself below (rebindPageApp).
+	var specName string
 	if ov, ok := overlays[appFileSpecRel]; ok && !ov.Deleted && len(ov.Content) > 0 {
-		ui = parseAppUI(ov.Content)
-		appCfg = parseAppConfigBytes(ov.Content)
+		// The overlay is the raw saved spec: read it in the legacy shape like
+		// every other source (a simple-scheme app saved from Studio lost its
+		// pages here — "app declares no ui surface").
+		spec := normalizeSpecBytes(ov.Content, "")
+		ui = parseAppUI(spec)
+		appCfg = parseAppConfigBytes(spec)
+		specName = specNameOf(spec)
 	} else if remote {
-		spec, ok := fetchRepoSpecYAML(userID, app)
+		spec, ok := fetchRepoSpecForParse(userID, app)
 		if !ok {
 			fail(c, http.StatusNotFound, 1404, "app not found")
 			return
 		}
 		ui = parseAppUI(spec)
 		appCfg = parseAppConfigBytes(spec)
+		specName = specNameOf(spec)
 	} else {
 		ui = readAppUI(appDir)
 		appCfg = readAppConfig(appDir)
+		if specPath, _ := ResolveSpecPath(appDir); specPath != "" {
+			if b, err := readSpecAware(specPath); err == nil {
+				specName = specNameOf(b)
+			}
+		}
 	}
 	if ui == nil || (ui.Surface == nil && len(ui.Surfaces) == 0) {
 		fail(c, http.StatusNotFound, 1404, "app declares no ui surface")
@@ -294,6 +339,16 @@ func serveAppSurface(c *gin.Context, surfaceName string) {
 		mdPath = p
 	} else if name == "home" && ui.Surface != nil {
 		mdPath, native, pagePath = ui.Surface.Markdown, ui.Surface.Native, ui.Surface.Page
+	} else if name == "home" {
+		// No home surface: the app's home IS Studio's research graph (the
+		// simple scheme declares only `pages`). Answer with the app's pages and
+		// config and no body — a 404 here left Studio without the app's tab
+		// row ("Graph" alone), even though the pages exist.
+		c.JSON(http.StatusOK, gin.H{
+			"ret_code": 0, "message": "ok",
+			"data": gin.H{"app": app, "surface": "home", "markdown": "", "nav": ui.Nav, "config": appCfg, "home": "graph"},
+		})
+		return
 	} else {
 		fail(c, http.StatusNotFound, 1404, "unknown surface")
 		return
@@ -338,7 +393,7 @@ func serveAppSurface(c *gin.Context, surfaceName string) {
 				return
 			}
 		}
-		md, cerr := compilePageSpec(pb)
+		md, cerr := compilePageSpec(rebindPageApp(pb, specName, app))
 		if cerr != nil {
 			fail(c, http.StatusUnprocessableEntity, 1422, "page spec: "+cerr.Error())
 			return
@@ -566,7 +621,7 @@ func updateAppSurface(c *gin.Context, surfaceName string) {
 	// that can see it (me_app_file_intent.go) — same validation first.
 	appDir, direct, viaIntent, shared := ownerWriteTarget(userID, app)
 	if viaIntent {
-		ui := parseAppUI(readAppSpecBytes(userID, app, resolveAppDir(userID, app)))
+		ui := parseAppUI(readAppSpecForParse(userID, app, resolveAppDir(userID, app)))
 		rel, content, status, msg := surfaceIntentWrite(ui, name, body.Markdown, body.Spec)
 		if status != 0 {
 			fail(c, status, 1000+status, msg) // 1404 / 1400 / 1422, as the direct path

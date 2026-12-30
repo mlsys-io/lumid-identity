@@ -19,7 +19,7 @@ import (
 
 func intentRow(action, app, status string, ageMin int) models.MeAppIntent {
 	var payload []byte
-	if action == "uninstall" {
+	if action == "uninstall" || action == "restore_app" {
 		payload, _ = json.Marshal(map[string]any{"app": app})
 	} else {
 		payload, _ = json.Marshal(map[string]any{"slug": "owner-sub/" + app})
@@ -225,4 +225,99 @@ func TestFailedReinstallDoesNotPoisonAnInstalledApp(t *testing.T) {
 			t.Fatalf("card = %+v, want \"ready\" — the uninstall failed, so the app is still there", c)
 		}
 	})
+}
+
+// Restore (2026-12-03): uninstall archives and says "recoverable", but the
+// newest intent for an app decides whether My Apps shows it. Without these
+// cases a restore could install the files and still leave the app invisible —
+// exactly the state the operator was in when they asked for it back.
+func TestRestoreCards(t *testing.T) {
+	install := intentRow("install", "lab", "done", 60)
+
+	t.Run("a done restore brings the card back", func(t *testing.T) {
+		cards := cardsFromIntents([]models.MeAppIntent{
+			intentRow("restore_app", "lab", "done", 1),
+			intentRow("uninstall", "lab", "done", 30),
+			install,
+		}, map[string]bool{})
+		c := cardFor(cards, "lab")
+		if c == nil || c.status != "ready" {
+			t.Fatalf("card = %+v, want \"ready\" — the app was restored", c)
+		}
+	})
+
+	t.Run("a pending restore shows it installing, never as absent", func(t *testing.T) {
+		cards := cardsFromIntents([]models.MeAppIntent{
+			intentRow("restore_app", "lab", "pending", 1),
+			intentRow("uninstall", "lab", "done", 30),
+			install,
+		}, map[string]bool{})
+		c := cardFor(cards, "lab")
+		if c == nil || c.status != "installing" {
+			t.Fatalf("card = %+v, want \"installing\" while the restore runs", c)
+		}
+	})
+
+	t.Run("a failed restore leaves it gone, not half-there", func(t *testing.T) {
+		cards := cardsFromIntents([]models.MeAppIntent{
+			intentRow("restore_app", "lab", "failed", 1),
+			intentRow("uninstall", "lab", "done", 30),
+			install,
+		}, map[string]bool{})
+		if c := cardFor(cards, "lab"); c != nil {
+			t.Fatalf("card = %+v, want none — a restore that failed restored nothing", c)
+		}
+	})
+
+	t.Run("on disk always wins", func(t *testing.T) {
+		cards := cardsFromIntents([]models.MeAppIntent{
+			intentRow("restore_app", "lab", "pending", 1),
+			intentRow("uninstall", "lab", "done", 30),
+			install,
+		}, map[string]bool{"lab": true})
+		if len(cards) != 0 {
+			t.Fatalf("cards = %+v, want none — the bundle is on disk, the walk already lists it", cards)
+		}
+	})
+}
+
+// /me/workflows has its own "is this app gone" list, and it was answering from
+// uninstall rows alone: a restored app kept its rows dropped, so the restored
+// bundle listed in My Apps with no workflow and the graph said "2 workflows"
+// while showing nothing (2026-12-03). A done restore later than the uninstall
+// must bring them back.
+func TestRestoredAppStaysOnTheWorkflowsList(t *testing.T) {
+	now := time.Now()
+	installed := now.Add(-3 * time.Hour)
+	uninstalled := now.Add(-2 * time.Hour)
+	restored := now.Add(-time.Hour)
+	names := []string{"lab"}
+	at := map[string]time.Time{"lab": installed}
+
+	t.Run("an uninstall with nothing after it drops the app", func(t *testing.T) {
+		if got := dropUninstalledRows([]models.MeAppIntent{restoreAwareUninstall("lab", uninstalled)}, names, at); len(got) != 0 {
+			t.Fatalf("kept %v, want none", got)
+		}
+	})
+	t.Run("a restore after the uninstall keeps it", func(t *testing.T) {
+		rows := []models.MeAppIntent{restoreAwareUninstall("lab", uninstalled), restoreAwareRestore("lab", restored)}
+		if got := dropUninstalledRows(rows, names, at); len(got) != 1 || got[0] != "lab" {
+			t.Fatalf("kept %v, want [lab]", got)
+		}
+	})
+	t.Run("a restore before the uninstall changes nothing", func(t *testing.T) {
+		rows := []models.MeAppIntent{restoreAwareUninstall("lab", uninstalled), restoreAwareRestore("lab", installed)}
+		if got := dropUninstalledRows(rows, names, at); len(got) != 0 {
+			t.Fatalf("kept %v, want none", got)
+		}
+	})
+}
+
+// The two rows the test above builds, without a database (common.DB is nil in
+// unit tests, so dropUninstalled reads nothing).
+func restoreAwareUninstall(app string, at time.Time) models.MeAppIntent {
+	return models.MeAppIntent{Action: "uninstall", UserSub: "user-A", Status: "done", Payload: `{"app":"` + app + `"}`, CreatedAt: at}
+}
+func restoreAwareRestore(app string, at time.Time) models.MeAppIntent {
+	return models.MeAppIntent{Action: "restore_app", UserSub: "user-A", Status: "done", Payload: `{"app":"` + app + `"}`, CreatedAt: at}
 }

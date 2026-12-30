@@ -48,6 +48,7 @@ func bridgeRouter() *gin.Engine {
 	g := r.Group("/api/v1/internal", RequireBridge())
 	g.POST("/me-intents/claim", InternalMeIntentsClaim)
 	g.POST("/me-intents/:id/result", InternalMeIntentResult)
+	g.POST("/me-intents/:id/alive", InternalMeIntentAlive)
 	return r
 }
 
@@ -329,5 +330,71 @@ func TestIntentLookupIsCallerScoped(t *testing.T) {
 	// And for the owner:
 	if err := db.Where("id = ? AND user_sub = ?", row.ID, "user-a").First(&got).Error; err != nil {
 		t.Fatalf("owner could not read their own intent: %v", err)
+	}
+}
+
+// A Run-now longer than staleClaimAfter keeps its claim with /alive, so the
+// next claim poll does not hand it out again (2026-12-10: a 25-minute GPU
+// check was started a second time at minute 10). A run that stopped calling
+// /alive is re-queued as before, and /alive on a row that is no longer claimed
+// says so (409) instead of reviving it.
+func TestMeIntentAliveKeepsALongRunClaimed(t *testing.T) {
+	db := setupIntentDB(t)
+	os.Setenv("LUMID_IDENTITY_BRIDGE_SECRET", "test-bridge-secret")
+	r := bridgeRouter()
+	post := func(path string) int {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte("{}")))
+		req.Header.Set("X-Bridge-Secret", "test-bridge-secret")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w.Code
+	}
+	claimed := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/internal/me-intents/claim", bytes.NewReader([]byte("{}")))
+		req.Header.Set("X-Bridge-Secret", "test-bridge-secret")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		var body struct {
+			Data struct {
+				Intents []claimedIntent `json:"intents"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		return len(body.Data.Intents)
+	}
+	backdate := func(id string) {
+		db.Model(&models.MeAppIntent{}).Where("id = ?", id).
+			Update("claimed_at", time.Now().Add(-staleClaimAfter-time.Minute))
+	}
+	for _, id := range []string{"intent-long", "intent-dead"} {
+		if err := db.Create(&models.MeAppIntent{ID: id, Action: "run_loop", UserSub: "user-A",
+			Payload: `{"app":"x","loop":"y"}`, Status: "pending", CreatedAt: time.Now()}).Error; err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	if n := claimed(); n != 2 {
+		t.Fatalf("claimed %d, want 2", n)
+	}
+	backdate("intent-long")
+	backdate("intent-dead")
+	if code := post("/api/v1/internal/me-intents/intent-long/alive"); code != http.StatusOK {
+		t.Fatalf("alive on a claimed intent: %d", code)
+	}
+	if n := claimed(); n != 1 {
+		t.Fatalf("claimed %d after one run went quiet, want 1 (only the dead one)", n)
+	}
+	var long models.MeAppIntent
+	db.First(&long, "id = ?", "intent-long")
+	if long.Status != "claimed" || long.Attempts != 1 {
+		t.Fatalf("the live run was handed out again: status=%q attempts=%d", long.Status, long.Attempts)
+	}
+	// Finished: /alive does not bring it back.
+	db.Model(&models.MeAppIntent{}).Where("id = ?", "intent-long").Update("status", "done")
+	if code := post("/api/v1/internal/me-intents/intent-long/alive"); code != http.StatusConflict {
+		t.Fatalf("alive on a finished intent: %d, want 409", code)
+	}
+	if code := post("/api/v1/internal/me-intents/no-such/alive"); code != http.StatusConflict {
+		t.Fatalf("alive on an unknown intent: %d, want 409", code)
 	}
 }

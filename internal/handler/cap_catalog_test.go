@@ -44,3 +44,30 @@ func TestFlowmeshWorkflowsWriteIsOfferable(t *testing.T) {
 	}
 	t.Fatal("flowmesh:workflows:write has no catalog entry, so no UI control")
 }
+
+func TestClaudeCodeScopesAndPreset(t *testing.T) {
+	for _, s := range []string{"mcp", "xp:git"} {
+		if !capabilityScopes[s] {
+			t.Errorf("%s not user-grantable", s)
+		}
+	}
+	req := patMintReq{Name: "my laptop", Preset: "claude_code", TTLDays: 5, Scopes: []string{"*:admin"}}
+	src, err := applyPATPreset(&req)
+	if err != nil || src != "claude_code" || req.TTLDays != 90 || req.Name != "my laptop" ||
+		len(req.Scopes) != 2 || req.Scopes[0] != "mcp" || req.Scopes[1] != "xp:git" {
+		t.Fatalf("preset = %+v src=%q err=%v", req, src, err)
+	}
+	if _, err := applyPATPreset(&patMintReq{Preset: "nope"}); err == nil {
+		t.Error("unknown preset accepted")
+	}
+	if src, _ := applyPATPreset(&patMintReq{}); src != "native" {
+		t.Errorf("no preset source = %q", src)
+	}
+	found := false
+	for _, s := range claudeSandboxScopes {
+		found = found || s == "xp:git"
+	}
+	if !found {
+		t.Error("sandbox PAT lacks xp:git")
+	}
+}

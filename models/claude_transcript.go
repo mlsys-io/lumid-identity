@@ -37,6 +37,12 @@ type ClaudeSession struct {
 	// directly to Anthropic from the cluster. Session-level value is
 	// last-writer-wins; per-turn truth lives on ClaudeSessionTurn.FieldBox.
 	FieldBox string `gorm:"column:field_box;size:64"                                   json:"field_box"`
+	// SandboxID is the runmesh sandbox the session's Claude Code runs in (the
+	// proxy's X-Lumid-Sandbox header). LAST NON-EMPTY writer wins: a turn
+	// without it (e.g. a side call) never clears an established link. NULL =
+	// never seen from a sandbox. Client-supplied, so it is a label, not proof
+	// of ownership — the /me filter stays scoped to the caller's own sessions.
+	SandboxID *string `gorm:"column:sandbox_id;size:40;index" json:"sandbox_id,omitempty"`
 	// ViaRelay: did the MOST RECENT turn actually egress through that box?
 	// FieldBox is intent (the lease Label); this is delivery. Labeled but
 	// ViaRelay=false = the relay hop silently degraded to direct dispatch.
@@ -68,7 +74,7 @@ type ClaudeSessionTurn struct {
 	ID        uint64    `gorm:"primaryKey;autoIncrement"                                   json:"id"`
 	ConvKey   string    `gorm:"column:conv_key;size:32;index:idx_cturn_conv,priority:1;not null" json:"conv_key"`
 	TurnIndex int       `gorm:"column:turn_index;index:idx_cturn_conv,priority:2;not null" json:"turn_index"`
-	Ts        time.Time `gorm:"column:ts;autoCreateTime;index:idx_cturn_session,priority:2" json:"ts"`
+	Ts        time.Time `gorm:"column:ts;autoCreateTime;index:idx_cturn_session,priority:2;index:idx_cturn_relay_ts,priority:2" json:"ts"`
 	Model     string    `gorm:"column:model;size:64"                                       json:"model"`
 	Endpoint  string    `gorm:"column:endpoint;size:128"                                   json:"endpoint"`
 	// FieldBox: which field-box relay carried THIS turn (account Label);
@@ -84,8 +90,11 @@ type ClaudeSessionTurn struct {
 	// ClaudeSession.PoolID for why it is stored rather than derived.
 	PoolID string `gorm:"column:pool_id;size:64;index" json:"pool_id,omitempty"`
 	// ViaRelay: whether THIS turn actually took the relay hop (delivery),
+	// (via_relay, ts) is indexed: the field-box health panel finds the first
+	// relayed turn with `WHERE via_relay=1 ORDER BY ts LIMIT 1`, which was a
+	// full scan + filesort of ~2.4M rows on every call.
 	// vs FieldBox which is only where it was meant to go (intent).
-	ViaRelay bool `gorm:"column:via_relay;not null;default:false"                     json:"via_relay"`
+	ViaRelay bool `gorm:"column:via_relay;not null;default:false;index:idx_cturn_relay_ts,priority:1" json:"via_relay"`
 	// SessionID is claude-proxy's lease stickiness unit for this turn — the
 	// client's x-claude-code-session-id, or the user sub when absent.
 	//
@@ -98,6 +107,10 @@ type ClaudeSessionTurn struct {
 	//
 	// Empty on rows written before 2026-08-17 and by any older proxy.
 	SessionID string `gorm:"column:session_id;size:64;index:idx_cturn_session,priority:1" json:"session_id"`
+	// SandboxID: the runmesh sandbox THIS turn came from (X-Lumid-Sandbox via
+	// claude-proxy, validated there and again here). NULL = not from a
+	// sandbox, or written by an older proxy.
+	SandboxID *string `gorm:"column:sandbox_id;size:40;index" json:"sandbox_id,omitempty"`
 	// TRUE wire bytes for this turn. ResponseBytes is counted per-chunk by the
 	// proxy, so it is NOT limited by the transcript blob cap — a truncated
 	// recording still reports its real size.

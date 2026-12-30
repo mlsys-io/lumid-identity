@@ -28,7 +28,7 @@ func TestAdminClaudeUserUsageOpusFields(t *testing.T) {
 		db.Create(&models.UsageEvent{UserSub: id, Ts: now.Add(-20 * time.Minute), Kind: "claude_proxy", Model: "claude-sonnet-5", InputTokens: 5_000_000})
 	}
 	w := httptest.NewRecorder()
-	adminClaudeUsageRouter().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/admin/claude-user-usage", nil))
+	adminClaudeUsageRouter().ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/admin/claude-user-usage?fresh=1", nil))
 	var resp struct {
 		Data struct {
 			Users     []map[string]any `json:"users"`

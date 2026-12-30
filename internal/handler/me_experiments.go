@@ -14,6 +14,7 @@ package handler
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"lumid_identity/internal/common"
@@ -34,7 +36,10 @@ import (
 const expResultsTailCap = 500
 
 type expDecl struct {
-	ID         string           `yaml:"id" json:"id"`
+	ID string `yaml:"id" json:"id"`
+	// Title is the spec's own name for the experiment (`title:`); the UI prefers
+	// it over the humanised id, which can't say whether serve_9_2 is 9.2.
+	Title      string           `yaml:"title" json:"title,omitempty"`
 	Hypothesis string           `yaml:"hypothesis" json:"hypothesis"`
 	Kind       string           `yaml:"kind" json:"kind"`
 	DatasetID  string           `yaml:"dataset_id" json:"dataset_id,omitempty"`
@@ -45,6 +50,10 @@ type expDecl struct {
 	Criteria   string           `yaml:"success_criteria" json:"success_criteria,omitempty"`
 	MinSamples int              `yaml:"min_samples" json:"min_samples,omitempty"`
 	Status     string           `yaml:"status" json:"status,omitempty"`
+	// Shared — measured once, centrally, for every install (an operator-scope
+	// workflow such as the stock backtests). Its state is the one reported under
+	// the operator sentinel, and tenant-run health warnings don't apply.
+	Shared bool `yaml:"shared" json:"shared,omitempty"`
 	// Cases/Description are WRITTEN into the spec by patch_experiment and were
 	// never parsed back, so every read-then-rewrite verb (add_experiment_arm)
 	// silently dropped them. For an experiment scoped by `cases` with no
@@ -101,11 +110,74 @@ type expManifest struct {
 
 func readExpManifest(appDir string) expManifest {
 	if specPath, ok := ResolveSpecPath(appDir); ok {
-		if b, err := os.ReadFile(specPath); err == nil {
-			return parseExpManifestBytes(b)
-		}
+		return readExpManifestCached(specPath)
 	}
 	return expManifest{}
+}
+
+// A big spec (Serving Lab: 522 KB, 48 experiments) is read, normalised (parse,
+// rewrite, marshal) and parsed again, and every experiment read did that for
+// itself: the workflow panel reads one experiment per study at once, so a page
+// load queued dozens of ~100 ms parses on a 2-CPU node (2026-12-17, "serving lab
+// app load slow": each /experiments/<id> took ~3 s). The parsed manifest is kept
+// by file (path, mtime, size) for a few seconds — the TTL also covers the notes
+// files the normaliser reads beside the spec. Callers get their own copy of the
+// experiment list so none can reorder another's.
+const expManifestTTL = 15 * time.Second
+
+type expManifestKept struct {
+	mod  time.Time
+	size int64
+	at   time.Time
+	m    expManifest
+}
+
+var (
+	expManifestMu    sync.Mutex
+	expManifestCache = map[string]expManifestKept{}
+)
+
+func readExpManifestCached(specPath string) expManifest {
+	st, err := os.Stat(specPath)
+	if err != nil {
+		return expManifest{}
+	}
+	fresh := func() (expManifest, bool) {
+		expManifestMu.Lock()
+		k, hit := expManifestCache[specPath]
+		expManifestMu.Unlock()
+		if hit && k.mod.Equal(st.ModTime()) && k.size == st.Size() && time.Since(k.at) < expManifestTTL {
+			return copyExpManifest(k.m), true
+		}
+		return expManifest{}, false
+	}
+	if m, ok := fresh(); ok {
+		return m
+	}
+	// One parse, the rest wait for it: when the TTL lapsed every parallel read of a page missed at once and each
+	// parsed the spec itself (15 at a time on a 2-CPU node: ~1-3 s each; 2026-12-17, warm Serving Lab reloads).
+	defer lockSpecLoad("manifest:" + specPath)()
+	if m, ok := fresh(); ok {
+		return m
+	}
+	b, err := readSpecAware(specPath)
+	if err != nil {
+		return expManifest{}
+	}
+	m := parseExpManifestBytes(b)
+	expManifestMu.Lock()
+	if len(expManifestCache) > 256 { // bounded: one entry per app file
+		expManifestCache = map[string]expManifestKept{}
+	}
+	expManifestCache[specPath] = expManifestKept{mod: st.ModTime(), size: st.Size(), at: time.Now(), m: m}
+	expManifestMu.Unlock()
+	return copyExpManifest(m)
+}
+
+func copyExpManifest(m expManifest) expManifest {
+	out := m
+	out.Experiments = append([]expDecl(nil), m.Experiments...)
+	return out
 }
 
 // parseExpManifestBytes parses the experiments block from raw spec bytes,
@@ -199,7 +271,7 @@ func readExpState(appDir, id string) map[string]any {
 func readExpStateFor(userSub, app, appDir, id string) map[string]any {
 	st := map[string]any{}
 	p, _ := ResolveRuntimeReadPath(appDir, filepath.Join("data", "experiments", id, "state.json"))
-	if b, err := os.ReadFile(p); err == nil {
+	if b, err := readSpecAware(p); err == nil {
 		_ = json.Unmarshal(b, &st)
 		// The DISK path carried no staleness marker at all, so exactly the
 		// installs identity CAN read served a number with no way to tell how old
@@ -347,11 +419,19 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 	m := readExpManifest(appDir)
 	loops := expLoops(m)
 	out := make([]gin.H, 0, len(m.Experiments))
-	for _, d := range m.Experiments {
+	type pendingMarks struct {
+		row  gin.H
+		decl *expDecl
+		st   map[string]any
+	}
+	var marks []pendingMarks
+	var recount []expListCand
+	for i := range m.Experiments {
+		d := &m.Experiments[i]
 		if d.ID == "" {
 			continue
 		}
-		st := readExpStateFor(userSub, app, appDir, d.ID)
+		st := sharedExpState(d, app, readExpStateFor(userSub, app, appDir, d.ID))
 		row := gin.H{
 			"id": d.ID, "hypothesis": d.Hypothesis, "kind": d.Kind,
 			"dataset_id": d.DatasetID, "metric": d.Metric,
@@ -362,7 +442,7 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 			// Carried for the same reason `arms` is: a verb that reads this row
 			// and rewrites the whole experiments[] entry must be able to put
 			// back everything it did not mean to change.
-			"dispatch": d.Dispatch, "cases": d.Cases, "description": d.Description,
+			"dispatch": d.Dispatch, "cases": d.Cases, "description": d.Description, "title": d.Title,
 			// The DECLARED arms. expDecl has parsed these since it was written
 			// and the row dropped them, so the only arms any client could see
 			// were the ones already OBSERVED in state.variants — i.e. a
@@ -375,7 +455,7 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 		if len(d.Dispatch) > 0 {
 			row["dispatch"] = d.Dispatch
 		}
-		setForkedFrom(row, &d)
+		setForkedFrom(row, d)
 		for _, k := range []string{
 			"n_results", "variants", "best_variant", "baseline_value",
 			"delta", "delta_pp", "criteria_met", "criteria_reason",
@@ -399,6 +479,13 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 			// client needs them to offer real keys at define-time instead of
 			// asking for a name typed from memory.
 			"metric_keys_seen", "n_zero_reason",
+			// A gated chain's progress (LumidOS #190, scheduler v0.4.137):
+			// per version the furthest step reached and whether it passed, and
+			// whether the best number passed its own step. Without them the
+			// UI said "X leads — not confirmed yet" over a version every gate
+			// had stopped (2026-11-28, quant fundamentals_search). And the
+			// versions tied with the best, which the tie words read.
+			"gate_progress", "best_failed_gate", "best_stopped_at", "not_separable_from",
 			// When the state was computed — see storedExpState.
 			"state_updated_at",
 		} {
@@ -413,8 +500,20 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 				row[k] = v
 			}
 		}
-		markZeroReasons(row, userSub, app, &d, st, loops[d.ID])
 		out = append(out, row)
+		marks = append(marks, pendingMarks{row, d, st})
+		// Not a state computed under an older metric: markStaleState says that one.
+		was, _ := st["metric"].(string)
+		stale := specMetricName(d) != "" && was != "" && was != specMetricName(d)
+		if !d.Shared && !stale && expRowCountsNothing(row) {
+			recount = append(recount, expListCand{row: row, decl: d, st: st, metric: expListMetric(d, st)})
+		}
+	}
+	// A row whose state counts nothing is counted from the detail's own series
+	// (me_experiment_list_counts.go), batched, before the zero markers read it.
+	countListFromDetailSeries(userSub, app, appDir, m, recount)
+	for _, pm := range marks {
+		markZeroReasons(pm.row, userSub, app, pm.decl, pm.st, loops[pm.decl.ID])
 	}
 	return out
 }
@@ -437,6 +536,12 @@ func markZeroReasons(row gin.H, userSub, app string, d *expDecl, st map[string]a
 		st = map[string]any{}
 	}
 	markStaleState(row, d, st)
+	if d != nil && d.Shared {
+		// Measured centrally: "starved/unfed/undispatched" judge a tenant's own
+		// runs and would tell every install its shared experiment is broken.
+		row["shared"] = true
+		return
+	}
 	markUnfed(row, d, feeding)
 	markStarved(row, userSub, app, specMetricName(d), feederLoops(d, feeding))
 	markUndispatched(row, d, feeding)
@@ -455,6 +560,44 @@ func markZeroReasons(row gin.H, userSub, app string, d *expDecl, st map[string]a
 // passed, and the card said "0 results" while case_eval had failed its last
 // twenty runs with "analyst call failed: HTTP Error 503". Reading the dispatch
 // loop's runs turns that into the sentence the operator needs.
+// rivalArms is the arm ids that OTHER experiments sharing a feeding loop with d
+// also declare: the names under which an arm-only run cannot be told apart.
+func rivalArms(m expManifest, d *expDecl, feeding []string) []string {
+	if d == nil {
+		return nil
+	}
+	loops := map[string]bool{}
+	for _, l := range feeding {
+		loops[l] = true
+	}
+	loopsOf := expLoops(m)
+	seen := map[string]bool{}
+	var out []string
+	for i := range m.Experiments {
+		o := &m.Experiments[i]
+		if o.ID == d.ID {
+			continue
+		}
+		shares := false
+		for _, l := range feederLoops(o, loopsOf[o.ID]) {
+			if loops[l] {
+				shares = true
+				break
+			}
+		}
+		if !shares {
+			continue
+		}
+		for _, a := range o.Arms {
+			if id, _ := a["id"].(string); id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
 func feederLoops(d *expDecl, feeding []string) []string {
 	if d == nil {
 		return feeding
@@ -887,8 +1030,25 @@ func loadExperimentDetailFor(userSub, app, appDir, id string) (gin.H, bool) {
 	if decl == nil {
 		return nil, false
 	}
-	st := readExpStateFor(userSub, app, appDir, id)
+	st := sharedExpState(decl, app, readExpStateFor(userSub, app, appDir, id))
 	rows, rowsTotal := readExpRowsCounted(appDir, id, expResultsTailCap)
+	// The disk read finds nothing for a scheduler-run tenant: the ledger is on
+	// the scheduler's volume, which identity does not mount. Measured: every
+	// on-prem research app served `results: []`, so the evidence grid
+	// (results[].dims.stage/passed/reason) was empty although the rows existed.
+	// Serve the tail the cycle bridged instead. The disk wins whenever it has
+	// rows; series and cases below derive from either source identically.
+	resultsSource := "results_ledger"
+	if len(rows) == 0 && userSub != "" && app != "" {
+		sub := userSub
+		if shared, _ := st["shared"].(bool); shared {
+			// The centrally measured state is the operator's; so are its rows.
+			sub = operatorStateSub
+		}
+		if tail := bridgedExpRows(sub, app, id, expResultsTailCap); len(tail) > 0 {
+			rows, rowsTotal, resultsSource = tail, bridgedRowsTotal(st, len(tail)), "bridge_tail"
+		}
+	}
 	metricName, _ := st["metric"].(string)
 	stateMetric := metricName
 	if spec := specMetricName(decl); spec != "" && spec != metricName {
@@ -897,50 +1057,15 @@ func loadExperimentDetailFor(userSub, app, appDir, id string) (gin.H, bool) {
 		metricName = spec
 	}
 
-	// per-variant series over the primary metric (same point shape as
-	// MeMetricSeries so the UI reuses sparkline/curve code)
-	seriesBy := map[string][]gin.H{}
-	for _, r := range rows {
-		v, ok := r.Metrics[metricName]
-		if !ok {
-			continue
-		}
-		// case/q rows are grouped under cases below; the variant series
-		// uses run-level rows (no dims) when any exist, else everything.
-		seriesBy[r.VariantID] = append(seriesBy[r.VariantID], gin.H{"ts": r.TS, "v": v})
-	}
-	series := make([]gin.H, 0, len(seriesBy))
-	for vid, pts := range seriesBy {
-		series = append(series, gin.H{"variant_id": vid, "points": pts})
-	}
-	sort.Slice(series, func(i, j int) bool {
-		return series[i]["variant_id"].(string) < series[j]["variant_id"].(string)
+	// per-variant series over the primary metric, best source first
+	// (expPickSeries). The list counts a zero-count experiment from this same
+	// pick (expCountsFromSeries in loadAppExperimentsFor), so both agree.
+	pick := expPickSeries(rows, metricName, st, func() ([]gin.H, int, bool) {
+		feeding := feederLoops(decl, expLoops(m)[decl.ID])
+		return expRunStoreSeries(userSub, app, decl.ID, metricName, feeding, declaredArmIDs(decl), rivalArms(m, decl, feeding))
 	})
-	// No ledger rows at all → the ledger is on a volume identity cannot read
-	// (every cloud install). Rebuild the curve from the run store the cycles
-	// self-report into. Only when the ledger is EMPTY: a ledger whose rows lack
-	// the metric is authoritative about that, and the run store must not paper
-	// over it. See me_experiment_run_series.go.
-	// Where the curve comes from, best first:
-	//   1. the ledger on disk — but only if it produced points. A ledger whose
-	//      rows carry no value for the declared metric (doc-readability) used
-	//      to end the search with an empty curve;
-	//   2. the scheduler's own per-arm history (state.history) — RUNNING MEANS
-	//      from the same fenced rows as the means beside it;
-	//   3. a rebuild from the run store, which knows an arm only when the run
-	//      named one.
-	seriesSource, seriesKind := "results_ledger", "raw"
-	seriesTotal, seriesTruncated := 0, false
-	if len(series) == 0 {
-		if hs := expSeriesFromStateHistory(st); len(hs) > 0 {
-			series, seriesSource, seriesKind = hs, "state_history", "running_mean"
-		} else {
-			feeding := feederLoops(decl, expLoops(m)[decl.ID])
-			if s, n, tr := expRunStoreSeries(userSub, app, decl.ID, metricName, feeding); len(s) > 0 {
-				series, seriesTotal, seriesTruncated, seriesSource = s, n, tr, "run_store"
-			}
-		}
-	}
+	series, seriesSource, seriesKind := pick.series, pick.source, pick.kind
+	seriesTotal, seriesTruncated := pick.total, pick.truncated
 
 	// cases: rows with dims.case_id and NO q_id (case-level), grouped —
 	// the casebook view payload.
@@ -997,6 +1122,7 @@ func loadExperimentDetailFor(userSub, app, appDir, id string) (gin.H, bool) {
 		"success_criteria": decl.Criteria, "min_samples": decl.MinSamples,
 		"status":      strOr(decl.Status, "active"),
 		"description": decl.Description,
+		"title":       decl.Title,
 		// The DECLARED arms and the app's dispatch routing — the same two
 		// fields the LIST row carries, for the same reason its comment gives:
 		// an arm that has never run exists only in the declaration, so a
@@ -1027,6 +1153,10 @@ func loadExperimentDetailFor(userSub, app, appDir, id string) (gin.H, bool) {
 		"results_total":     rowsTotal,
 		"results_truncated": rowsTotal > len(rows),
 		"results_cap":       expResultsTailCap,
+		// Where `results` came from: "results_ledger" = identity's own disk read;
+		// "bridge_tail" = the newest rows the scheduler's cycle reported (at most
+		// 200), for the installs whose ledger identity cannot read.
+		"results_source": resultsSource,
 		// Where `series` came from. `run_store` means the ledger was unreadable
 		// and the curve was rebuilt from me_app_runs (newest expRunSeriesCap
 		// points); `results`/`cases` stay empty then — they ARE the ledger.
@@ -1112,7 +1242,17 @@ func MeAppExperiments(c *gin.Context) {
 		// node; kind=agent apps in .xp/agents). Fall back to the published spec
 		// for the experiment DECLARATIONS (runtime ledger state stays absent —
 		// that's PVC-only). Kills the hard 404 + surfaces declared experiments.
-		if spec, okf := fetchRepoSpecYAML(userID, app); okf {
+		// The user's OWN spec first — their applied save, then the install's
+		// echoed spec, then the published one (readAppSpecBytes) — not the
+		// published repo alone: a repo fetch that failed made an installed app
+		// with 12 experiments read "0 experiments" (round 11, 2026-11-29), and a
+		// user's own experiments are never in the published spec.
+		spec := readAppSpecForParse(userID, app, "")
+		okf := len(spec) > 0
+		if !okf {
+			spec, okf = fetchRepoSpecForParse(userID, app)
+		}
+		if okf {
 			m := parseExpManifestBytes(spec)
 			loops := expLoops(m)
 			// Overlay run-store metrics (me_app_runs) onto the declaration —
@@ -1156,8 +1296,14 @@ func MeAppExperiments(c *gin.Context) {
 				"definitions": pendingStudyDefinitions(userID, app, experimentIDSet(exps))})
 			return
 		}
-		// Not resolvable anywhere — graceful empty (the app may still be
-		// installing); the UI renders a clean empty state, not a console 404.
+		// Not resolvable anywhere. For an app the user has INSTALLED that is a
+		// read failure, not "no experiments": say so (503) so the page says it
+		// didn't load and retries. Otherwise graceful empty (the app may still
+		// be installing); the UI renders a clean empty state, not a console 404.
+		if appInstalledBy(userID, app) {
+			fail(c, http.StatusServiceUnavailable, 1503, "couldn't read this app's experiments right now")
+			return
+		}
 		ok(c, "ok", gin.H{"experiments": []gin.H{}, "count": 0,
 			"definitions": pendingStudyDefinitions(userID, app, nil)})
 		return
@@ -1398,6 +1544,101 @@ type appExperimentBody struct {
 	App          string         `json:"app"`
 	ExperimentID string         `json:"experiment_id"`
 	State        map[string]any `json:"state"`
+	// Rows — the ledger's newest rows, oldest first (LumidOS sends the last 200,
+	// compacted, <= 1 MiB). A pointer so ABSENT (an older scheduler, or a tail
+	// read that failed) is told apart from EMPTY (no rows yet): absent leaves the
+	// stored tail alone, empty replaces it.
+	Rows *[]json.RawMessage `json:"rows"`
+}
+
+// expRowsTailMaxBytes bounds the stored rows tail (a MEDIUMTEXT column, 16 MiB).
+// The scheduler already sends <= 1 MiB; this is identity's own ceiling, so a
+// misbehaving reporter cannot grow the row without limit.
+const expRowsTailMaxBytes = 2 << 20
+
+// encodeRowsTail serializes rows as one JSON array of at most maxBytes,
+// dropping the OLDEST (leading) rows until it fits. Rows that are not JSON
+// objects are discarded. Always returns a valid array, "[]" when nothing fits.
+func encodeRowsTail(rows []json.RawMessage, maxBytes int) string {
+	kept := make([][]byte, 0, len(rows))
+	for _, r := range rows {
+		var buf bytes.Buffer
+		if json.Compact(&buf, r) != nil || buf.Len() == 0 || buf.Bytes()[0] != '{' {
+			continue
+		}
+		kept = append(kept, buf.Bytes())
+	}
+	// "[" + rows joined by "," + "]"
+	total := 2
+	for i, r := range kept {
+		total += len(r)
+		if i > 0 {
+			total++
+		}
+	}
+	drop := 0
+	for drop < len(kept) && total > maxBytes {
+		total -= len(kept[drop])
+		if len(kept)-drop > 1 {
+			total--
+		}
+		drop++
+	}
+	return "[" + string(bytes.Join(kept[drop:], []byte(","))) + "]"
+}
+
+// expRowsFromTail parses a stored tail into the SAME row type the disk read
+// produces (normalized, arm-less rows dropped), keeping at most the newest
+// capN. One malformed row costs only itself.
+func expRowsFromTail(tail string, capN int) []expRow {
+	if tail == "" {
+		return nil
+	}
+	var raws []json.RawMessage
+	if json.Unmarshal([]byte(tail), &raws) != nil {
+		return nil
+	}
+	if capN > 0 && len(raws) > capN {
+		raws = raws[len(raws)-capN:]
+	}
+	rows := make([]expRow, 0, len(raws))
+	for _, raw := range raws {
+		var r expRow
+		if json.Unmarshal(raw, &r) == nil {
+			r.normalize()
+			if r.VariantID != "" {
+				rows = append(rows, r)
+			}
+		}
+	}
+	return rows
+}
+
+// storedExpRowsTail is the bridged ledger tail for one experiment, or nil.
+func storedExpRowsTail(userSub, app, experimentID string, capN int) []expRow {
+	if common.DB == nil {
+		return nil
+	}
+	var row models.MeAppExperiment
+	if common.DB.Select("rows_tail").Where("user_sub = ? AND app = ? AND experiment_id = ?",
+		userSub, app, experimentID).First(&row).Error != nil {
+		return nil
+	}
+	return expRowsFromTail(row.RowsTail, capN)
+}
+
+// bridgedExpRows is the tail source loadExperimentDetailFor falls back to; a
+// var so the fallback rule can be tested without a database.
+var bridgedExpRows = storedExpRowsTail
+
+// bridgedRowsTotal is results_total for a served tail: the ledger size the
+// scheduler counted (state.n_rows_total) when it reported one, else the tail's
+// own length — never less than the rows actually served.
+func bridgedRowsTotal(st map[string]any, served int) int {
+	if v, ok := st["n_rows_total"].(float64); ok && int(v) > served {
+		return int(v)
+	}
+	return served
 }
 
 // InternalAppExperimentRecord — POST /api/v1/internal/app-experiments
@@ -1411,9 +1652,12 @@ type appExperimentBody struct {
 //
 // Idempotent on (user_sub, app, experiment_id): each cycle overwrites with the
 // freshly evaluated state, which is what evaluate() already does to state.json.
-// expStateMaxBytes keeps a stored state under the TEXT column's 65,535 bytes
-// with room to spare.
-const expStateMaxBytes = 60_000
+// expStateMaxBytes bounds a stored state. The column is MEDIUMTEXT (16 MiB)
+// since 2026-12-14; it was TEXT (64 KiB) with a 60,000 cap, which a 2-D
+// Serving Lab grid outgrew even with its history dropped, so every report
+// failed with MySQL 1406 and the panel froze on a stale state. 1 MiB is ~16x
+// the largest real state and still bounds the per-cycle rewrite.
+const expStateMaxBytes = 1 << 20
 
 func InternalAppExperimentRecord(c *gin.Context) {
 	var b appExperimentBody
@@ -1425,13 +1669,16 @@ func InternalAppExperimentRecord(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "user_sub, app, experiment_id required")
 		return
 	}
+	if !allowRunAppWrite(c, b.UserSub, b.App) {
+		return
+	}
 	sj := "{}"
 	n := 0
 	if b.State != nil {
 		if raw, err := json.Marshal(b.State); err == nil {
 			sj = string(raw)
 		}
-		// `state` is a TEXT column (64 KiB). The per-arm history is the only
+		// expStateMaxBytes bounds `state`. The per-arm history is the only
 		// part that grows with arm count; if it would push the row past the
 		// column, drop IT and keep the state — an over-long write fails whole
 		// and the experiment would lose its numbers, not just its curve.
@@ -1448,6 +1695,13 @@ func InternalAppExperimentRecord(c *gin.Context) {
 					sj = string(raw)
 				}
 			}
+			// Still over: refuse plainly rather than let MySQL fail the
+			// write as a 500, and keep the last state that did fit.
+			if len(sj) > expStateMaxBytes {
+				fail(c, http.StatusRequestEntityTooLarge, 1413,
+					fmt.Sprintf("experiment state is %d bytes, over the %d-byte limit", len(sj), expStateMaxBytes))
+				return
+			}
 		}
 		if v, ok := b.State["n_results"].(float64); ok {
 			n = int(v)
@@ -1457,6 +1711,15 @@ func InternalAppExperimentRecord(c *gin.Context) {
 		UserSub: b.UserSub, App: b.App, ExperimentID: b.ExperimentID,
 		State: sj, NResults: n,
 	}
+	// Only a body that CARRIES rows touches the tail. Assign with a struct
+	// writes non-zero fields only, so RowsTail == "" (no `rows` key — every
+	// scheduler that predates this) leaves the stored tail as it was; an empty
+	// list is "[]", which is non-zero and does replace it.
+	data := gin.H{"app": b.App, "experiment_id": b.ExperimentID, "n_results": n}
+	if b.Rows != nil {
+		row.RowsTail = encodeRowsTail(*b.Rows, expRowsTailMaxBytes)
+		data["rows_stored"] = len(expRowsFromTail(row.RowsTail, 0))
+	}
 	res := common.DB.Where("user_sub = ? AND app = ? AND experiment_id = ?",
 		b.UserSub, b.App, b.ExperimentID).Assign(row).FirstOrCreate(&models.MeAppExperiment{})
 	if res.Error != nil {
@@ -1464,7 +1727,7 @@ func InternalAppExperimentRecord(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "recorded",
-		"data": gin.H{"app": b.App, "experiment_id": b.ExperimentID, "n_results": n}})
+		"data": data})
 }
 
 // storedExpState returns the self-reported state for one experiment, or nil.
@@ -1473,7 +1736,28 @@ func InternalAppExperimentRecord(c *gin.Context) {
 // HOME, so identity can read that ledger directly and it is the freshest copy.
 // The DB is the fallback for everything identity cannot see — which is every
 // tenant install.
+// operatorStateSub is the user_sub operator-scope cycles report experiment
+// state under (LumidOS LUMID_STATE_SUB). Not a user.
+const operatorStateSub = "operator"
+
+// sharedExpState swaps in the centrally measured state for a `shared`
+// experiment, when there is one; otherwise the tenant's own state stands.
+func sharedExpState(d *expDecl, app string, st map[string]any) map[string]any {
+	if d == nil || !d.Shared || app == "" || common.DB == nil {
+		return st
+	}
+	op := storedExpState(operatorStateSub, app, d.ID)
+	if op == nil {
+		return st
+	}
+	op["shared"] = true
+	return op
+}
+
 func storedExpState(userSub, app, experimentID string) map[string]any {
+	if common.DB == nil {
+		return nil
+	}
 	var row models.MeAppExperiment
 	q := common.DB.Where("user_sub = ? AND app = ? AND experiment_id = ?",
 		userSub, app, experimentID).First(&row)
@@ -1507,4 +1791,14 @@ func experimentIDSet(exps []gin.H) map[string]bool {
 		}
 	}
 	return set
+}
+
+// appInstalledBy: the user has a completed install of the app.
+func appInstalledBy(userID, app string) bool {
+	for _, a := range tenantInstalledAppNames(userID) {
+		if a == app {
+			return true
+		}
+	}
+	return false
 }

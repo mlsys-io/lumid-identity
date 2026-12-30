@@ -19,6 +19,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -37,14 +38,18 @@ import (
 )
 
 // MeLoopDelete hard-removes a single workflow (loop) from one of the caller's
-// OWN apps — drops it from xpcloud.yaml::loops[] (and manifest.json::loops[]
-// if present) and deletes its cycle history. The lumid-scheduler unregisters
-// the apscheduler job on its next discovery pass. Synchronous (identity runs
-// as the operator uid and writes the tenant tree directly — no intent queue).
+// OWN apps — drops it from the spec's `workflows:` (simple scheme, by id) or
+// `loops:` (legacy, by name), and from manifest.json::loops[] if present, and
+// archives its cycle history. The lumid-scheduler unregisters the apscheduler
+// job on its next discovery pass.
 //
 // Guards: tenant apps only (operator-shared xpcloud.yaml lives in the operator
-// home and must not be edited per-user); refuses to remove the LAST loop (an
-// app with zero workflows is meaningless — delete the app instead).
+// home and must not be edited per-user); refuses to remove the LAST workflow
+// (an app with zero workflows is meaningless — delete the app instead); refuses
+// while a chain runs it as a stage, or while an experiment runs on it.
+//
+// `?force=1` (also true/yes) drops the experiments that run on the workflow
+// along with it. It never overrides the chain or last-workflow refusals.
 func MeLoopDelete(c *gin.Context) {
 	userID, ok := currentUserID(c)
 	if !ok {
@@ -53,89 +58,192 @@ func MeLoopDelete(c *gin.Context) {
 	}
 	app := c.Param("app")
 	loop := c.Param("loop")
-	remaining, intentID, status, code, msg := removeLoopFromApp(userID, app, loop)
-	if status != http.StatusOK {
-		fail(c, status, code, msg)
+	r := removeLoopFromApp(userID, app, loop, truthyParam(c.Query("force")))
+	if r.Status != http.StatusOK {
+		fail(c, r.Status, r.Code, r.Msg)
 		return
 	}
-	if intentID != "" {
-		// `remaining` is the scheduler's to report (the intent result carries
-		// it); identity only saw the spec it validated against.
-		respondQueued(c, intentID, gin.H{
+	if r.IntentID != "" {
+		data := gin.H{
 			"app": app, "removed_loop": loop, "remaining": nil,
-			"note": "removal queued for the scheduler; it unregisters this workflow once applied",
-		})
+			"note": "removal queued for the scheduler; it unregisters this workflow and archives " +
+				"its past runs once applied",
+		}
+		if r.Plan != nil {
+			// What identity planned on the bytes it read. remove_loop re-checks
+			// against the spec on disk; its intent result is the final word.
+			data["remaining"] = r.Remaining
+			r.addDetails(data)
+		}
+		if r.SpecWrite {
+			// A spec write checked against the bytes identity read (base_sha),
+			// so the count is exact if it applies at all.
+			data["note"] = "removal queued for the scheduler (a spec write, refused if the spec " +
+				"changed since); it unregisters this workflow once applied. Its past runs stay where they are."
+		}
+		respondQueued(c, r.IntentID, data)
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"ret_code": 0, "message": "ok",
-		"data": gin.H{
-			"app": app, "removed_loop": loop, "remaining": remaining,
-			"note": "scheduler unregisters this workflow within a few minutes",
-		},
-	})
+	data := gin.H{
+		"app": app, "removed_loop": loop, "remaining": r.Remaining,
+		"note": "scheduler unregisters this workflow within a few minutes",
+	}
+	r.addDetails(data)
+	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": data})
+}
+
+// truthyParam reads a boolean query/body flag: 1, true, yes (any case).
+func truthyParam(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
+// loopRemoval is removeLoopFromApp's answer. Status==200 means success; a
+// non-empty IntentID means it was QUEUED, not done.
+type loopRemoval struct {
+	Remaining int
+	IntentID  string
+	Status    int
+	Code      int
+	Msg       string
+	Plan      *workflowDeletePlan // nil when identity could not read the spec
+	SpecWrite bool                // queued as an app_file_write of Plan.Out, not remove_loop
+}
+
+func loopRemovalFail(status, code int, msg string) loopRemoval {
+	return loopRemoval{Status: status, Code: code, Msg: msg}
+}
+
+// addDetails reports what the delete changed besides the workflow itself.
+func (r loopRemoval) addDetails(data gin.H) {
+	if r.Plan == nil {
+		return
+	}
+	if len(r.Plan.DroppedExperiments) > 0 {
+		data["dropped_experiments"] = r.Plan.DroppedExperiments
+	}
+	if len(r.Plan.ReparentedNodes) > 0 {
+		data["reparented_nodes"] = r.Plan.ReparentedNodes
+	}
+	if len(r.Plan.ReparentedWorkflows) > 0 {
+		data["reparented_workflows"] = r.Plan.ReparentedWorkflows
+	}
 }
 
 // removeLoopFromApp removes a loop/workflow from the caller's tenant app:
-// strips it from xpcloud.yaml::loops[] (and the manifest.json mirror) and
-// ARCHIVES its cycle history into .xp/.trash (never destroys it). Shared by
-// MeLoopDelete (HTTP) and the delete_loop chatbox tool. Returns
-// (remaining, intentID, httpStatus, retCode, message); status==200 means
-// success, and a non-empty intentID means it was QUEUED, not done.
+// strips it from the spec (planWorkflowDelete — a comment-preserving
+// yaml.Node edit that also re-parents its children and, with force, drops its
+// experiments), mirrors manifest.json::loops[], and ARCHIVES its cycle history
+// into .xp/.trash (never destroys it). Shared by MeLoopDelete (HTTP) and the
+// delete_loop chatbox tool.
 //
 // identity mounts no tenant volume; the scheduler can see the disk. For an
-// install only it can see, the removal is a `remove_loop` intent. The checks
-// identity CAN make from the spec it reads (unknown loop, last loop) still
-// answer immediately; the picker makes them again against the real file.
-func removeLoopFromApp(userID, app, loop string) (int, string, int, int, string) {
+// install only it can see, the checks identity CAN make from the spec it reads
+// (unknown workflow, last one, chain, experiments) answer immediately, in
+// words, and the removal is queued as a `remove_loop` intent carrying `force`.
+// The scheduler re-runs the same plan on the spec on disk (LumidOS
+// me_intent_picker.py _plan_workflow_delete, a mirror of planWorkflowDelete),
+// edits it, mirrors the manifest and archives the cycle history.
+//
+// Version skew: a scheduler older than that LumidOS change only reads
+// `loops:`, and refuses a simple-scheme remove_loop ("declares no loop") or
+// ignores `force`. So unless LUMID_SCHEDULER_REMOVES_WORKFLOWS says the
+// scheduler is new (schedulerRemovesWorkflows), a delete that is not a plain
+// legacy `loops:` removal still goes as an app_file_write of the rewritten
+// spec, checked by base_sha against the bytes identity planned on — which
+// leaves the workflow's past runs where they are.
+func removeLoopFromApp(userID, app, loop string, force bool) loopRemoval {
 	if !slugRe.MatchString(app) || loop == "" {
-		return 0, "", http.StatusBadRequest, 1400, "invalid app or loop"
+		return loopRemovalFail(http.StatusBadRequest, 1400, "invalid app or loop")
 	}
 	appDir, direct, viaIntent, _ := ownerWriteTarget(userID, app)
 	if viaIntent {
 		if !safeSeg(loop) {
-			return 0, "", http.StatusBadRequest, 1400, "invalid loop"
+			return loopRemovalFail(http.StatusBadRequest, 1400, "invalid loop")
 		}
-		if b := readAppSpecBytes(userID, app, resolveAppDir(userID, app)); len(b) > 0 {
-			var doc map[string]any
-			if yaml.Unmarshal(b, &doc) == nil {
-				if _, status, code, msg := specLoopsWithout(doc, app, loop); status != http.StatusOK {
-					return 0, "", status, code, msg
-				}
+		// The tenant's own bytes first (applied write overlay, then the
+		// scheduler's echo of the install); the published bundle last.
+		b := readAppSpecBytes(userID, app, "")
+		if len(b) == 0 {
+			b = readAppSpecBytes(userID, app, resolveAppDir(userID, app))
+		}
+		var plan *workflowDeletePlan
+		if len(b) > 0 {
+			p, status, code, msg := planWorkflowDelete(b, app, loop, force)
+			switch {
+			case status == http.StatusOK:
+				plan = p
+			case status != http.StatusInternalServerError:
+				return loopRemovalFail(status, code, msg)
 			}
+			// Unparseable here: leave the verdict to the scheduler.
 		}
-		id, err := insertIntent("remove_loop", userID, map[string]any{"app": app, "loop": loop})
+		if plan != nil && !plan.onlyRemovesLegacyLoop() && !schedulerRemovesWorkflows() {
+			id, _, err := queueAppFileWrite(userID, app, appFileSpecRel, "write", string(plan.Out), contentSHA(b))
+			if err != nil {
+				if errors.Is(err, errAppFileTooBig) {
+					return loopRemovalFail(http.StatusRequestEntityTooLarge, 1413, err.Error())
+				}
+				return loopRemovalFail(http.StatusInternalServerError, 1500, "queue intent: "+err.Error())
+			}
+			return loopRemoval{Remaining: plan.Remaining, IntentID: id, Status: http.StatusOK, Plan: plan, SpecWrite: true}
+		}
+		payload := map[string]any{"app": app, "loop": loop}
+		if force {
+			payload["force"] = true
+		}
+		id, err := insertIntent("remove_loop", userID, payload)
 		if err != nil {
-			return 0, "", http.StatusInternalServerError, 1500, "queue intent: " + err.Error()
+			return loopRemovalFail(http.StatusInternalServerError, 1500, "queue intent: "+err.Error())
 		}
-		return 0, id, http.StatusOK, 0, ""
+		r := loopRemoval{IntentID: id, Status: http.StatusOK, Plan: plan}
+		if plan != nil {
+			r.Remaining = plan.Remaining
+		}
+		return r
 	}
 	if !direct {
-		return 0, "", http.StatusNotFound, 1404,
-			"app not found in your account (operator-shared apps can't be edited)"
+		return loopRemovalFail(http.StatusNotFound, 1404,
+			"app not found in your account (operator-shared apps can't be edited)")
 	}
+	return removeLoopInDir(userID, app, appDir, loop, force)
+}
+
+// schedulerRemovesWorkflows reports whether the scheduler draining intents
+// runs a remove_loop that deletes simple-scheme workflows, honours `force` and
+// keeps the graph consistent (LumidOS fix/remove-loop-simple-scheme). Set
+// LUMID_SCHEDULER_REMOVES_WORKFLOWS=1 once EVERY scheduler that drains
+// me_app_intents runs it; until then deletes other than a plain legacy
+// `loops:` removal stay spec writes, which work against any scheduler.
+func schedulerRemovesWorkflows() bool {
+	return truthyParam(os.Getenv("LUMID_SCHEDULER_REMOVES_WORKFLOWS"))
+}
+
+// removeLoopInDir is the direct (tenant tree mounted) half of
+// removeLoopFromApp: rewrite the spec where SpecWritePath says (the
+// .xpcloud.yaml dotfile), mirror manifest.json, archive the cycle history.
+func removeLoopInDir(userID, app, appDir, loop string, force bool) loopRemoval {
 	xpPath, _ := ResolveSpecPath(appDir)
 	b, err := os.ReadFile(xpPath)
 	if err != nil {
-		return 0, "", http.StatusNotFound, 1404,
-			"app not found in your account (operator-shared apps can't be edited)"
+		return loopRemovalFail(http.StatusNotFound, 1404,
+			"app not found in your account (operator-shared apps can't be edited)")
 	}
-	var doc map[string]any
-	if err := yaml.Unmarshal(b, &doc); err != nil {
-		return 0, "", http.StatusInternalServerError, 1500, "parse xpcloud.yaml: " + err.Error()
-	}
-	kept, status, code, msg := specLoopsWithout(doc, app, loop)
+	plan, status, code, msg := planWorkflowDelete(b, app, loop, force)
 	if status != http.StatusOK {
-		return 0, "", status, code, msg
-	}
-	doc["loops"] = kept
-	out, err := yaml.Marshal(doc)
-	if err != nil {
-		return 0, "", http.StatusInternalServerError, 1500, "marshal: " + err.Error()
+		return loopRemovalFail(status, code, msg)
 	}
 	specOut := SpecWritePath(appDir)
-	if err := os.WriteFile(specOut, out, 0o644); err != nil {
-		return 0, "", http.StatusInternalServerError, 1500, "write xpcloud.yaml: " + err.Error()
+	tmp := specOut + ".tmp"
+	if err := os.WriteFile(tmp, plan.Out, 0o644); err != nil {
+		return loopRemovalFail(http.StatusInternalServerError, 1500, "write xpcloud.yaml: "+err.Error())
+	}
+	if err := os.Rename(tmp, specOut); err != nil {
+		_ = os.Remove(tmp)
+		return loopRemovalFail(http.StatusInternalServerError, 1500, "write xpcloud.yaml: "+err.Error())
 	}
 	if xpPath != specOut {
 		_ = os.Remove(xpPath) // don't orphan a pre-existing legacy spec file
@@ -177,33 +285,7 @@ func removeLoopFromApp(userID, app, loop string) (int, string, int, int, string)
 			_ = os.RemoveAll(srcCycles) // fallback: still remove from the live tree
 		}
 	}
-	return len(kept), "", http.StatusOK, 0, ""
-}
-
-// specLoopsWithout returns the spec's loops[] minus `loop`, or the refusal:
-// 404 for an unknown loop, 409 for the last one (an app with zero
-// workflows is meaningless — delete the app instead).
-func specLoopsWithout(doc map[string]any, app, loop string) ([]any, int, int, string) {
-	rawLoops, _ := doc["loops"].([]any)
-	kept := make([]any, 0, len(rawLoops))
-	found := false
-	for _, l := range rawLoops {
-		lm, _ := l.(map[string]any)
-		name, _ := lm["name"].(string)
-		if name == loop {
-			found = true
-			continue
-		}
-		kept = append(kept, l)
-	}
-	if !found {
-		return nil, http.StatusNotFound, 1404, "workflow '" + loop + "' not found in " + app
-	}
-	if len(kept) == 0 {
-		return nil, http.StatusConflict, 1409,
-			"can't remove the last workflow — delete the app instead"
-	}
-	return kept, http.StatusOK, 0, ""
+	return loopRemoval{Remaining: plan.Remaining, Status: http.StatusOK, Plan: plan}
 }
 
 // readAppVersion reads an app's version from manifest.json (preferred) or
@@ -220,7 +302,7 @@ func readAppVersion(appDir string) string {
 		}
 	}
 	specPath, _ := ResolveSpecPath(appDir)
-	if b, err := os.ReadFile(specPath); err == nil {
+	if b, err := readSpecAware(specPath); err == nil {
 		var m struct {
 			Version string `yaml:"version"`
 		}
@@ -269,6 +351,9 @@ type DatasetRef struct {
 	ID      string `json:"id,omitempty"`
 	Repo    string `json:"repo,omitempty"`
 	Version string `json:"version,omitempty"`
+	// Table is a Data Warehouse table the app reads (`data: source: table:<schema>.<name>`,
+	// services 4a): listed, never mounted or copied.
+	Table string `json:"table,omitempty"`
 }
 
 // readAppDatasets parses the app's TOP-LEVEL `datasets:` block (xpcloud.yaml) —
@@ -279,7 +364,7 @@ type DatasetRef struct {
 // row.Datasets; this is the richer repo+version detail.
 func readAppDatasets(appDir string) []DatasetRef {
 	specPath, _ := ResolveSpecPath(appDir)
-	b, err := os.ReadFile(specPath)
+	b, err := readSpecAware(specPath)
 	if err != nil {
 		return nil
 	}
@@ -290,11 +375,13 @@ func readAppDatasets(appDir string) []DatasetRef {
 // lets the cross-node fallback populate the Data tab's mounted-dataset detail
 // for a tenant app identity can't read from disk.
 func readAppDatasetsBytes(b []byte) []DatasetRef {
+	b = normalizeSpecBytes(b, "") // the simple scheme reads as legacy (spec_v2.go)
 	var doc struct {
 		Datasets []struct {
 			ID      string `yaml:"id"`
 			Repo    string `yaml:"repo"`
 			Version string `yaml:"version"`
+			Table   string `yaml:"table"`
 		} `yaml:"datasets"`
 	}
 	if yaml.Unmarshal(b, &doc) != nil {
@@ -302,10 +389,10 @@ func readAppDatasetsBytes(b []byte) []DatasetRef {
 	}
 	out := make([]DatasetRef, 0, len(doc.Datasets))
 	for _, d := range doc.Datasets {
-		if d.ID == "" && d.Repo == "" {
+		if d.ID == "" && d.Repo == "" && d.Table == "" {
 			continue
 		}
-		out = append(out, DatasetRef{ID: d.ID, Repo: d.Repo, Version: d.Version})
+		out = append(out, DatasetRef{ID: d.ID, Repo: d.Repo, Version: d.Version, Table: d.Table})
 	}
 	return out
 }
@@ -354,11 +441,26 @@ type WorkflowRow struct {
 	ExperimentIDs []string `json:"experiment_ids,omitempty"`
 	LastRunTS     float64  `json:"last_run_ts,omitempty"`
 	LastRunOK     *bool    `json:"last_run_ok,omitempty"`
-	NextRunTS     float64  `json:"next_run_ts,omitempty"`
-	Description   string   `json:"description,omitempty"`
-	Engine        string   `json:"engine,omitempty"` // "runner_steps" | "command:<verb>" (scheduled)
-	StepCount     int      `json:"step_count,omitempty"`
-	N8nID         string   `json:"n8n_id,omitempty"` // for kind=visual
+	// The experiment version the last run ran, when it ran one (see RunRow.Version).
+	LastRunVersion string `json:"last_run_version,omitempty"`
+	// Whether the run before the last succeeded: the run spark says it for a
+	// journal-backed install; a cloud install has no spark, only this.
+	PrevRunOK   *bool   `json:"prev_run_ok,omitempty"`
+	NextRunTS   float64 `json:"next_run_ts,omitempty"`
+	Description string  `json:"description,omitempty"`
+	// The workflow graph (2026-11-25, spec_v2.go). Title is the human name;
+	// Parent the workflow this is a variant of; Node the child node it sits in;
+	// Role "helper" folds it into its parent on the graph; Feedback the ordered
+	// feedback steps + metrics. All read from the spec: graph edits are spec
+	// edits (PUT /config), the one write identity can see on UKS.
+	Title     string `json:"title,omitempty"`
+	Parent    string `json:"parent,omitempty"`
+	Node      string `json:"node,omitempty"`
+	Role      string `json:"role,omitempty"`
+	Feedback  []any  `json:"feedback,omitempty"`
+	Engine    string `json:"engine,omitempty"` // "runner_steps" | "command:<verb>" (scheduled)
+	StepCount int    `json:"step_count,omitempty"`
+	N8nID     string `json:"n8n_id,omitempty"` // for kind=visual
 	// Sparkline of recent run states (W5+ visual polish). One char per
 	// run, oldest→newest, last 14 runs max. Encoding: "."=skipped,
 	// "✓"=succeeded, "✗"=failed, "·"=running. The UI renders these as
@@ -455,7 +557,7 @@ func MeWorkflows(c *gin.Context) {
 	// 1. Scheduled — the caller's tenant tree + operator-shared xpio loops.
 	if kindFilter == "" || kindFilter == "scheduled" {
 		wg.Add(1)
-		go func() { defer wg.Done(); sched = scheduledWorkflows(userID) }()
+		go func() { defer wg.Done(); sched = scheduledWorkflowsCached(userID) }()
 	}
 	// 2. Visual — n8n. Soft-fail on unauthenticated (W1 norm); empty until the
 	//    user signs into n8n directly.
@@ -486,6 +588,16 @@ func MeWorkflows(c *gin.Context) {
 			}
 		}
 		rows = kept
+	}
+
+	// A run pressed and not finished marks its workflow running from the press
+	// (the cycle-dir check above sees nothing on a cloud pod).
+	if live := inFlightWorkflows(userID, time.Now()); len(live) > 0 {
+		for i := range rows {
+			if rows[i].Kind == "scheduled" && live[rows[i].App+":"+rows[i].Name] {
+				rows[i].Running = true
+			}
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -574,6 +686,7 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 				if L.Name == "" {
 					continue
 				}
+
 				if s, ok := scheduleMap[L.Name]; ok {
 					L.Schedule = s
 				}
@@ -614,6 +727,11 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 					Version:      appVersion,
 					LastRunTS:    s.LastRunTS,
 					Description:  L.Description,
+					Title:        L.DisplayName,
+					Parent:       L.Parent,
+					Node:         L.Node,
+					Role:         L.Role,
+					Feedback:     L.Feedback,
 					Engine:       engine,
 					StepCount:    len(L.Steps),
 					CostCentsMTD: costMap[e.Name()+"."+L.Name],
@@ -669,9 +787,10 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 				// for tenant loops (frozen at the last operator run). The
 				// per-app journal is the real run log — prefer it so
 				// last-run reflects what actually ran.
-				if jts, jok, ok := lastRunFromJournal(journalPath, L.Name); ok {
+				if jts, jok, jver, ok := lastRunFromJournal(journalPath, L.Name); ok {
 					row.LastRunTS = jts
 					row.LastRunOK = &jok
+					row.LastRunVersion = jver
 				}
 				// ...and the DB run record, which is the only source that
 				// crosses nodes. The journal lives on the scheduler's PVC that
@@ -679,7 +798,12 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 				// simply absent — an interactive @trigger cycle would report
 				// "never ran" forever. Newest of the two wins, so a real
 				// scheduled run is never masked by an older interactive one.
-				if dts, dok, ok := lastRunFromDB(userID, e.Name(), L.Name); ok && dts > row.LastRunTS {
+				if dts, dok, dver, dprev, ok := lastRunDetailFromDB(userID, e.Name(), L.Name); ok && dts >= row.LastRunTS {
+					row.PrevRunOK = dprev
+					// >=: the same run in both sources — the store may know its version.
+					if dts > row.LastRunTS || row.LastRunVersion == "" {
+						row.LastRunVersion = dver
+					}
 					row.LastRunTS = dts
 					row.LastRunOK = &dok
 				}
@@ -720,7 +844,7 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 		// in global Runs — yet the Workflows page and the New-study picker
 		// showed only the 13 shipped loops, and the run's deep link fell back
 		// to another workflow (LQ-20261006-04).
-		spec := readAppSpecBytes(userID, app, "")
+		spec := readAppSpecForParse(userID, app, "")
 		if len(spec) == 0 {
 			continue
 		}
@@ -734,6 +858,8 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 		_ = yaml.Unmarshal(spec, &ver)
 		dsDetail := readAppDatasetsBytes(spec) // mounted dataset repos → Data tab
 		measureByLoop := readYamlLoopMeasurementBytes(spec)
+		// Pause / resume / reschedule the scheduler applied on its own disk.
+		patches := loopPatches(userID, app)
 		for _, L := range loops {
 			if L.Name == "" {
 				continue
@@ -755,6 +881,11 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 				Tenant:         true,
 				Version:        ver.Version,
 				Description:    L.Description,
+				Title:          L.DisplayName,
+				Parent:         L.Parent,
+				Node:           L.Node,
+				Role:           L.Role,
+				Feedback:       L.Feedback,
 				Engine:         engine,
 				StepCount:      len(L.Steps),
 				Datasets:       []string(L.Datasets),
@@ -770,9 +901,19 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 			// The only run evidence that survives the node boundary. Without
 			// it an app whose loop is @trigger — "it runs when you talk" —
 			// showed last_run_ts: null however many turns it had served.
-			if dts, dok, okRun := lastRunFromDB(userID, app, L.Name); okRun {
+			if p, ok := patches[L.Name]; ok {
+				if p.Enabled != nil {
+					row.Enabled = *p.Enabled
+				}
+				if p.Schedule != nil {
+					row.Trigger = *p.Schedule
+				}
+			}
+			if dts, dok, dver, dprev, okRun := lastRunDetailFromDB(userID, app, L.Name); okRun {
+				row.PrevRunOK = dprev
 				row.LastRunTS = dts
 				row.LastRunOK = &dok
+				row.LastRunVersion = dver
 			}
 			out = append(out, row)
 		}
@@ -783,15 +924,25 @@ func scheduledWorkflows(userID string) []WorkflowRow {
 // tenantInstalledAppNames returns the caller's installed app names from the
 // me-intents DB queue (the node-agnostic install registry). Used by the
 // cross-node workflow fallback since identity can't enumerate the tenant PVC.
+//
+// A completed `new_app` (Studio "+ New app") is an install too: it made the
+// app in the caller's tree. Counting only `install` left every brand-new app
+// unwritable — no install row and no runs yet, so ownerWriteTarget found no
+// owner path and every edit (goal, workflows, data) failed 403 "operator-shared
+// (read-only)" (2026-11-29, found walking step 1 of building an app).
 func tenantInstalledAppNames(userSub string) []string {
 	var rows []models.MeAppIntent
 	if err := common.DB.
-		Where("user_sub = ? AND action = ? AND status = ?", userSub, "install", "done").
+		// restore_app: a restored app is installed again (2026-12-03) — without
+		// it here the app is never CANDIDATE for the spec backfill below, so its
+		// loops stayed missing however correct the spec was.
+		Where("user_sub = ? AND action IN ? AND status = ?", userSub, []string{"install", "new_app", "restore_app"}, "done").
 		Order("created_at desc").Limit(200).Find(&rows).Error; err != nil {
 		return nil
 	}
 	seen := map[string]bool{}
 	var names []string
+	installedAt := map[string]time.Time{} // newest completed install per app (rows are newest first)
 	for i := range rows {
 		var payload map[string]any
 		if rows[i].Payload != "" {
@@ -800,6 +951,7 @@ func tenantInstalledAppNames(userSub string) []string {
 		if n := installAppName(payload); n != "" && !seen[n] {
 			seen[n] = true
 			names = append(names, n)
+			installedAt[n] = rows[i].CreatedAt
 		}
 	}
 	// Intent history is not the whole truth: an install that predates the
@@ -822,7 +974,95 @@ func tenantInstalledAppNames(userSub string) []string {
 			}
 		}
 	}
-	return names
+	return dropUninstalled(userSub, names, installedAt)
+}
+
+// dropUninstalled removes apps the user has since uninstalled. Neither source
+// above ever forgot an app: a done `install` intent and a run record both
+// outlive an uninstall, so an uninstalled app's workflows stayed on the
+// Workflows page indefinitely (admin's two e2e copies, 2026-11-28, 19 rows a
+// quarter of an hour after the uninstall). An app is gone when its newest done
+// `uninstall` is newer than both its newest install and its newest run; a
+// reinstall, or a run after the uninstall, brings it back.
+func dropUninstalled(userSub string, names []string, installedAt map[string]time.Time) []string {
+	if len(names) == 0 || common.DB == nil {
+		return names
+	}
+	var rows []models.MeAppIntent
+	if err := common.DB.
+		Where("user_sub = ? AND action IN ? AND status = ?", userSub, []string{"uninstall", "restore_app"}, "done").
+		Order("created_at desc").Limit(400).Find(&rows).Error; err != nil || len(rows) == 0 {
+		return names
+	}
+	return dropUninstalledRows(rows, names, installedAt)
+}
+
+// dropUninstalledRows is the decision, without the database — so it can be
+// tested, and so a lifecycle action that changes "is this app gone" has one
+// place to land. `rows` MUST be newest-first.
+//
+// A RESTORE counts as well as an uninstall (2026-12-03): an app brought back
+// from .xp/.trash kept its rows dropped, so the restored bundle listed in My
+// Apps with no workflow at all and its graph said "2 workflows" while showing
+// nothing. The app is gone only if the newest uninstall is after BOTH the
+// newest install and the newest restore, and after the last run — a reinstall,
+// a restore, or a run after the uninstall each bring it back.
+func dropUninstalledRows(rows []models.MeAppIntent, names []string, installedAt map[string]time.Time) []string {
+	uninstalledAt := map[string]time.Time{}
+	restoredAt := map[string]time.Time{}
+	for i := range rows {
+		var payload map[string]any
+		if rows[i].Payload != "" {
+			_ = json.Unmarshal([]byte(rows[i].Payload), &payload)
+		}
+		app, _ := payload["app"].(string)
+		app = strings.TrimSpace(app)
+		if app == "" {
+			continue
+		}
+		dest := uninstalledAt
+		if rows[i].Action == "restore_app" {
+			dest = restoredAt
+		}
+		if _, ok := dest[app]; !ok { // newest wins (rows are newest first)
+			dest[app] = rows[i].CreatedAt
+		}
+	}
+	userSub := ""
+	if len(rows) > 0 {
+		userSub = rows[0].UserSub
+	}
+	kept := names[:0:0]
+	for _, n := range names {
+		at, gone := uninstalledAt[n]
+		if !gone {
+			kept = append(kept, n)
+			continue
+		}
+		if r, ok := restoredAt[n]; ok && r.After(at) {
+			kept = append(kept, n)
+			continue
+		}
+		if at.After(installedAt[n]) && at.After(lastRunAt(userSub, n)) {
+			continue
+		}
+		kept = append(kept, n)
+	}
+	return kept
+}
+
+// lastRunAt is the newest recorded run of one app for one user (zero if none).
+func lastRunAt(userSub, app string) time.Time {
+	if common.DB == nil { // unit tests, and a boot without a database
+		return time.Time{}
+	}
+	var ts int64
+	if err := common.DB.Model(&models.MeAppRun{}).
+		Where("user_sub = ? AND app = ?", userSub, app).
+		Select("COALESCE(MAX(run_ts), 0)").Scan(&ts).Error; err != nil || ts <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(ts, 0)
 }
 
 // visualWorkflows hits the n8n REST API and maps the result to
@@ -968,16 +1208,17 @@ func lastRunRecovered(journalPath, loop string) bool {
 	return rec
 }
 
-func lastRunFromJournal(journalPath, loop string) (float64, bool, bool) {
+func lastRunFromJournal(journalPath, loop string) (float64, bool, string, bool) {
 	f, err := os.Open(journalPath)
 	if err != nil {
-		return 0, false, false
+		return 0, false, "", false
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	var bestTs float64
 	var bestOk bool
+	bestVer := ""
 	found := false
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -996,10 +1237,11 @@ func lastRunFromJournal(journalPath, loop string) (float64, bool, bool) {
 			bestTs = ts
 			ok, _ := row["ok"].(bool)
 			bestOk = ok
+			bestVer = runVersionOf(row)
 			found = true
 		}
 	}
-	return bestTs, bestOk, found
+	return bestTs, bestOk, bestVer, found
 }
 
 // buildRunSpark returns just the char string (back-compat shim).
@@ -1216,27 +1458,7 @@ func MeWorkflowDetail(c *gin.Context) {
 	app, loop := parts[0], parts[1]
 	// Read the app's xpcloud.yaml from tenant tree (or operator-shared
 	// as fallback) and surface the matching loop entry verbatim.
-	loops, src := readLoopsFromAnywhere(userID, app)
-	// Cross-node fallback: identity can't read a tenant kind=agent app's PVC,
-	// so readLoopsFromAnywhere is empty → detail 404'd even though the loop
-	// exists. Pull loops from the caller's PUBLISHED xp.io spec.
-	// A draft composed on a cloud pod exists only as a stage_app intent plus
-	// the me_app_specs row compose wrote for it (stageDraftApp) — it has no
-	// published spec, so read that row before asking xp.io.
-	if len(loops) == 0 {
-		if row := storedAppSpec(userID, app); row != nil {
-			if pl, err := readYamlLoopsBytes([]byte(row.SpecYAML)); err == nil && len(pl) > 0 {
-				loops, src = pl, "installed"
-			}
-		}
-	}
-	if len(loops) == 0 {
-		if spec, okf := fetchRepoSpecYAML(userID, app); okf {
-			if pl, err := readYamlLoopsBytes(spec); err == nil {
-				loops, src = pl, "xpcloud"
-			}
-		}
-	}
+	loops, src := readLoopsForDetail(userID, app)
 	for _, L := range loops {
 		if L.Name == loop {
 			c.JSON(http.StatusOK, gin.H{
@@ -1415,6 +1637,32 @@ func appendUnique(arr []string, s string) []string {
 // readLoopsFromAnywhere tries the user's tenant copy first, then the
 // operator-shared copy. Returns the loops list + a label describing
 // where it came from ("tenant" | "operator-shared").
+// readLoopsForDetail is readLoopsFromAnywhere plus the cross-node fallbacks a
+// tenant app needs: identity can't read a tenant kind=agent app's PVC, so the
+// local read is empty even though the loop exists. Then read the caller's
+// stored spec (Studio edits and drafts land in me_app_specs), then the
+// PUBLISHED xp.io spec. Shared by the workflow detail page and the chat's
+// workflow_detail tool, which used to answer "workflow not found" for every
+// tenant workflow (the chat then said it had no way to read a run history).
+func readLoopsForDetail(userID, app string) ([]rawLoop, string) {
+	loops, src := readLoopsFromAnywhere(userID, app)
+	if len(loops) == 0 {
+		if row := storedAppSpec(userID, app); row != nil {
+			if pl, err := readYamlLoopsBytes([]byte(row.SpecYAML)); err == nil && len(pl) > 0 {
+				loops, src = pl, "installed"
+			}
+		}
+	}
+	if len(loops) == 0 {
+		if spec, okf := fetchRepoSpecForParse(userID, app); okf {
+			if pl, err := readYamlLoopsBytes(spec); err == nil {
+				loops, src = pl, "xpcloud"
+			}
+		}
+	}
+	return loops, src
+}
+
 func readLoopsFromAnywhere(userID, app string) ([]rawLoop, string) {
 	tenantSpec, _ := ResolveSpecPath(filepath.Join(tenantAppsDir(userID), app))
 	operatorSpec, _ := ResolveSpecPath(filepath.Join(operatorHome(), ".xp", "apps", app))

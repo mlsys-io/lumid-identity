@@ -96,6 +96,10 @@ var (
 // minting a fresh one when the cached token is near expiry. Deliberately
 // bypasses canGrant + the mint rate limit: policy is "every user gets the
 // sandbox", and these rows are hidden from the user's token list.
+// claudeSandboxScopes: the model routes plus xp.io git (private clone/push of the
+// user's app repos from the chatbox sandbox; CLAUDE-CODE.md section 9).
+var claudeSandboxScopes = []string{"claude:proxy", "xp:git"}
+
 func claudeSandboxPAT(userID string) (string, error) {
 	sandboxPATMu.Lock()
 	if e, ok := sandboxPATCache[userID]; ok && time.Until(e.exp) > claudeSandboxPATFresh {
@@ -122,7 +126,7 @@ func claudeSandboxPAT(userID string) (string, error) {
 
 	exp := time.Now().Add(claudeSandboxPATTTL)
 	cleartext, _, err := mintPATForUser(userID, "claude sandbox (auto)",
-		[]string{"claude:proxy"}, &exp, claudeSandboxSource)
+		claudeSandboxScopes, &exp, claudeSandboxSource)
 	if err != nil {
 		return "", err
 	}
@@ -316,6 +320,17 @@ func InterruptClaudeTurn(ctx context.Context, turnID, userID string) error {
 // Fail toward the RESTRICTIVE-looking answer being explicit: a typo'd "Plan"
 // silently runs an ordinary, fully-privileged turn, which is why the response
 // header is read back below instead of trusting that this was honoured.
+func chatToolProfile() string {
+	switch v := strings.ToLower(strings.TrimSpace(os.Getenv("CHAT_TOOL_PROFILE"))); v {
+	case "", "core":
+		return "core"
+	case "safe", "all":
+		return v
+	default: // "off" or anything unrecognised: let the sandbox pick its default
+		return ""
+	}
+}
+
 func planOnly(mode string) string {
 	if mode == "plan" {
 		return "plan"
@@ -339,6 +354,7 @@ func streamClaudeCodeViaProxy(
 	if model == "" {
 		model = "sonnet"
 	}
+	tm := chatTimerFrom(ctx) // nil off the stream path; methods are nil-safe
 	// Session continuity: resume the prior claude CLI session when the
 	// client passes one back. Only sessions THIS user was previously
 	// issued (recorded by recordClaudeSession below) are honored —
@@ -347,10 +363,13 @@ func streamClaudeCodeViaProxy(
 	if sessionID != "" && !userOwnsClaudeSession(userID, sessionID) {
 		sessionID = ""
 	}
+	tm.mark("session_check")
 	pat, err := claudeSandboxPAT(userID)
 	if err != nil {
+		tm.report("sandbox_pat_error")
 		return fmt.Errorf("sandbox credential mint failed: %w", err)
 	}
+	tm.mark("sandbox_pat")
 	// Pre-assign the session UUID on a fresh run so the id is known BEFORE the
 	// stream starts, instead of being scraped out of system/init.
 	newSessionID := ""
@@ -358,7 +377,8 @@ func streamClaudeCodeViaProxy(
 		newSessionID = uuid.NewString()
 		recordClaudeSession(userID, newSessionID)
 	}
-	body, _ := json.Marshal(map[string]any{
+	tm.mark("session_record")
+	reqBody := map[string]any{
 		"messages":        proxyMessages(messages),
 		"model":           model,
 		"system":          systemPrompt,
@@ -371,7 +391,20 @@ func streamClaudeCodeViaProxy(
 		"cluster_id":      scope.ClusterID,
 		"data_app":        scope.DataApp,
 		"permission_mode": planOnly(permissionMode),
-	})
+	}
+	// repo_ref moves the sandbox's working copy to this thread's branch
+	// (cc/<thread>); only set for an app the caller owns (chatRepoRef).
+	if ref := repoRefFrom(ctx); ref != "" {
+		reqBody["repo_ref"] = ref
+	}
+	// Default MCP tool set for a chat turn: a small core (~2.6k tokens instead
+	// of ~11k) with lumid_more_tools to widen it. Older sandbox images ignore
+	// the field (they run the full safe set), so rollout order does not matter.
+	// CHAT_TOOL_PROFILE=safe|all overrides it; "off" omits the field entirely.
+	if tp := chatToolProfile(); tp != "" {
+		reqBody["tool_profile"] = tp
+	}
+	body, _ := json.Marshal(reqBody)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		claudeSandboxURL()+"/claude/stream", bytes.NewReader(body))
@@ -408,12 +441,16 @@ func streamClaudeCodeViaProxy(
 
 	// No client-level timeout — the stream runs until claude finishes
 	// (the sandbox enforces its own per-session hard timeout).
+	tm.mark("encode")
 	resp, err := http.DefaultClient.Do(req)
 	close(headersDone)
 	<-pingerDone
+	tm.mark("sandbox_hdr")
 	if err != nil {
+		tm.report("sandbox_unreachable")
 		return fmt.Errorf("claude sandbox unreachable at %s: %w", claudeSandboxURL(), err)
 	}
+	tm.report(fmt.Sprintf("sandbox_%d", resp.StatusCode))
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		// Typed so the client can back off and auto-retry instead of
@@ -458,6 +495,21 @@ func streamClaudeCodeViaProxy(
 
 	tr := newClaudeTranslator(userID, emit)
 	tr.stopped = func() bool { return claudeTurnInterrupted(turnID, turn) }
+	if turnID != "" {
+		tr.onRunaway = func(steps int) {
+			log.Printf("claude turn %s user=%s: runaway brake after %d search calls", turnID, userID, steps)
+			// Mark it ours first, so the terminal event reads "stopped", not an
+			// internal error; then ask the sandbox to stop cooperatively.
+			markLocalStop(turnID, userID)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				if err := InterruptClaudeTurn(ctx, turnID, userID); err != nil {
+					log.Printf("claude turn %s: runaway interrupt: %v", turnID, err)
+				}
+			}()
+		}
+	}
 
 	// Read lines on a goroutine so the main loop can also fire heartbeats.
 	// All emit() calls stay on THIS goroutine — the SSE writer is not
@@ -559,6 +611,16 @@ type claudeTranslator struct {
 	// notice may reach the client.
 	sentTerminal bool
 
+	// The runaway brake (2026-12-03, "harden the chatbox as a control plane"):
+	// consecutive shell / file-search calls since the last Studio or LumidOS
+	// tool (or a workspace edit). A chat asked for something no tool did once
+	// spent ~60 such calls grepping the sandbox — and other sessions'
+	// transcripts — before dying. At runawayLimit the turn is told why and
+	// interrupted. onRunaway is set by the streamer (it knows the turn id).
+	searchRun int
+	braked    bool
+	onRunaway func(steps int)
+
 	toolNameByID map[string]string // tool_use id → name, for the later tool_result
 	// tool_use id → arguments. The tool_result message carries none, so without
 	// this a resumed/reordered stream reaches the client with no command or
@@ -598,6 +660,43 @@ func (t *claudeTranslator) noteUnknown(where, kind string) {
 	}
 	t.unknownSeen[where+"/"+kind] = true
 	log.Printf("claude translator: unhandled %s event %q (user=%s) — CLI vocabulary moved; see BUILD.md event-shape contract", where, kind, t.userID)
+}
+
+// runawayLimit is how many shell / file-search calls in a row a Studio chat
+// turn may make without one Studio or LumidOS tool. Measured on real turns: a
+// productive one interleaves them within a handful of calls; the runaway on
+// 2026-12-03 made ~60 in a row.
+const runawayLimit = 25
+
+// searchTools are Claude Code's built-ins that explore the sandbox. Edits
+// (Edit/Write/MultiEdit/NotebookEdit) are progress, not search, and reset the run.
+var searchTools = map[string]bool{"Bash": true, "Grep": true, "Glob": true, "Read": true, "LS": true}
+
+// noteToolForBrake counts one tool call; it reports true when the turn has just
+// been braked (the caller stops processing the event).
+func (t *claudeTranslator) noteToolForBrake(name string) bool {
+	if t.braked {
+		return false
+	}
+	if !searchTools[name] {
+		t.searchRun = 0
+		return false
+	}
+	t.searchRun++
+	if t.searchRun < runawayLimit {
+		return false
+	}
+	t.braked = true
+	t.emit(map[string]any{"type": "error", "message": runawayWords(t.searchRun)})
+	if t.onRunaway != nil {
+		t.onRunaway(t.searchRun)
+	}
+	return false
+}
+
+// runawayWords is what the person reads when the brake stops a turn.
+func runawayWords(steps int) string {
+	return fmt.Sprintf("Stopped: the agent searched the sandbox %d times in a row without using a Studio tool, so it had likely lost its way. Ask again more specifically — name the app and workflow — or start a new chat.", steps)
 }
 
 func newClaudeTranslator(userID string, emit func(map[string]any) bool) *claudeTranslator {
@@ -666,6 +765,9 @@ func (t *claudeTranslator) handle(event map[string]any) bool {
 			t.toolNameByID[id] = name
 			if input != nil {
 				t.toolArgsByID[id] = input
+			}
+			if t.noteToolForBrake(name) {
+				return false
 			}
 			if !t.send(map[string]any{
 				"type": "tool_start",
@@ -982,7 +1084,7 @@ func (t *claudeTranslator) handleResult(event map[string]any) bool {
 		}
 	case "error_during_execution":
 		if msg == "" {
-			msg = "The agent stopped with an internal error."
+			msg = stoppedMidTurnWords(len(t.toolNameByID))
 		}
 	}
 	if msg == "" {
@@ -995,6 +1097,18 @@ func (t *claudeTranslator) handleResult(event map[string]any) bool {
 		msg = "Pooled Claude quota reached — usage windows and reset times are at lum.id/code. " + msg
 	}
 	return t.emit(map[string]any{"type": "error", "message": msg})
+}
+
+// stoppedMidTurnWords says what an error_during_execution with no text from
+// the CLI means to the person. After a long run of steps it is almost always a
+// turn that outgrew its room (2026-12-03: a variant request with no right tool
+// searched the sandbox for ~60 steps and ended as "stopped with an internal
+// error", which told the person nothing they could act on).
+func stoppedMidTurnWords(steps int) string {
+	if steps >= 20 {
+		return fmt.Sprintf("The agent stopped after %d steps without finishing an answer. A long search can run it out of room — ask again more narrowly, or start a new chat.", steps)
+	}
+	return "The agent stopped with an internal error."
 }
 
 // proxyMessages converts chatMessage slice to plain {role, content} maps.

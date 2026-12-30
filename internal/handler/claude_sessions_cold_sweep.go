@@ -120,6 +120,25 @@ func SweepColdSessions(opt ColdSweepOptions) (ColdSweepStats, error) {
 	return st, nil
 }
 
+// coldRetryWaits: how long to wait before each new try. A var so tests can shorten it.
+var coldRetryWaits = []time.Duration{time.Second, 5 * time.Second, 20 * time.Second}
+
+// retryBlob repeats one storage call. A run makes over 100,000 of them, and a single
+// error used to leave a whole session behind and fail the run (2026-12-03: one of
+// 799 turns, which moved at once when tried again). All these calls can be repeated.
+// "Not found" is an answer, not a failure.
+func retryBlob(call func() error) error {
+	err := call()
+	for _, wait := range coldRetryWaits {
+		if err == nil || errors.Is(err, common.ErrNotFound) {
+			break
+		}
+		time.Sleep(wait)
+		err = call()
+	}
+	return err
+}
+
 // moveSessionToCold copies and verifies every hot blob of one session, then
 // deletes exactly those hot keys. moved=false with a nil error means nothing
 // was left in the hot store (already moved by an earlier run).
@@ -134,10 +153,12 @@ func moveSessionToCold(conv string) (moved bool, objects, nbytes int64, err erro
 	for _, bk := range keys {
 		for _, suffix := range coldBlobSuffixes {
 			rel := bk + "/" + suffix
-			data, err := common.Blobs.Get(rel)
+			var data, back []byte
+			err := retryBlob(func() (e error) { data, e = common.Blobs.Get(rel); return e })
 			if errors.Is(err, common.ErrNotFound) {
 				// Not in hot: fine only if the cold tier already holds it.
-				if ok, cerr := common.ColdBlobs.Exists(rel); cerr != nil || !ok {
+				ok := false
+				if cerr := retryBlob(func() (e error) { ok, e = common.ColdBlobs.Exists(rel); return e }); cerr != nil || !ok {
 					return false, objects, nbytes, fmt.Errorf("%s missing from both tiers (cold err: %v)", rel, cerr)
 				}
 				continue
@@ -145,11 +166,10 @@ func moveSessionToCold(conv string) (moved bool, objects, nbytes int64, err erro
 			if err != nil {
 				return false, objects, nbytes, fmt.Errorf("hot get %s: %w", rel, err)
 			}
-			if err := common.ColdBlobs.Put(rel, data); err != nil {
+			if err := retryBlob(func() error { return common.ColdBlobs.Put(rel, data) }); err != nil {
 				return false, objects, nbytes, fmt.Errorf("cold put %s: %w", rel, err)
 			}
-			back, err := common.ColdBlobs.Get(rel)
-			if err != nil {
+			if err := retryBlob(func() (e error) { back, e = common.ColdBlobs.Get(rel); return e }); err != nil {
 				return false, objects, nbytes, fmt.Errorf("cold verify get %s: %w", rel, err)
 			}
 			if !bytes.Equal(back, data) {
@@ -161,7 +181,7 @@ func moveSessionToCold(conv string) (moved bool, objects, nbytes int64, err erro
 		}
 	}
 	for _, rel := range toDelete {
-		if err := common.Blobs.Delete(rel); err != nil {
+		if err := retryBlob(func() error { return common.Blobs.Delete(rel) }); err != nil {
 			// Copies are verified, so a leftover hot object is only wasted
 			// space; the next run sees both and deletes it again.
 			return true, objects, nbytes, fmt.Errorf("hot delete %s: %w", rel, err)

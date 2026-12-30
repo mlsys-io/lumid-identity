@@ -101,9 +101,27 @@ docs/unified-auth.md       the shared `lumid_auth` hook-library spec for consume
   CLI calls `POST /api/v1/identity/google-access-token` per use and caches the short-lived access
   token client-side. `GET …/google-grants` returns status only — never a token — so it is safe for
   the browser.
+- **A JWT is valid only for its audience** (2026-11-25). lum.id's own API (PATs, admin,
+  session-bearer, Google grants, OAuth authorize) accepts only `common.IdentityAudiences`
+  (`lumid-ecosystem`, `lumid-identity`, `lumid`) — use `common.VerifyIdentityJWT`, never bare
+  `VerifyJWT`, for any new auth check. `/oauth/introspect` takes the caller's `audience`
+  (form/JSON/`?audience=`/`X-Introspect-Audience`): with it, only that audience or
+  `lumid-ecosystem` is active; without it, only `lumid-ecosystem` plus the migration allowance
+  `INTROSPECT_UNBOUND_AUDIENCES` (default = the bridge audiences live consumers receive; logged
+  as `[introspect] UNBOUND aud=…`). OIDC id_tokens (aud = client_id) are never active at
+  introspect for another service. Goal: every consumer sends `audience`, then set the env to "".
 - **Internal bridge routes are gated by `X-Bridge-Secret`**, not by a user bearer
   (`internal_mint.go`, `/internal/me-intents`). The scheduler drains its intent queue this way
   because there is no shared filesystem between pods on UKS.
+  **Tenant cycles never hold that secret** (app code runs in the cycle, and the secret mints
+  tokens for ANY user). The daemon mints each tenant run an `lm_runref_*` refresh credential
+  (`run_credential.go`, `POST /internal/run-credential`, hashed, 6 h, bound to user + app +
+  intent); the cycle trades it at `POST /api/v1/run-credential/refresh` for its own 15-min
+  `lumid-ecosystem` bearer, and it authenticates ONLY the run-reporting `/internal` routes
+  (`runInternal` in router.go: usage/charge, me-intents/:id/result, app-signals/*, app-runs,
+  app-experiments), each of which must call `allowRunWrite`/`allowRunAppWrite` with the exact
+  sub/app it writes. It is not a PAT (prefix is not `lm_pat_`) and works nowhere else. A new
+  cycle-callable route goes in `runInternal` WITH that check, never by loosening `RequireBridge`.
 - **The per-user Claude pool 5h/7d quota is a HARD fixed window, not a rolling one** (v0.4.4).
   Two anchors per user in `claude_pool_windows`; token totals are still summed live from
   `usage_events` but bounded by the anchor, and an anchor only rolls forward once its window has

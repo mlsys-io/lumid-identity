@@ -132,7 +132,14 @@ func TestAppFileIntentOpTable(t *testing.T) {
 		{"data/step_instructions_pending.json", "json_set", true},
 		{"data/approved_actions.json", "write", false},
 		{".lumid/outbox/20260101T000000Z/drafts/x.json", "json_set", true},
-		{"commands/run.py", "write", false},
+		// A workflow's Python step is writable since 2026-11-25 (Make a
+		// variant) — but only by an admin: queueAppFileBatch refuses it for
+		// anyone else (TestAppFileCodeNeedsAdmin) and the picker needs allow_code.
+		{"commands/run.py", "write", true},
+		{"commands/run.py", "delete", false},
+		{"commands/../run.py", "write", false},
+		{"workflows/score.yaml", "write", true},
+		{"notes/simulate.md", "write", true},
 	} {
 		if got := appFileIntentOpOK(c.rel, c.op); got != c.want {
 			t.Errorf("appFileIntentOpOK(%q,%q)=%v want %v", c.rel, c.op, got, c.want)
@@ -324,18 +331,17 @@ func TestPatchSpecUISurfacePage(t *testing.T) {
 }
 
 func TestSpecLoopsWithout(t *testing.T) {
-	var doc map[string]any
-	_ = yaml.Unmarshal([]byte("loops:\n  - name: a\n  - name: b\n"), &doc)
-	kept, status, _, _ := specLoopsWithout(doc, "app", "a")
-	if status != 200 || len(kept) != 1 {
-		t.Errorf("remove a: status=%d kept=%v", status, kept)
+	spec := []byte("loops:\n  - name: a\n  - name: b\n")
+	p, status, _, _ := planWorkflowDelete(spec, "app", "a", false)
+	if status != 200 || p.Remaining != 1 {
+		t.Errorf("remove a: status=%d plan=%+v", status, p)
 	}
-	if _, status, _, _ := specLoopsWithout(doc, "app", "zz"); status != 404 {
+	if _, status, _, _ := planWorkflowDelete(spec, "app", "zz", false); status != 404 {
 		t.Errorf("unknown loop: %d", status)
 	}
-	_ = yaml.Unmarshal([]byte("loops:\n  - name: only\n"), &doc)
-	if _, status, code, _ := specLoopsWithout(doc, "app", "only"); status != 409 || code != 1409 {
-		t.Errorf("last loop: %d/%d", status, code)
+	// The last one can go too: an app with no workflows is normal (2026-12-06).
+	if p, status, _, _ := planWorkflowDelete([]byte("loops:\n  - name: only\n"), "app", "only", false); status != 200 || p.Remaining != 0 {
+		t.Errorf("last loop: %d %+v", status, p)
 	}
 }
 

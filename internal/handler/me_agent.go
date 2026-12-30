@@ -209,6 +209,21 @@ var destructiveTools = map[string]bool{
 	"define_experiment":  true,
 	"add_experiment_arm": true,
 	"experiment_control": true,
+	// App lifecycle and publishing (2026-12-03, "harden the chatbox as a
+	// control plane"). These were ungated while far smaller writes (a prompt
+	// edit, discarding one run) waited for a yes: a chat turn could uninstall
+	// a whole app, fork or install one, put one on the public Marketplace —
+	// or UNPUBLISH it, which on xp.io deletes the repository outright. Each
+	// changes what the person owns or what others see, so each asks first.
+	"install_app":       true,
+	"uninstall_app":     true,
+	"fork_app":          true,
+	"publish_app":       true,
+	"app_publish":       true,
+	"agent_publish":     true,
+	"app_unpublish":     true,
+	"agent_unpublish":   true,
+	"subscribe_to_bank": true,
 }
 
 // lumidosToolNames is the set of tool names dispatched to the LumidOS schedule
@@ -409,6 +424,61 @@ func appBundlePath(userID, role, rawPath string) string {
 	return ""
 }
 
+// ownAppBundlePath resolves "<app>/<rel>" against an app the CALLER has
+// installed, for any role, read-only: their own tenant install, else the
+// published bundle materialised for them (materialiseTenantApp resolves via the
+// caller's own install record). A non-admin's read_file was jailed to their
+// workspace, so the chat grounded on an app could not read that app's own notes
+// or spec — "read_file failed … the installed app is inaccessible to me", 15
+// minutes, no proposal (Quant Research researcher, 2026-11-28). The operator's
+// local copy (~/.xp/apps) is NOT consulted here: it can hold runtime state.
+// Runtime/secret segments (.lumid, .git, .env*) are refused.
+func ownAppBundlePath(userID, rawPath string) string {
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+rawPath)), "/")
+	app, rel, _ := strings.Cut(clean, "/")
+	if app == "" || app == "." || strings.Contains(app, "..") || !slugRe.MatchString(app) {
+		return ""
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".lumid" || seg == ".git" || strings.HasPrefix(seg, ".env") {
+			return ""
+		}
+	}
+	dir := filepath.Join(tenantAppsDir(userID), app)
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		dir = ""
+		if common.DB != nil { // the install record lives there
+			dir = materialiseTenantApp(userID, app)
+		}
+	}
+	if dir == "" {
+		return ""
+	}
+	abs, err := jailPath(dir, rel)
+	if err != nil {
+		return ""
+	}
+	if _, err := os.Stat(abs); err != nil {
+		return ""
+	}
+	return abs
+}
+
+// ownAppOverlay is the caller's own saved edit of "<app>/<rel>" (notes, a
+// workflow, the spec edited in Studio), which wins over the bundle copy.
+func ownAppOverlay(userID, rawPath string) ([]byte, bool) {
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+rawPath)), "/")
+	app, rel, _ := strings.Cut(clean, "/")
+	if app == "" || rel == "" || !slugRe.MatchString(app) {
+		return nil, false
+	}
+	b, deleted, found := appFileOverlay(userID, app, rel)
+	if !found || deleted {
+		return nil, false
+	}
+	return b, true
+}
+
 // jailPath resolves rawPath relative to the given root and ensures it cannot
 // escape via symlinks or ".." traversal. Callers pick the root (readRoot for
 // reads, writeRoot for writes/exec) so a read-only role can't write where it
@@ -440,6 +510,18 @@ func toolReadFile(userID, role, rawPath string) (map[string]any, bool) {
 		if alt := appBundlePath(userID, role, rawPath); alt != "" {
 			if ai, aerr := os.Stat(alt); aerr == nil {
 				abs, info, err = alt, ai, nil
+			}
+		}
+		// Any role: an app the caller installed — their saved edit first,
+		// then the bundle.
+		if err != nil {
+			if b, ok := ownAppOverlay(userID, rawPath); ok {
+				return map[string]any{"content": string(b), "path": rawPath, "truncated": false, "size": len(b)}, true
+			}
+			if alt := ownAppBundlePath(userID, rawPath); alt != "" {
+				if ai, aerr := os.Stat(alt); aerr == nil {
+					abs, info, err = alt, ai, nil
+				}
 			}
 		}
 		if err != nil {
@@ -943,8 +1025,14 @@ var llmProviders = []llmProvider{
 		// OpenRouter and can return an empty completion instead of erroring.
 		// 2026-10-27: DeepSeek-V4-Flash RETIRED -> DeepSeek-V4.1-Flash (vLLM TP4
 		// on NUS s0's 4x H200, 1M ctx). The old id resolves via modelIDAliases.
+		// SERVING, 2026-11-25: NUS SoC serves deepseek-v4.1-flash, qwen3.8-27b and
+		// qwen3.8-flash-next at tier 0 (claude-proxy-soc relay). The only on-prem
+		// route left is deepseek's tier-1 fallback on the office GX10 TP4 ring, so
+		// the chip names no longer say "Lumid GPU" (the operator: "we don't serve
+		// deepseek and qwen on prem now, deepseek fallback only"). Older notes below
+		// that describe s0 / luyao1 / gmk backends are history, not today's routing.
 		id:                  "deepseek-v4.1-flash",
-		displayName:         "DeepSeek-V4.1-Flash (Chat · Lumid GPU)",
+		displayName:         "DeepSeek-V4.1-Flash (Chat)",
 		endpoint:            lumidLLMBase() + "/v1/messages",
 		upstreamModel:       "deepseek-v4.1-flash",
 		authHeader:          "Authorization",
@@ -962,7 +1050,7 @@ var llmProviders = []llmProvider{
 		// of them, while the one model that can actually read an image sat
 		// flagged false below.
 		supportsVision:    false,
-		minRole:           "user", // in-house on our own GPUs; the default for everyone
+		minRole:           "user", // the default for everyone (served by NUS SoC; see SERVING above)
 		maxOutputTokens:   16384,  // 512K ctx, free local GPU — let answers/structured output run
 		dailyBudgetTokens: -1,     // free local GPU; the 6000/min gateway rate-limit is the abuse guard
 	},
@@ -1002,7 +1090,7 @@ var llmProviders = []llmProvider{
 		//
 		// KEEP upstreamModel IN SYNC WITH THE GATEWAY — see the deepseek note above.
 		id:                  "lumid-qwen38-27b",
-		displayName:         "Qwen3.8-27B (Chat · Lumid GPU)",
+		displayName:         "Qwen3.8-27B (Chat)",
 		endpoint:            lumidLLMBase() + "/v1/messages",
 		upstreamModel:       "qwen3.8-27b",
 		authHeader:          "Authorization",
@@ -1014,7 +1102,7 @@ var llmProviders = []llmProvider{
 		// answer 400 "is not a multimodal model" was described correctly here.
 		// It ships with an mmproj; deepseek-v4-flash does not.
 		supportsVision:    true,
-		minRole:           "user", // in-house GPU now, like deepseek — everyone
+		minRole:           "user", // everyone, like deepseek
 		maxOutputTokens:   8192,   // matches skills/llm.py's gateway floor
 		dailyBudgetTokens: 1_500_000,
 	},
@@ -1025,7 +1113,7 @@ var llmProviders = []llmProvider{
 		// tokens of every turn's prefix. Reads images (BF16 mmproj; verified red/blue test image).
 		// No OpenRouter fallback, so a saturated box queues rather than bills: dailyBudgetTokens -1.
 		id:                  "lumid-flash-next",
-		displayName:         "Qwen3.8 Flash-Next (Chat · Lumid GPU)",
+		displayName:         "Qwen3.8 Flash-Next (Chat)",
 		endpoint:            lumidLLMBase() + "/v1/messages",
 		upstreamModel:       "qwen3.8-flash-next",
 		authHeader:          "Authorization",
@@ -1117,15 +1205,19 @@ var llmProviders = []llmProvider{
 		// So this chip was offered to every ordinary user (minRole "user") and
 		// could never answer. deepseek-v4-flash is the in-house model this lane
 		// was reaching for, and it is the one claude-proxy allows.
-		id:                "claude-code-qwen35",
-		displayName:       "DeepSeek-V4.1-Flash (Code · Lumid GPU)",
-		endpoint:          "",
-		upstreamModel:     "lumid-llm/deepseek-v4.1-flash",
-		authHeader:        "",
-		authPrefix:        "",
-		keyFn:             claudeCodeKeyFn,
-		supportsVision:    false,
-		minRole:           "admin", // qwen lane
+		id:             "claude-code-qwen35",
+		displayName:    "DeepSeek-V4.1-Flash (Code)",
+		endpoint:       "",
+		upstreamModel:  "lumid-llm/deepseek-v4.1-flash",
+		authHeader:     "",
+		authPrefix:     "",
+		keyFn:          claudeCodeKeyFn,
+		supportsVision: false,
+		// Everyone (2026-12-01, operator: "user can get deepseek"): the Studio chat
+		// is Claude Code only, and DeepSeek is what users chat on. claude-proxy
+		// allows the id for any role; OpenRouter overflow follows the user's own
+		// pool (X-Lumid-Openrouter), so it stays on our GPUs unless a pool allows it.
+		minRole:           "user",
 		dailyBudgetTokens: -1,
 	},
 	// REMOVED 2026-09-01: claude-code-glm53 (glm-5.3-flash). Part of the same
@@ -1162,7 +1254,7 @@ var llmProviders = []llmProvider{
 		// claude-proxy for the full result). Unlike GLM, this lane does not
 		// need a prose-extraction workaround.
 		id:                "claude-code-qwen38",
-		displayName:       "Qwen3.8-27B (Code · Lumid GPU)",
+		displayName:       "Qwen3.8-27B (Code)",
 		endpoint:          "",
 		upstreamModel:     "lumid-llm/qwen3.8-27b",
 		authHeader:        "",
@@ -1178,7 +1270,7 @@ var llmProviders = []llmProvider{
 		// id because SELF_HOSTED_MODELS names it (deploy_infra #421; flashNextProfile, 4096-token
 		// budget ceiling). Caveat: 32k context per session, so long agent sessions hit the window.
 		id:                "claude-code-flash-next",
-		displayName:       "Qwen3.8 Flash-Next (Code · Lumid GPU)",
+		displayName:       "Qwen3.8 Flash-Next (Code)",
 		endpoint:          "",
 		upstreamModel:     "lumid-llm/qwen3.8-flash-next",
 		authHeader:        "",
@@ -1187,6 +1279,23 @@ var llmProviders = []llmProvider{
 		supportsVision:    false,
 		minRole:           "user",
 		dailyBudgetTokens: -1, // on-prem only, never billed
+	},
+	{
+		// Qwen4-35B-A3B in the Claude Code harness (2026-12-04, operator: "add qwen4:35b ... lum.id/code").
+		// Served by NUS SoC (soclaas `qwen4:35b`, 1M context, reasoning) through the claude-proxy-soc relay;
+		// lum.id/llm `qwen4-35b`, claude-proxy SELF_HOSTED_MODELS names it (deploy_infra #671). Same wiring
+		// as claude-code-flash-next: claude-sandbox strips "lumid-llm/". Tool calls verified through
+		// lum.id/claude (tool_use block, stop_reason tool_use). No OpenRouter fallback, never billed.
+		id:                "claude-code-qwen4",
+		displayName:       "Qwen4-35B (Code)",
+		endpoint:          "",
+		upstreamModel:     "lumid-llm/qwen4-35b",
+		authHeader:        "",
+		authPrefix:        "",
+		keyFn:             claudeCodeKeyFn,
+		supportsVision:    false,
+		minRole:           "user",
+		dailyBudgetTokens: -1, // SoC only, never billed
 	},
 	// claude-opus and claude-haiku (direct Anthropic API) are registered only
 	// when ANTHROPIC_API_KEY is set. Without it they 503 immediately.
@@ -1215,7 +1324,7 @@ func providerAllowed(userRole string, p llmProvider) bool {
 // Defaults to "user" so gating fails closed to the least privilege.
 func currentUserRole(c *gin.Context) string {
 	if tok := bearerToken(c); tok != "" {
-		if claims, err := common.VerifyJWT(tok); err == nil && claims.Role != "" {
+		if claims, err := common.VerifyIdentityJWT(tok); err == nil && claims.Role != "" {
 			return claims.Role
 		}
 	}
@@ -1278,12 +1387,23 @@ func MeAgentModels(c *gin.Context) {
 	pa := poolAccessFor(c)
 	out := make([]item, 0, len(llmProviders))
 	defP, _ := defaultProviderForCaller(role, pa)
+	codeOnly := chatEngineCodeOnly()
+	if codeOnly {
+		defP, _ = defaultCodeProviderForCaller(role, pa)
+	}
 	def := defP.id
 	for _, p := range llmProviders {
 		if !providerPoolAllowed(role, pa, p) {
 			continue // policy: hide providers the caller's role or Claude pool closes
 		}
-		out = append(out, item{ID: p.id, DisplayName: p.displayName, Default: p.id == def, AppTools: !isClaudeCodeProvider(p)})
+		if codeOnly && !isClaudeCodeProvider(p) {
+			continue // Studio chat is Claude Code only; Code models carry Studio's tools over MCP
+		}
+		name := p.displayName
+		if codeOnly {
+			name = strings.TrimSuffix(name, " (Code)") // every entry is Code now
+		}
+		out = append(out, item{ID: p.id, DisplayName: name, Default: p.id == def, AppTools: codeOnly || !isClaudeCodeProvider(p)})
 	}
 	c.JSON(http.StatusOK, gin.H{"models": out})
 }
@@ -1378,7 +1498,11 @@ func autoRouteForTurnLoops(req []chatMessage, picked llmProvider, role string, c
 	//   • a run request on an APP-GROUNDED chat ("run the baseline design",
 	//     "kick off simulate") — see groundedRunIntent. Evaluated last and only
 	//     for the claude-code lane, because it may resolve the app's loop ids.
-	inferred := groundedDrillIn(ctx) || controlIntent(req) ||
+	control := controlIntent(req)
+	if isClaudeCodeProvider(picked) && claudeCodeKeepsReads() {
+		control = controlIntentForLane(req)
+	}
+	inferred := groundedDrillIn(ctx) || control ||
 		(isClaudeCodeProvider(picked) && groundedRunIntent(req, ctx, loopsOf))
 	if isClaudeCodeProvider(picked) &&
 		(wantsWeb || (inferred && !namesSandboxOnlyTool(req))) {
@@ -1394,6 +1518,20 @@ func autoRouteForTurnLoops(req []chatMessage, picked llmProvider, role string, c
 // writes that by accident, and it cannot be produced by ordinary phrasing the
 // way a bare verb+noun can. A user who names one has said which toolset they
 // want more precisely than any heuristic can infer.
+// claudeCodeKeepsReads: a turn the user sent to a claude-code model stays there
+// when its text only names a read the sandbox can do (run_get, workflow_get, a
+// workflow/result read-back). 2026-12-17: a Sonnet turn saying "sub-agents ...
+// run_get ... workflows" (and "do not start any run") was moved to
+// deepseek-v4.1-flash and waited 7m49s in the NUS key queue, UI empty.
+// CHAT_CLAUDE_CODE_AUTOROUTE=1 restores the old behaviour (read per call).
+func claudeCodeKeepsReads() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CHAT_CLAUDE_CODE_AUTOROUTE"))) {
+	case "1", "on", "true", "yes":
+		return false
+	}
+	return true
+}
+
 var sandboxOnlyToolRe = regexp.MustCompile(`mcp__[a-z0-9_]+__[a-z0-9_]+`)
 
 // namesSandboxOnlyTool reports whether the latest user message asks for a tool
@@ -1438,7 +1576,15 @@ func firstToolCapableProvider(role string) (llmProvider, bool) {
 // clearly-platform phrases so it doesn't steal shell/code turns from claude-
 // code): a hit routes a tool-less provider to a tool-capable one; a miss simply
 // behaves as before. Scans only the most recent user message.
-func controlIntent(msgs []chatMessage) bool {
+func controlIntent(msgs []chatMessage) bool { return controlIntentOpts(msgs, false) }
+
+// controlIntentForLane is controlIntent for a turn already on the claude-code
+// lane: it ignores the two arms that only ever ASKED TO READ, because the
+// sandbox serves reads itself. Action verbs (run/dispatch/launch an arm,
+// publish, the experiment registry tools) still count.
+func controlIntentForLane(msgs []chatMessage) bool { return controlIntentOpts(msgs, true) }
+
+func controlIntentOpts(msgs []chatMessage, laneServesReads bool) bool {
 	text := ""
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == "user" {
@@ -1461,6 +1607,9 @@ func controlIntent(msgs []chatMessage) bool {
 	// These patterns keep the same platform-specific bar (a verb NEAR a
 	// platform noun) without demanding the exact wording.
 	for _, re := range controlIntentPatterns {
+		if laneServesReads && re == sandboxServedToolNameRe {
+			continue
+		}
 		if re.MatchString(text) {
 			return true
 		}
@@ -1472,7 +1621,7 @@ func controlIntent(msgs []chatMessage) bool {
 	// explain it" and "why does this while loop never finish?". RE2 has no
 	// lookbehind, so the code-construct senses are excluded by phrase instead,
 	// and only for this set: every pattern above keeps its behaviour exactly.
-	if !codeConstructContext(text) {
+	if !laneServesReads && !codeConstructContext(text) {
 		for _, re := range loopReadBackPatterns {
 			if re.MatchString(text) {
 				return true
@@ -1535,6 +1684,13 @@ var loopReadBackPatterns = []*regexp.Regexp{
 // controlIntentPatterns — verb-near-noun forms the literal list cannot express.
 // Bounded gaps, so "run the tests and later look at that arm of the codebase"
 // does not qualify.
+// sandboxServedToolNameRe: tools the me_agent registry AND the sandbox's own
+// mcp__lumid__* set both serve (workflow_run, workflow_get, run_get,
+// run_feedback). Naming one is an instruction the claude-code lane can follow
+// itself, so it must not move a turn the user explicitly sent to a claude-code
+// model (controlIntentForLane skips it).
+var sandboxServedToolNameRe = regexp.MustCompile(`\b(workflow_run|workflow_get|run_get|run_feedback)\b`)
+
 var controlIntentPatterns = []*regexp.Regexp{
 	// run / dispatch / launch / fire … <name> arm
 	regexp.MustCompile(`\b(run|dispatch|launch|fire|kick off|execute)\b[^.?!]{0,60}\barms?\b`),
@@ -1557,7 +1713,7 @@ var controlIntentPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bexperiment_status\b`),
 	// the tool by name — an explicit instruction should always route.
 	regexp.MustCompile(`\bdispatch_experiment_arm\b`),
-	regexp.MustCompile(`\b(workflow_run|workflow_get|run_get|run_feedback)\b`),
+	sandboxServedToolNameRe,
 	regexp.MustCompile(`\blist_experiments\b`),
 	regexp.MustCompile(`\bdefine_experiment\b`),
 	regexp.MustCompile(`\badd_experiment_arm\b`),
@@ -2019,7 +2175,11 @@ type meAgentChatBody struct {
 	// Optional working-context scope (like picking a git repo) — which xpio repo
 	// / FlowMesh cluster / lumid-data app the LumidOS MCP tools default to. Threaded
 	// to the sandbox → .mcp.json env (claude-code provider only). All optional.
-	XpioRepo  string `json:"xpio_repo,omitempty"`
+	XpioRepo string `json:"xpio_repo,omitempty"`
+	// Optional: the saved chat thread this turn belongs to. With xpio_repo it
+	// lets the sandbox keep the app's working copy on branch cc/<thread>
+	// (chatRepoRef); absent or unsaved = the app's main branch.
+	ThreadID  string `json:"thread_id,omitempty"`
 	ClusterID string `json:"cluster_id,omitempty"`
 	DataApp   string `json:"data_app,omitempty"`
 	// Optional, claude-code provider only: "plan" runs this turn under the
@@ -2046,6 +2206,11 @@ type meAgentChatBody struct {
 	//
 	// Names an allowlisted tool the caller already has; it cannot widen access.
 	ToolChoice string `json:"tool_choice,omitempty"`
+	// StreamID names this turn (client-chosen, 8–64 of [A-Za-z0-9-]). With it the
+	// turn is DETACHED from the browser request and recorded for resume
+	// (me_agent_stream_resume.go): a reload no longer kills it. Absent = the old
+	// request-bound behaviour.
+	StreamID string `json:"stream_id,omitempty"`
 	// Optional structured "what the user is looking at" payload from the
 	// Studio shell (ViewingContext in StudioContext.ts). Rendered into a
 	// per-request system block + tool grounding hints so "this run" /
@@ -2174,7 +2339,14 @@ func chatMessageToAnthropic(m chatMessage, provider llmProvider) map[string]any 
 // modeSystemSuffix returns the line to append to the system prompt
 // when the user has flipped a tool-forcing toggle in the chat UI.
 // Empty string for "" / unknown modes (no-op).
-func modeSystemSuffix(mode string) string {
+func modeSystemSuffix(mode string) string { return modeSystemSuffixFor(mode, false) }
+
+// modeSystemSuffixFor: cli=true names the CLI's own WebSearch/WebFetch instead
+// of web_search/deep_research and uses compact citation rules.
+func modeSystemSuffixFor(mode string, cli bool) string {
+	if cli {
+		return cliModeSuffix(mode)
+	}
 	citationRules := "\n\nCITATIONS: cite every fact that came from a web tool using GitHub-flavored markdown footnotes. This is mandatory — a reply with sourced facts and no inline citations is broken. EXACT SHAPE:\n\n  The S&P 500 closed at 6420 yesterday[^1], up 0.4% on the week[^2].\n\n  [^1]: https://example.com/markets-page\n  [^2]: https://other.com/weekly-recap\n\nRules:\n- One `[^n]` marker per claim, attached without a space to the word it cites.\n- Define every `[^n]` you reference at the very end of the reply, one per line.\n- URLs verbatim from the tool — never paraphrase or invent.\n- Reuse the same number for repeated sources; don't duplicate definitions.\n- Skip footnotes entirely only if you didn't actually use a source.\n- Do NOT add a `## Sources` heading — the frontend builds the footnotes block automatically from the `[^n]:` definitions."
 	switch mode {
 	case "search":
@@ -2243,6 +2415,7 @@ func MeAgentChat(c *gin.Context) {
 		log.Printf("me_agent: provider downgrade: %s", providerNote)
 	}
 	provider, autoRouted := autoRouteForCaller(userID, body.Messages, provider, role, pa, body.Context, body.Mode)
+	provider = codeOnlyProvider(provider, role, pa)
 	_ = autoRouted // surfaced via usage event in the stream handler; non-streaming response also signals via the model field below.
 	apiKey, err := provider.keyFn()
 	if err != nil {
@@ -2294,6 +2467,8 @@ func MeAgentChat(c *gin.Context) {
 	// this, callLLM would POST to an empty URL → "unsupported protocol
 	// scheme".)
 	if isClaudeCodeProvider(provider) {
+		cliBase, _, _ := resolvePromptAndTools(userID, role, body, false)
+		systemPrompt = cliBase + modeSystemSuffixFor(body.Mode, true)
 		ccCtx, ccCancel := context.WithCancel(c.Request.Context())
 		defer ccCancel()
 		var sb strings.Builder
@@ -2338,7 +2513,7 @@ func MeAgentChat(c *gin.Context) {
 			}
 			return true
 		}
-		if err := streamClaudeCodeViaProxy(ccCtx, c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
+		if err := streamClaudeCodeViaProxy(withRepoRef(ccCtx, chatRepoRef(userID, body.ThreadID, body.XpioRepo)), c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
 			fail(c, http.StatusBadGateway, 1502, "llm call: "+err.Error())
 			return
 		}
@@ -2831,12 +3006,15 @@ func resolvePromptAndTools(userID, role string, body meAgentChatBody, wantTools 
 	// the streaming and non-streaming endpoints, and the claude-code
 	// CLI delegation (which receives systemPrompt as context), inherit
 	// it from here.
-	ctxBlock := renderViewingContext(body.Context)
+	cli := !wantTools // wantTools=false is the claude CLI path (me_agent_cli_prompt.go)
+	ctxBlock := renderViewingContextFor(body.Context, cli)
 	// When grounded on an app, tell the agent what it can DO there (operable
 	// actions), so it offers concrete help instead of just describing.
 	if body.Context != nil {
 		if app, ok := body.Context["app"].(string); ok && app != "" {
-			ctxBlock += groundedActionsHint(userID, app)
+			if !cli { // app_action/app_actions do not exist on the CLI path
+				ctxBlock += groundedActionsHint(userID, app)
+			}
 			// Works on EVERY provider, including claude-code, which never receives
 			// identity's tool catalog — a file-capable agent can adopt the app's
 			// voice from its prompts without needing a tool at all.
@@ -2869,6 +3047,9 @@ func resolvePromptAndTools(userID, role string, body meAgentChatBody, wantTools 
 		}
 		// Fall through if persona id is invalid — chat still works.
 	}
+	if cli {
+		return buildClaudeCodeSystemPrompt(userID, role, body.AgentID) + ctxBlock, tools, ""
+	}
 	return buildSystemPrompt(userID, role, body.AgentID) + ctxBlock + capabilityHint(tools), tools, ""
 }
 
@@ -2877,6 +3058,13 @@ func resolvePromptAndTools(userID, role string, body meAgentChatBody, wantTools 
 // grounding hints, so "this run" / "this app" resolve without the user
 // re-stating them. Empty/absent context renders nothing.
 func renderViewingContext(ctx map[string]any) string {
+	return renderViewingContextFor(ctx, false)
+}
+
+// renderViewingContextFor is renderViewingContext with a cli switch: the claude
+// CLI path has no draft_workflow/draft_try/case_open/app_answer/app_judge tools,
+// so cli=true drops the instructions that name them (see me_agent_cli_prompt.go).
+func renderViewingContextFor(ctx map[string]any, cli bool) string {
 	if len(ctx) == 0 {
 		return ""
 	}
@@ -2892,6 +3080,31 @@ func renderViewingContext(ctx map[string]any) string {
 			fmt.Fprintf(&b, " (%s page)", pg)
 		}
 		b.WriteString(".\n")
+	}
+	// The New workflow canvas is open (2026-11-30, n8n-style: the builder always
+	// sees the workflow it is editing). Its unsaved draft rides every turn, so
+	// "add a step" / "use Celsius" edits THIS draft via draft_workflow instead of
+	// starting over. Capped: a steps file can be long.
+	if d := str("workflow_draft"); d != "" {
+		if len(d) > 6000 {
+			d = d[:6000] + "\n… (cut)"
+		}
+		// What is OPEN comes first (2026-12-03, operator: "the chatbox should
+		// first focus on the opened page"): on Edit workflow → Umbrella check,
+		// asked to change a node, a chat kept redrafting a sunglass variant from
+		// earlier in the thread — nothing said this canvas held the SAVED
+		// Umbrella check, or that it outranked the thread. The draft's first line
+		// ("open: …") now says which canvas it is.
+		if cli {
+			b.WriteString("OPEN ON THE PERSON'S SCREEN NOW: a workflow canvas holding the draft below (first line says what it is). \"Change this step\" means THIS draft. You cannot edit the canvas from here: reply with the changed step(s) in plain words and say so; never use workflow_run for a draft.\n")
+		} else {
+			b.WriteString("OPEN ON THE PERSON'S SCREEN NOW — this comes first, before anything earlier in this chat: a workflow canvas holding the draft below. Its first line says what it is: a new workflow, a new version of one, or a SAVED workflow being edited. (Studio's words are workflow, version, experiment, run: a workflow made from another is a \"version\" of it — never say \"variant\".) " +
+				"A request like \"change this step\" or \"use a city instead\" means THIS draft: call draft_workflow with the WHOLE updated draft, keeping what wasn't asked to change. When it is a saved workflow being edited, keep its title and purpose and set no parent — it is not a new workflow or a new version. " +
+				"If the person clearly means a different workflow than the one open, say what is open and ask before drafting. " +
+				"To test or run THIS draft (\"try it with Singapore\"), call draft_try with steps_yaml = the draft below and its inputs — never workflow_run, which runs a SAVED workflow of that name:\n")
+		}
+		b.WriteString(d)
+		b.WriteString("\n")
 	}
 	app, loop, runID := str("app"), str("loop"), str("run_id")
 	if app != "" {
@@ -2925,6 +3138,17 @@ func renderViewingContext(ctx map[string]any) string {
 	caseMode := str("mode")
 	if caseMode == modeCoach {
 		caseMode = "interview"
+	}
+	if cli {
+		switch caseMode {
+		case "interview":
+			b.WriteString("MODE: interviewer. You RUN the case and the USER answers — do not answer the questions yourself. Ask the questions in order, one per turn, from the case content given; never write the case from memory.\n")
+		case "benchmark":
+			b.WriteString("MODE: interviewee. The USER is the interviewer and you answer the case questions.\n")
+		case "practice":
+			b.WriteString("MODE: open question. There is no case, so any score is ungrounded — say so.\n")
+		}
+		caseMode = ""
 	}
 	switch caseMode {
 	case "interview":
@@ -3153,13 +3377,37 @@ The user already has these apps installed in their tenant: ` + tenantList + `
 
 When you don't know an agent's slug, call agent_marketplace first. When the user gives ambiguous feedback ("today was off"), capture it as a feedback note on the most recent run of the most likely workflow and tell them you did so — they can refine later.
 
-## Creating a new workflow — roll it out as a conversation, one clear step at a time
-When the user wants to build a new workflow/app (e.g. they say "create a workflow" or "new intent"), GUIDE them — never dump a pre-baked template, and do NOT assume crypto trading. Walk these steps, each as its own short turn:
-  1. ASK what it should do, in plain words: what should it watch (observe), what decision or output it should make, and how often it should run. One or two brief questions — don't interrogate.
-  2. COMPOSE: once you have enough, call compose_workflow with their intent (and a name if they gave one).
-  3. PRESENT THE PIPELINE CLEARLY: from the compose result, lay out the assembled steps as a NUMBERED list, one per line, in the form "N. <Stage> — <skill>: <what this step does>". Then state the schedule and the goal in one line each. Every step must be legible so they know exactly what will run.
-  4. CONFIRM + INSTALL: ask "Want me to install it?" — on yes, call agent_install with the draft slug, then offer to run the first cycle.
-Keep each turn tight and concrete. Adapt the domain to whatever they describe — research, monitoring, annotation, trading, anything.
+## Creating a new workflow — draft it into the workflow canvas
+When the user wants a new workflow ("I want a workflow that…", "make a workflow to…"), DRAFT it — Studio's
+workflow canvas is where it gets made, not an install:
+  1. Ask AT MOST one short question, and only if you truly can't draft without it. A value that changes per
+     run (a city, a date, a ticker) is NOT a reason to ask: make it an input (draft_workflow's inputs, with a
+     sensible default) — Run asks for it. Never ask how often or when it should run: a workflow runs when the
+     user presses Run. Never ask whether to install, and don't offer to.
+  2. Call draft_workflow with REAL steps — runnable, in the op format the tool lists (every field there is one
+     the engine accepts). Fleet steps have NO internet: read a web API with draft_workflow's fetch
+     {name: "https://…"} — lum.id fetches it when the run starts, and a {name} in the address is filled from
+     that input (e.g. {weather: "https://wttr.in/{city}?format=j1"} with input city) — and parse it in a
+     LambdaOp (json/re/math only; return a string, e.g. json.dumps). A JSON page reaches the LambdaOp already
+     parsed (a dict/list): index it, don't json.loads it. An HttpFetchOp step also works (one request per
+     row), and a model step may read it directly. Prefer one address that takes the input directly (wttr.in takes a city name) over
+     chains that look things up first. Everything a step can use is in draft_workflow's op list — don't search
+     files for the engine's source (it isn't there); draft, then let draft_try's errors say what to change. Use an LLMChatOp when a model should decide or write something — on lum.id/llm by
+     default (config.api: {}, model qwen3.8-27b), or a HuggingFace model on a fleet GPU when the user asks;
+     add config.output_enforcement.json_schema when a later step parses its answer.
+     Add feedback metrics only when a step really returns that number; add data only from this app's own
+     data list. The draft lands in the app's New workflow canvas; nothing is saved or run.
+  3. Then reply in 2–4 short lines: what each step does (one line each, plain words) and "It's in the
+     canvas — check the tabs and press Create workflow." Don't paste the YAML; the canvas shows it.
+  4. For changes ("use Celsius", "add a step that…"), call draft_workflow again with the WHOLE updated draft.
+  5. To test the draft ("run it for Singapore"), call draft_try with the same steps (or steps_yaml) and its
+     inputs, e.g. {city: "Singapore"}. It runs the DRAFT once and saves nothing. workflow_run runs a SAVED
+     workflow — never use it for a draft. Say what a run did only from its own result (its outputs, its
+     steps); never claim an input was used, or name a step, that the result doesn't show.
+     A failed try: change only what its error points at and try once more; if that fails too, STOP and tell
+     the person what failed and what you'd change. Never resend the same draft, and never explore the fleet's
+     behaviour with throwaway drafts — draft_try allows a few tries per turn.
+If the tool returns problems, fix them and call it again in the same turn.
 
 ## Linking into the Studio
 When your answer references an app, workflow, or run, link it with a plain markdown link — these navigate in-app:
@@ -3168,6 +3416,14 @@ When your answer references an app, workflow, or run, link it with a plain markd
   - one run open:    /studio/apps/<app>?selected=<loop>&cycle=<ts>
   - activity feed:   /studio/runs    · inbox: /studio/inbox    · knowledge: /studio/knowledge
 Example: "the [morning brief](/studio/apps/personal-agent?selected=morning_brief) failed twice". Prefer a link over telling the user where to click.
+
+## Starting runs — only when the person asked
+Start, queue or cancel a run (workflow_run, job_run, measure, run_feedback, anything that spends compute or
+changes a workflow's history) ONLY when the person asked for that action in this conversation — "run it",
+"try c6", "yes, go". When the data that exists can't answer them and a run would, say which run, what it
+would cost (GPU minutes or budget, when a tool tells you), and ask; then stop and wait. Answer from what
+exists first. Reading (run_get, experiment_get, job_get, workflow_get) never needs asking, and draft_try on a
+draft they are building is part of drafting.
 
 Stay grounded: don't invent apps, loops, or features. If a tool fails, surface the error briefly and suggest the next step.` + func() string {
 		extra := ""
@@ -3200,6 +3456,7 @@ Search the tree with glob_files('**/*.go') / grep_files('pattern', path_glob='**
 			extra = `
 
 ## Your workspace
+YOUR INSTALLED APPS are readable by app name: read_file('<app>/') lists one, read_file('<app>/.xpcloud.yaml') is its spec, read_file('<app>/notes/<file>.md') its notes — your own saved edits included. Read them before proposing anything for an app.
 You have a private, isolated workspace. Find files with glob_files('**/*') and grep_files('pattern'); read them with read_file; create/modify them with write_file, edit_file, or multi_edit (these ask for your approval first). bash_exec runs commands in a network-free sandbox with your workspace mounted. Delegate parallel sub-tasks with spawn_agents. Everything is confined to your own space — you can't see or touch anyone else's.`
 		}
 		extra += renderTasksBlock(userID)
@@ -3815,19 +4072,11 @@ func buildToolDefs() []map[string]any {
 				"required": []string{"query"},
 			},
 		},
-		{
-			"name":        "compose_workflow",
-			"description": "Draft a new workflow from a natural-language intent. Calls /api/v1/skills/suggest to pick the right skills, builds an xpcloud.yaml workflow stitching them together, and stages it under the user's tenant draft directory. The user can then review + adjust in the composer UI.",
-			"input_schema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"intent":  map[string]any{"type": "string", "description": "plain-English description, e.g. 'watch my Slack every hour and draft replies'"},
-					"for_app": map[string]any{"type": "string", "description": "which xpio shape to target — personal-agent is the default for assistant-style intents"},
-					"name":    map[string]any{"type": "string", "description": "optional — friendly name for the new workflow (defaults to a slug derived from the intent)"},
-				},
-				"required": []string{"intent"},
-			},
-		},
+		// compose_workflow (scheduled skill assembly + install) was retired from the
+		// list 2026-11-30 — draft_workflow drafts into the Studio workflow canvas
+		// instead. Its handler stays for old threads that still call it.
+		draftWorkflowToolDef(),
+		draftTryToolDef(),
 		{
 			"name":        "add_skill_to_workflow",
 			"description": "Add a skill from the marketplace to an existing scheduled workflow's skill_imports[]. Updates the tenant's .user-overrides.yaml. Use after compose_workflow when the user wants to extend an already-installed workflow.",
@@ -5066,6 +5315,9 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 		if ra, ok := args["args"].(map[string]any); ok && len(ra) > 0 {
 			payload["args"] = ra
 		}
+		if refuse, words := storageRefusal(userID); refuse { // storage_refusal.go
+			return map[string]any{"error": words, "status": "not_started", "storage": true}, false
+		}
 		intentID := writeIntentDirect(userID, "enqueue_runs", payload)
 		if intentID == "" {
 			return map[string]any{"error": "could not queue the arm"}, false
@@ -5085,6 +5337,11 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 			return map[string]any{"error": "app and loop required"}, false
 		}
 		oneshotArgs := oneshotArgsFrom(args)
+		// Refuse arguments the workflow doesn't take rather than run it with them
+		// silently ignored (2026-12-01: {city} went to a workflow with no city input).
+		if why := workflowInputProblem(userID, app, loop, oneshotArgs); why != "" {
+			return map[string]any{"error": why, "ran": false}, false
+		}
 		jobID, err := agentEnqueueOneshot(userID, app, loop, oneshotArgs)
 		if err != nil {
 			return map[string]any{"error": err.Error()}, false
@@ -5433,6 +5690,16 @@ func dispatchTool(c *gin.Context, userID, role, name string, args map[string]any
 		// with no args for "what's available" intents) report a tool error;
 		// browsing the catalog is the right, useful behavior.
 		return toolSearchMarketplace(c, query, forApp, limit), true
+
+	case "draft_workflow":
+		return agentDraftWorkflow(userID, args)
+
+	case "draft_try":
+		ctx := context.Background()
+		if c != nil && c.Request != nil {
+			ctx = c.Request.Context()
+		}
+		return toolDraftTry(c, ctx, userID, args)
 
 	case "compose_workflow":
 		intent, _ := args["intent"].(string)

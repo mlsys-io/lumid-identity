@@ -280,6 +280,50 @@ func hasNoSteps(data gin.H) bool {
 	return false
 }
 
+// runMarkSteps are the keep/discard markers (promoted.json, discarded.json) a
+// cycle dir read lists as steps. They say what the user decided about the run,
+// not what ran; the UI reads them for its "kept" mark and lists the rest.
+var runMarkSteps = map[string]bool{"promoted": true, "discarded": true}
+
+// stepIDOf is a step's id, from either shape a detail's steps come in.
+func stepIDOf(s any) string {
+	switch v := s.(type) {
+	case cycleStep:
+		return v.StepID
+	case map[string]any:
+		id, _ := v["step_id"].(string)
+		return id
+	}
+	return ""
+}
+
+// onlyRunMarks returns the detail's steps as one list when every one of them is
+// a keep/discard marker (and there is at least one). A run kept with Keep had
+// its real steps only in the run store's events, and its marker made the dir
+// read look non-empty, so the run page lost them (2026-12-10, My Serving Lab).
+func onlyRunMarks(data gin.H) ([]any, bool) {
+	var all []any
+	switch s := data["steps"].(type) {
+	case []cycleStep:
+		for _, x := range s {
+			all = append(all, x)
+		}
+	case []any:
+		all = s
+	default:
+		return nil, false
+	}
+	if len(all) == 0 {
+		return nil, false
+	}
+	for _, x := range all {
+		if !runMarkSteps[stepIDOf(x)] {
+			return nil, false
+		}
+	}
+	return all, true
+}
+
 // composeCycleDetail is MeCycleDetail's response, given what each source
 // returned. Pure, so the shapes are testable without auth, disk or a store.
 // A nil result means 404.
@@ -290,10 +334,14 @@ func hasNoSteps(data gin.H) bool {
 //   - dir not found AND no "unavailable" reason, but the store recorded a
 //     timeline: that run happened, so it is served from the store rather
 //     than 404'd.
+//
+// `rec` is the caller's run-store row for this run (nil when none): when no
+// cycle dir was read, its summary, ok and files fill the detail
+// (fillFromRunStore), and its existence alone is enough to serve the run.
 func composeCycleDetail(app, loop, ts string, data gin.H, found bool, why string,
-	jobs []computeJobRef, evs []runStepEvent) gin.H {
+	jobs []computeJobRef, evs []runStepEvent, rec *models.MeAppRun) gin.H {
 	if !found {
-		if why == "" && len(evs) == 0 {
+		if why == "" && len(evs) == 0 && rec == nil {
 			return nil
 		}
 		data = gin.H{"app": app, "loop": loop, "ts": ts, "steps": []any{}}
@@ -309,7 +357,17 @@ func composeCycleDetail(app, loop, ts string, data gin.H, found bool, why string
 		if hasNoSteps(data) {
 			data["steps"] = cycleStepsFromRunEvents(evs)
 			data["steps_source"] = "run_store"
+		} else if marks, ok := onlyRunMarks(data); ok {
+			// Kept or discarded, and nothing else on disk: the marks, then what ran.
+			for _, st := range cycleStepsFromRunEvents(evs) {
+				marks = append(marks, st)
+			}
+			data["steps"] = marks
+			data["steps_source"] = "run_store"
 		}
+	}
+	if !found {
+		fillFromRunStore(data, rec)
 	}
 	return data
 }

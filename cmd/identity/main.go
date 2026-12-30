@@ -56,6 +56,21 @@ func main() {
 	if err := handler.EnsureDefaultClaudePool(common.DB); err != nil {
 		log.Fatalf("seed default claude pool: %v", err)
 	}
+	// One-time backfill of the all-time token totals from the retained minute rows.
+	// Not fatal: a stats counter must never keep the token authority from booting.
+	// On failure the marker rolls back, so the next boot retries.
+	if err := handler.EnsureTokenLifetimeSeed(common.DB); err != nil {
+		log.Printf("seed token lifetime totals: %v", err)
+	}
+	// Same one-time backfill for the hourly (trailing 30 days) table.
+	if err := handler.EnsureTokenHourlySeed(common.DB); err != nil {
+		log.Printf("seed token hourly totals: %v", err)
+	}
+	// The shared services (service_catalog): not fatal — measurements of an
+	// unseeded service simply run unmanaged, as before.
+	if err := handler.EnsureServiceCatalog(common.DB); err != nil {
+		log.Printf("seed service catalog: %v", err)
+	}
 	if err := common.OpenRedis(cfg, 30*time.Second); err != nil {
 		// Not fatal: login/introspection don't need Redis and the client reconnects lazily.
 		log.Printf("WARN redis unreachable at startup (%v); continuing degraded — OTP/cool-downs fail until it returns, rate limits fail open", err)
@@ -76,9 +91,17 @@ func main() {
 	// On-prem GPU throughput: per-minute snapshot of lumid-llm backend stats (lum.id/code Throughput).
 	handler.StartOnpremThroughputSampler()
 	handler.StartAssignmentReclaimLoop()
+	// The service line's dispatcher: admits whoever's turn it is, advances
+	// admitted measurements, drops abandoned ones (service_line.go).
+	handler.StartServiceLineLoop()
+	// Sandbox sessions' reaper (off unless sessions or a sandbox measure canary are on).
+	handler.StartSandboxSessionReaper()
 
 	// Sweep expired auto-minted claude-sandbox PATs hourly.
 	handler.StartClaudeSandboxPATSweep()
+
+	// Archive or delete stale cc/<thread> branches on users' app repos (every 6 h).
+	handler.StartChatBranchSweep()
 
 	// Delete long-expired rows from `sessions`. Nothing pruned that table: it had
 	// reached 238,758 rows of which 238,732 were expired, i.e. 26 live sessions
@@ -96,6 +119,11 @@ func main() {
 	// 2026-09-15 (100%, auth down estate-wide); the drivers grow ~14 MB/day and
 	// nothing bounded them. No-ops unless the blobstore is configured.
 	handler.StartRetentionSweep()
+	// After InitBlobStore: it reads the usage_events archive.
+	handler.StartTokenLifetimeArchiveBackfill(common.DB)
+
+	// A restarted pod's tenant bundle cache is empty; warm the recent apps in the background.
+	handler.StartTenantCachePrewarm()
 
 	if cfg.App.Mode == "release" {
 		gin.SetMode(gin.ReleaseMode)

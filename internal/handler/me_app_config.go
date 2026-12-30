@@ -6,7 +6,7 @@ package handler
 //   PUT /me/apps/:app/config  — validate (YAML parse check) + write atomically
 //
 // Same security model as the surface editor: resolveAppDir (tenant-first,
-// operator-shared fallback), size cap (64 KB), no path traversal.
+// operator-shared fallback), size cap (512 KB), no path traversal.
 // The PUT validates that the submitted text is parseable YAML before writing
 // so a syntax error never silently breaks the app's runtime manifest.
 //
@@ -21,8 +21,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -67,9 +70,9 @@ func fetchRepoBlob(userID, app string, paths ...string) ([]byte, bool) {
 	// cloud-installed app 404 for everyone but its author — surfaces blank,
 	// spec missing, so no sidebar entry and no nav tabs. repoOwnerFor reads the
 	// owner off the install record and falls back to the caller.
-	owner := repoOwnerFor(userID, app)
+	owner, repo := repoSlugFor(userID, app)
 	for _, p := range safe {
-		url := xpcloudBaseURL() + "/api/v1/repos/" + owner + "/" + app + "/blob/main/" + p
+		url := xpcloudBaseURL() + "/api/v1/repos/" + owner + "/" + repo + "/blob/main/" + p
 		code, resp, err := xpcloudJSON(http.MethodGet, url, bearer, nil)
 		if err != nil || code >= 300 || resp == nil {
 			continue
@@ -95,7 +98,27 @@ func contentSHA(b []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-const configMaxBytes = 64 * 1024 // 64 KB — xpcloud.yaml is always small
+// configMaxBytes caps a spec read or written here. It was 64 KB ("xpcloud.yaml
+// is always small") until a real research app passed it (quant-research:
+// 13 versions x 5 experiments, 2026-11-29). The scheduler's app_file_write
+// and spec echo take the same 512 KB.
+const configMaxBytes = 512 * 1024
+
+// specTooBig is the error a reader gets for a spec over the cap. Never
+// truncate: a cut that lands on a line boundary still parses, and the editor
+// would save the cut copy back, deleting the end of the spec.
+func specTooBig(n int) string {
+	return fmt.Sprintf("this app's spec is %d KB, over the %d KB the editor handles", (n+1023)/1024, configMaxBytes/1024)
+}
+
+// specForEditor is the one rule for handing a spec to an editor: whole, or
+// not at all (with the reason). Both the GET and the chat's app_config_get use it.
+func specForEditor(b []byte) ([]byte, string) {
+	if len(b) > configMaxBytes {
+		return nil, specTooBig(len(b))
+	}
+	return b, ""
+}
 
 // readAppSpecBytes returns the app's spec as the caller should SEE it:
 //
@@ -148,8 +171,10 @@ func MeAppConfig(c *gin.Context) {
 		fail(c, http.StatusNotFound, 1404, "xpcloud.yaml not found")
 		return
 	}
-	if len(b) > configMaxBytes {
-		b = b[:configMaxBytes]
+	b, tooBig := specForEditor(b)
+	if tooBig != "" {
+		fail(c, http.StatusRequestEntityTooLarge, 1413, tooBig)
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"ret_code": 0, "message": "ok",
@@ -178,13 +203,21 @@ func MeUpdateAppConfig(c *gin.Context) {
 	var body struct {
 		YAML    string `json:"yaml" binding:"required"`
 		BaseSHA string `json:"base_sha"`
+		// Definition files that land WITH the spec, all or nothing — a new
+		// workflow and its DAG/notes/code (Studio's "Make a variant"). Paths:
+		// workflows/<n>.yaml, notes/<n>.md, commands/<n>.py (admins only).
+		Files []struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+			BaseSHA string `json:"base_sha"`
+		} `json:"files"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
 		fail(c, http.StatusBadRequest, 1400, "invalid request body")
 		return
 	}
 	if len(body.YAML) > configMaxBytes {
-		fail(c, http.StatusRequestEntityTooLarge, 1413, "config exceeds 64 KB limit")
+		fail(c, http.StatusRequestEntityTooLarge, 1413, specTooBig(len(body.YAML)))
 		return
 	}
 
@@ -194,15 +227,57 @@ func MeUpdateAppConfig(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid YAML: "+err.Error())
 		return
 	}
+	// A composite workflow (steps.workflows) must chain this app's own
+	// workflows, without itself or a loop through other chains.
+	if err := specV2ChainError(asMap(check)); err != nil {
+		fail(c, http.StatusBadRequest, 1400, err.Error())
+		return
+	}
 
 	// WRITE path: only the caller's own tenant install may be mutated — never
 	// the operator-shared bundle (which the scheduler + every other tenant read).
 	// On UKS that install is on the scheduler's disk, which identity does not
 	// mount, so the save is queued for the scheduler; it checks base_sha against
 	// the bytes it can actually see.
+	for _, f := range body.Files {
+		rel := normAppFileRel(f.Path)
+		if rel != f.Path || !workflowDefFileRe.MatchString(rel) {
+			fail(c, http.StatusBadRequest, 1400, "files: "+f.Path+" is not a workflow definition file")
+			return
+		}
+		if appFileIsCode(rel) && !userIsAdmin(userID) {
+			fail(c, http.StatusForbidden, 1403, errAppFileCode.Error())
+			return
+		}
+		if len(f.Content) > appFileIntentMaxBytes {
+			fail(c, http.StatusRequestEntityTooLarge, 1413, f.Path+" exceeds 256 KB")
+			return
+		}
+	}
+	if len(body.Files) > appFileBatchMax-1 {
+		fail(c, http.StatusBadRequest, 1400, "too many files")
+		return
+	}
+
 	appDir, direct, viaIntent, shared := ownerWriteTarget(userID, app)
 	if viaIntent {
-		enqueueAppFileWrite(c, userID, app, appFileSpecRel, "write", body.YAML, body.BaseSHA)
+		if len(body.Files) == 0 {
+			enqueueAppFileWrite(c, userID, app, appFileSpecRel, "write", body.YAML, body.BaseSHA)
+			return
+		}
+		// Definition files first, spec last: the picker validates the whole
+		// batch before writing any of it, so order is only for readability.
+		var ops []map[string]any
+		for _, f := range body.Files {
+			ops = append(ops, writeOp(f.Path, f.Content, f.BaseSHA))
+		}
+		ops = append(ops, writeOp(appFileSpecRel, body.YAML, body.BaseSHA))
+		id, err := queueAppFileBatch(userID, app, ops)
+		if err != nil {
+			appFileOpsStatus(c, err)
+			return
+		}
+		respondQueued(c, id, gin.H{"app": app, "files": len(ops)})
 		return
 	}
 	if !direct {
@@ -229,6 +304,19 @@ func MeUpdateAppConfig(c *gin.Context) {
 		}
 	}
 
+	// Definition files before the spec that names them (direct mode).
+	for _, f := range body.Files {
+		dst := filepath.Join(appDir, f.Path)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			fail(c, http.StatusInternalServerError, 1500, "cannot write "+f.Path)
+			return
+		}
+		if err := os.WriteFile(dst, []byte(f.Content), 0o644); err != nil {
+			fail(c, http.StatusInternalServerError, 1500, "cannot write "+f.Path)
+			return
+		}
+	}
+
 	// Atomic write.
 	tmp := yamlPath + ".tmp"
 	if err := os.WriteFile(tmp, []byte(body.YAML), 0644); err != nil {
@@ -250,4 +338,80 @@ func MeUpdateAppConfig(c *gin.Context) {
 		// Echo the new sha so the editor can chain further saves without a reload.
 		"data": gin.H{"ok": true, "bytes": len(body.YAML), "sha": contentSHA([]byte(body.YAML))},
 	})
+}
+
+// workflowDefFileRe: the definition files PUT /config may carry with the spec.
+// data/sets/<name>.(json|jsonl|csv): an app's own data file (Studio "Add data",
+// 2026-11-30) — saved with the spec entry that points at it. Its own folder, so
+// an upload can never overwrite a runtime file under data/.
+// agents/<id>/…: an app's agent (spec `agents:`, Round 12) — its prompt, its cards and a version's own copies.
+// Folder names are ids (no dots, so never ".."). Mirrors the LumidOS picker's rule.
+var workflowDefFileRe = regexp.MustCompile(`^(workflows/[A-Za-z0-9._-]+\.ya?ml|notes/[A-Za-z0-9._-]+\.md|commands/[A-Za-z0-9_]+\.py|data/sets/[A-Za-z0-9._-]+\.(json|jsonl|csv)|` + agentFilePattern + `)$`)
+
+// guideFileRe: an app's guide (`guide/<id>.yaml`, onboarding v0.2) — READ-ONLY
+// here. Studio's guide rail and LumidOS guide_get read it through GET /files;
+// PUT /config does not carry it (guides change through git, like code).
+var guideFileRe = regexp.MustCompile(`^guide/[A-Za-z0-9._-]+\.ya?ml$`)
+
+// appFileReadable: what GET /files may serve — every definition file PUT
+// /config may write, plus the read-only guides.
+func appFileReadable(rel string) bool {
+	return workflowDefFileRe.MatchString(rel) || guideFileRe.MatchString(rel)
+}
+
+const agentFilePattern = `agents/[A-Za-z0-9_-]+/(prompt\.md|cards/[A-Za-z0-9._-]+\.md|versions/[A-Za-z0-9_-]+/(prompt\.md|cards/[A-Za-z0-9._-]+\.md))`
+
+// MeAppFile — GET /me/apps/:app/files?path=<rel>
+//
+// Reads one workflow definition file (workflows/*.yaml, notes/*.md,
+// commands/*.py) so Studio can show a workflow's steps and start a variant from
+// them. Same sources, same order, as the spec: the caller's applied
+// app_file_write overlay, then the install on disk, then the app's repo.
+// readAppFileFor reads one bundle file the way the Files endpoint serves it:
+// the caller's applied save (overlay), else the installed copy on disk, else the
+// published repo. `deleted` reports a save that removed it. Shared with the
+// checks that need a workflow's own file (proposal validation).
+func readAppFileFor(userID, app, rel string) (b []byte, source string, deleted bool) {
+	if ob, del, found := appFileOverlay(userID, app, rel); found {
+		if del {
+			return nil, "", true
+		}
+		return ob, "overlay", false
+	}
+	if dir := resolveAppDir(userID, app); dir != "" {
+		if db, err := os.ReadFile(filepath.Join(dir, rel)); err == nil {
+			return db, "disk", false
+		}
+	}
+	if rb, ok := fetchRepoBlob(userID, app, rel); ok {
+		return rb, "repo", false
+	}
+	return nil, "", false
+}
+
+func MeAppFile(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	app := c.Param("app")
+	rel := normAppFileRel(c.Query("path"))
+	if !slugRe.MatchString(app) || rel != c.Query("path") || !appFileReadable(rel) {
+		fail(c, http.StatusBadRequest, 1400, "path must be workflows/<n>.yaml, notes/<n>.md, commands/<n>.py or guide/<n>.yaml")
+		return
+	}
+	b, source, deleted := readAppFileFor(userID, app, rel)
+	if deleted {
+		fail(c, http.StatusNotFound, 1404, "deleted")
+		return
+	}
+	if b == nil {
+		fail(c, http.StatusNotFound, 1404, "no such file")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": gin.H{
+		"path": rel, "content": string(b), "sha": contentSHA(b), "source": source,
+		"editable": ownerCanEdit(userID, app),
+	}})
 }

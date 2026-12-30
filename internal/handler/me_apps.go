@@ -59,6 +59,36 @@ type meAppsInstallBody struct {
 	Slug    string `json:"slug"    binding:"required"`
 	Runtime string `json:"runtime"` // "local" | "cloud"; defaults to local in P0
 	As      string `json:"as"`      // optional rename
+	// Services: this install's own setup for services the app uses,
+	// {<alias>: {setup: {...}}} — written to .user-overrides.yaml by the
+	// installer and kept across updates (services plan §3/§4).
+	Services map[string]installServiceSetup `json:"services"`
+}
+
+type installServiceSetup struct {
+	Setup map[string]any `json:"setup"`
+}
+
+// installServicesProblem: why an install's service setups can't be taken, or "".
+func installServicesProblem(sv map[string]installServiceSetup) string {
+	if len(sv) == 0 {
+		return ""
+	}
+	if len(sv) > 16 {
+		return "at most 16 service setups"
+	}
+	for alias, e := range sv {
+		if !moduleIDRe.MatchString(alias) {
+			return "service " + alias + ": not a service name of this app"
+		}
+		if e.Setup == nil {
+			return "service " + alias + ": setup is a mapping of the service's inputs"
+		}
+	}
+	if raw, err := json.Marshal(sv); err != nil || len(raw) > 8<<10 {
+		return "the service setups are at most 8 KiB"
+	}
+	return ""
 }
 
 // POST /api/v1/me/apps
@@ -90,6 +120,10 @@ func MeAppsInstall(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid 'as' name")
 		return
 	}
+	if why := installServicesProblem(body.Services); why != "" {
+		fail(c, http.StatusBadRequest, 1400, why)
+		return
+	}
 	// Kind gate — only kind=app (and legacy autoresearch) is installable.
 	// Skills are imported by apps, agents are subscribed, datasets are
 	// mounted, strategy/workflow are browse-only. Fail-OPEN when the kind
@@ -113,11 +147,15 @@ func MeAppsInstall(c *gin.Context) {
 		}
 	}
 
-	id := writeIntent(c, "install", userID, map[string]any{
+	payload := map[string]any{
 		"slug":    body.Slug,
 		"runtime": body.Runtime,
 		"as":      body.As,
-	})
+	}
+	if len(body.Services) > 0 {
+		payload["services"] = body.Services
+	}
+	id := writeIntent(c, "install", userID, payload)
 	if id == "" {
 		return // writeIntent already wrote the error response
 	}
@@ -144,6 +182,53 @@ func MeAppsUninstall(c *gin.Context) {
 		return
 	}
 	id := writeIntent(c, "uninstall", userID, map[string]any{"app": app})
+	if id == "" {
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{
+		"ret_code": 0, "message": "intent queued",
+		"data": gin.H{"intent_id": id, "status": "pending"},
+	})
+}
+
+// POST /api/v1/me/apps/:app/restore — bring an uninstalled app back from
+// .xp/.trash (2026-12-03).
+//
+// Uninstall has always ARCHIVED rather than destroyed and told the user so
+// ("archived to .xp/.trash (recoverable)"), but there was no way to ask for it
+// back: the operator deleted an app in Studio, moved to another computer, and
+// it was gone for good short of editing the scheduler's volume by hand. The
+// restore itself runs on the scheduler (it owns the apps PVC), as an intent;
+// this handler only validates the name and says how it went.
+//
+// `trash` (optional in the body) names one archived entry (`<app>-<ts>`); with
+// none the newest is restored. Two copies are refused by the picker, not
+// silently overwritten.
+func MeAppsRestore(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	app := c.Param("app")
+	if app == "" || len(app) > 160 || strings.ContainsAny(app, "/\\") || strings.Contains(app, "..") || strings.HasPrefix(app, ".") {
+		fail(c, http.StatusBadRequest, 1400, "invalid app name")
+		return
+	}
+	var body struct {
+		Trash string `json:"trash"`
+	}
+	_ = c.ShouldBindJSON(&body) // an empty body is fine: newest entry wins
+	payload := map[string]any{"app": app}
+	if t := strings.TrimSpace(body.Trash); t != "" {
+		// An archive entry name is <app>-<unix ts>; same charset rule as an app.
+		if len(t) > 200 || strings.ContainsAny(t, "/\\") || strings.Contains(t, "..") || strings.HasPrefix(t, ".") {
+			fail(c, http.StatusBadRequest, 1400, "invalid archive name")
+			return
+		}
+		payload["trash"] = t
+	}
+	id := writeIntent(c, "restore_app", userID, payload)
 	if id == "" {
 		return
 	}
@@ -201,6 +286,12 @@ func MeAppsList(c *gin.Context) {
 		Status   string `json:"status"` // "ready" | "installing" | "failed"
 		Error    string `json:"error,omitempty"`
 		UI       *appUI `json:"ui,omitempty"` // optional Studio sidebar + surface declaration (xpcloud.yaml::ui)
+		// Update: installed from someone else's repo whose published version is
+		// newer ("Update available · v0.10.6 → v0.10.8"; me_app_updates.go).
+		Update *appUpdate `json:"update,omitempty"`
+		// InstalledAt: when the person's CURRENT install completed (RFC3339
+		// UTC; installedAtFromIntents). Absent when unknown, never a zero time.
+		InstalledAt string `json:"installed_at,omitempty"`
 	}
 	out := make([]appCard, 0, 16)
 	onDisk := map[string]bool{} // names backed by a real install (dedupe vs pending intents)
@@ -247,7 +338,8 @@ func MeAppsList(c *gin.Context) {
 	// card shows immediately (the picker writes the real dir up to ~60s
 	// later). Strictly user_sub-filtered: the me-intents dir is shared
 	// across users, so an unfiltered scan would leak other tenants' installs.
-	for _, pc := range pendingInstallCards(userID, onDisk) {
+	intentRows := installIntentRows(userID)
+	for _, pc := range cardsFromIntents(intentRows, onDisk) {
 		out = append(out, appCard{
 			Name:   pc.name,
 			Tenant: true,
@@ -255,23 +347,49 @@ func MeAppsList(c *gin.Context) {
 			Error:  pc.err,
 		})
 	}
+	// The install time of each ready card, from the same rows (no extra query).
+	// The guide anchors "this take" on it (lumid-ui lib/guide guideAnchor).
+	installedAt := installedAtFromIntents(intentRows)
+	for i := range out {
+		if t, ok := installedAt[out[i].Name]; ok && out[i].Tenant && out[i].Status == "ready" {
+			out[i].InstalledAt = t.UTC().Format(time.RFC3339)
+		}
+	}
 
 	// Cross-node enrichment: on UKS identity (svc node) can't read the
 	// scheduler's app PVC (compute node, RWO), and kind=agent apps install to
 	// .xp/agents (not the .xp/apps dir walk() scans) — so tenant cards arrive
 	// as bare DB stubs with no ui: block, and the Studio sidebar has nothing to
-	// render. Backfill the ui: (+ mark xpcloud-backed) from the caller's
-	// PUBLISHED xp.io spec, the same fallback MeAppConfig uses. Best-effort;
-	// only for ready tenant cards missing a ui block.
+	// render. Backfill the ui: (+ mark xpcloud-backed) from the INSTALLED spec
+	// the scheduler echoed (me_app_specs), else the PUBLISHED xp.io spec — the
+	// same order MeAppConfig reads. Best-effort; only for ready tenant cards
+	// missing a ui block.
 	for i := range out {
 		if !out[i].Tenant || out[i].Status != "ready" || out[i].UI != nil {
 			continue
 		}
-		if spec, ok := fetchRepoSpecYAML(userID, out[i].Name); ok {
+		name := out[i].Name
+		if spec, ok := cardSpecForParse(storedAppSpec(userID, name), func() ([]byte, bool) {
+			return fetchRepoSpecForParse(userID, name)
+		}); ok {
 			if ui := parseAppUI(spec); ui != nil {
 				out[i].UI = ui
 			}
 			out[i].HasXPCld = true
+		}
+	}
+
+	var ready []string
+	for i := range out {
+		if out[i].Tenant && out[i].Status == "ready" {
+			ready = append(ready, out[i].Name)
+		}
+	}
+	if ups := appUpdatesFor(userID, ready); len(ups) > 0 {
+		for i := range out {
+			if u := ups[out[i].Name]; u != nil && out[i].Tenant {
+				out[i].Update = u
+			}
 		}
 	}
 
@@ -280,6 +398,19 @@ func MeAppsList(c *gin.Context) {
 		"data": gin.H{"apps": out},
 	})
 	return // (kept to mirror the early-return on error below; non-fatal)
+}
+
+// cardSpecForParse picks the spec an app card's ui: block is read from. The
+// installed spec wins: the published one belongs to whoever PUBLISHED the app,
+// so a user who renamed their install (title, ui.sidebar.label) or installed
+// it under another name kept seeing the publisher's label in the sidebar —
+// two rows both reading "MLSys Research" (2026-11-27). The published spec is
+// the fallback for an install the scheduler has not echoed yet.
+func cardSpecForParse(stored *models.MeAppSpec, published func() ([]byte, bool)) ([]byte, bool) {
+	if stored != nil && stored.SpecYAML != "" {
+		return normalizeSpecBytes([]byte(stored.SpecYAML), ""), true
+	}
+	return published()
 }
 
 // pendingCard is a synthetic app card derived from an unresolved or failed
@@ -311,15 +442,77 @@ type pendingCard struct {
 // app really is still installed, and hiding it would be a lie that leaves the
 // user no way to retry.
 func pendingInstallCards(userSub string, onDisk map[string]bool) []pendingCard {
+	return cardsFromIntents(installIntentRows(userSub), onDisk)
+}
+
+// installIntentRows is THIS user's install-type intents, newest first: the
+// rows cardsFromIntents and installedAtFromIntents decide from. nil on error.
+func installIntentRows(userSub string) []models.MeAppIntent {
 	var rows []models.MeAppIntent
 	if err := common.DB.
-		Where("user_sub = ? AND action IN ?", userSub, []string{"install", "uninstall"}).
+		// new_app: an app created in Studio (POST /me/apps/new) is installed
+		// the moment the scheduler scaffolds it, like an install.
+		Where("user_sub = ? AND action IN ?", userSub, []string{"install", "uninstall", "new_app", "restore_app"}).
 		Order("created_at desc").
 		Limit(400).
 		Find(&rows).Error; err != nil {
 		return nil
 	}
-	return cardsFromIntents(rows, onDisk)
+	return rows
+}
+
+// installedAtFromIntents is, per install name, when the person's CURRENT
+// install completed: the completed_at of the completed install-type intent
+// (install, a fork's install, new_app, restore_app) that began the install as
+// it stands, i.e. the OLDEST one after the newest uninstall that did not fail.
+// So an uninstall and a re-install give a new time.
+//
+// Oldest, not newest, after that uninstall: "Make my copy" (me_fork.go) is an
+// install of the fork under the SAME name that switches the install in place,
+// and a repeated Install of a present app is refused, not a new install. If
+// the fork's time won, the guide's anchor (lumid-ui guideAnchor: saved rows
+// older than it belong to an earlier take) would jump past every step the
+// learner had done before making the copy.
+//
+// A name whose deciding row has no completed_at is left out (unknown, never a
+// zero time). `rows` MUST be newest-first, as installIntentRows returns them.
+func installedAtFromIntents(rows []models.MeAppIntent) map[string]time.Time {
+	out := map[string]time.Time{}
+	closed := map[string]bool{} // an uninstall newer than every row still to come
+	for i := range rows {
+		r := rows[i]
+		var payload map[string]any
+		if r.Payload != "" {
+			_ = json.Unmarshal([]byte(r.Payload), &payload)
+		}
+		name := intentAppName(payload)
+		if name == "" || closed[name] {
+			continue
+		}
+		if r.Action == "uninstall" {
+			// A failed uninstall removed nothing; any other ends the older
+			// installs' story for this name.
+			if r.Status != "failed" {
+				closed[name] = true
+			}
+			continue
+		}
+		if r.Status != "done" {
+			continue
+		}
+		if r.Result != "" {
+			if ok, _ := installResultOK([]byte(r.Result)); !ok {
+				continue // ok:true envelope around a failed install
+			}
+		}
+		// Walking newest-first, each older completed row replaces the newer.
+		if r.CompletedAt == nil || r.CompletedAt.IsZero() {
+			delete(out, name) // the deciding row so far has no time
+			continue
+		}
+		out[name] = r.CompletedAt.UTC()
+	}
+	return out
 }
 
 // cardsFromIntents is the newest-intent-wins decision, split out from the query
@@ -343,6 +536,28 @@ func cardsFromIntents(rows []models.MeAppIntent, onDisk map[string]bool) []pendi
 			// failed, the app is gone or going — emit no card AND mark the
 			// name seen so the older install row can't resurrect it below.
 			if r.Status != "failed" {
+				seen[appName] = true
+			}
+			continue
+		}
+		if r.Action == "restore_app" {
+			// The other half of uninstall (2026-12-03): an app comes back from
+			// .xp/.trash, so its archived install row must be able to surface
+			// again — the uninstall above marked the name seen. A restore that
+			// FAILED restores nothing: say so quietly (the toast told them why)
+			// rather than emitting a card, which would then be re-read as a
+			// broken install ("a failed restore is not a failed install").
+			switch r.Status {
+			case "done":
+				seen[appName] = true
+				cards = append(cards, pendingCard{name: appName, status: "ready"})
+			case "pending", "claimed":
+				if time.Since(r.CreatedAt) > time.Hour {
+					continue
+				}
+				seen[appName] = true
+				cards = append(cards, pendingCard{name: appName, status: "installing"})
+			default: // failed
 				seen[appName] = true
 			}
 			continue
@@ -379,6 +594,10 @@ func cardsFromIntents(rows []models.MeAppIntent, onDisk map[string]bool) []pendi
 			// failure is a redundant attempt, not a broken install.
 			if installedEarlier(rows[i+1:], appName) {
 				cards = append(cards, pendingCard{name: appName, status: "ready"})
+				continue
+			}
+			// A failed create made nothing: no card (the form said why).
+			if r.Action == "new_app" {
 				continue
 			}
 			_, msg := installResultOK([]byte(r.Result))

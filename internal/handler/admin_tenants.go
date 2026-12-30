@@ -94,8 +94,8 @@ func AdminTenants(c *gin.Context) {
 		}
 	}
 
-	// Walk each tenant tree once for apps + storage. Cached via
-	// measureTenantStorage so repeated dashboard polls don't du-bomb.
+	// Apps are listed from the tenant tree when this pod can see it; sizes
+	// come from the scheduler's pushes below.
 	out := make([]tenantRow, 0, len(users))
 	for _, u := range users {
 		r := tenantRow{
@@ -120,12 +120,16 @@ func AdminTenants(c *gin.Context) {
 				}
 			}
 		}
-		// Storage — uses the cached snapshot helper
-		if r.Apps > 0 {
-			snap := measureTenantStorage(u.ID)
-			r.StorageMB = float64(snap.usedBytes) / (1024 * 1024)
-		}
 		out = append(out, r)
+	}
+	// Storage — what the scheduler shards last pushed (me_storage.go).
+	subs := make([]string, 0, len(out))
+	for _, r := range out {
+		subs = append(subs, r.Sub)
+	}
+	stored := storedTenantBytes(subs)
+	for i := range out {
+		out[i].StorageMB = float64(stored[out[i].Sub]) / (1024 * 1024)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

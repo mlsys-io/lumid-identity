@@ -653,6 +653,12 @@ var capabilityScopes = map[string]bool{
 	// Code requests through the pooled org accounts; it confers no platform
 	// access here.
 	"claude:proxy": true,
+	// Claude Code integration (docs/architecture/CLAUDE-CODE.md section 9).
+	// `mcp` authorizes lum.id/mcp/ and claude-proxy's non-model routes
+	// (/xp /fm /ll /data); `xp:git` authorizes xp.io smart-HTTP git (private
+	// reads and push). Both are opaque tags here: no platform access.
+	"mcp":    true,
+	"xp:git": true,
 	// Lumilake jobs — authorizes submitting and reading HALO-optimised jobs on
 	// the Lumilake control planes (cloud, home, office; per-site via /ll/<site>/).
 	//
@@ -746,6 +752,18 @@ var capabilityScopes = map[string]bool{
 	// appears in the access matrix. Per-site limits (which sites, GPU quota,
 	// reserved cards) are still enforced by each sandbox-control and the edge.
 	"sandbox:sandboxes:write": true,
+
+	// Start runs of your OWN apps from a token (Run now, run_loop). The run-now
+	// guard (me_run_now_guard.go) has refused narrow personal tokens since
+	// 2026-11-26 and told users to "create a token with lumid:write", which no
+	// role=user can mint (canGrant: lumid write needs a grant), and lumid:run,
+	// which the guard also accepted, was on no allowlist. So a user's Claude
+	// Code could not start a run at all (2026-12-15: 21 refusals in an hour).
+	// Parity again: a signed-in session already starts runs, rate-limited per
+	// user (RUN_NOW_PER_HOUR/DAY) whatever the credential. parseScope reads no
+	// level from "run", so this stays out of the access matrix; lumid:write
+	// stays gated because a PAT carrying it can mint more PATs.
+	"lumid:run": true,
 }
 
 // capabilityCatalog is capabilityScopes made SERVABLE: the same allowlist, plus
@@ -774,6 +792,10 @@ type capabilityInfo struct {
 var capabilityCatalog = []capabilityInfo{
 	{"claude:proxy", "Claude proxy",
 		"Route Claude Code through the org account pool at lum.id/claude."},
+	{"mcp", "Lumid MCP",
+		"Use lum.id/mcp/ (Studio and sandbox tools) and the non-model routes of the Claude proxy from Claude Code. No model access."},
+	{"xp:git", "xp.io git",
+		"Read and push your apps' git repos on xp.io, including private ones."},
 	{"lqt:strategy", "LQT strategy deploy",
 		"Submit and deploy your own LQT strategies (the strategy.deploy mailbox topic). Confers no admin and no real-trade — live trading is gated separately."},
 	{"lqt:universe:refresh", "LQT universe refresh",
@@ -804,6 +826,8 @@ var capabilityCatalog = []capabilityInfo{
 		"Open an SSH session task on a FlowMesh worker."},
 	{"sandbox:sandboxes:write", "Sandboxes — create and delete",
 		"Create and delete your own Research Fleet sandboxes over the API (lum.id/sbx). Reading them needs no extra scope. Site access and GPU quota are unchanged."},
+	{"lumid:run", "Lumid — start runs",
+		"Start runs of your own apps' workflows from a script or Claude Code (Run now, run_loop). The same per-person run limits apply; reading results needs no extra scope."},
 }
 
 // The two lists must describe the same set, in both directions. A tag on the

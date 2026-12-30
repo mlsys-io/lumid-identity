@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,12 +49,31 @@ type cycleListItem struct {
 	// a flat linear chain. Empty for ordinary (root) runs.
 	ParentRunID string `json:"parent_run_id,omitempty"`
 	BranchLabel string `json:"branch_label,omitempty"`
+	// Args — the inputs the run was asked to run with ({"city": "Singapore"}),
+	// as the runner recorded them (LumidOS _run_args_for_record, 2026-12-01).
+	// The Runs list says them on each row. Omitted when the run had none.
+	Args map[string]any `json:"args,omitempty"`
 	// KeyMetric — the run's own declared metric value, as the runner recorded
 	// it (`primary_metric` in the cycle summary). Optional and omitted when the
 	// run recorded none, so a list row never implies a measurement that does
 	// not exist. The Runs table reads it as the fallback for the metric column,
 	// which otherwise depended on the trajectory endpoint answering.
 	KeyMetric *cycleKeyMetric `json:"key_metric,omitempty"`
+	// Reused / MeasuredOn — where the run's number came from, as the run
+	// itself said (metrics.measured_on / metrics.reused): a measurement an
+	// identical earlier one answered via /me/measure. Lets the Runs list mark
+	// a reused result without a detail fetch per row. Omitted when unsaid.
+	Reused     bool   `json:"reused,omitempty"`
+	MeasuredOn string `json:"measured_on,omitempty"`
+	// InFlight: a run pressed but not yet finished — its queue row, not a
+	// cycle (me_cycle_in_flight.go). It cannot be opened, only watched; Queued
+	// says it has not started, Job is the fleet job it submitted.
+	InFlight bool `json:"in_flight,omitempty"`
+	Queued   bool `json:"queued,omitempty"`
+	// IntentID is the queue row's own id (unique per press), for an in-flight
+	// row: Ts is a second, and runs pressed together can share it.
+	IntentID string        `json:"intent_id,omitempty"`
+	Job      *cycleLiveJob `json:"job,omitempty"`
 }
 
 // cycleKeyMetric is a named measurement: which metric, and what it measured.
@@ -75,7 +95,7 @@ func MeCyclesList(c *gin.Context) {
 	}
 	appFilter := c.Query("app")
 	loopFilter := c.Query("loop")
-	limit := 50
+	limit := cyclesLimit(c.Query("limit"))
 	tenantApps := tenantAppsDir(userID)
 
 	rows := []cycleListItem{}
@@ -132,10 +152,12 @@ func MeCyclesList(c *gin.Context) {
 						if v, ok := raw["branch_label"].(string); ok {
 							item.BranchLabel = v
 						}
+						item.Args = runArgsFrom(raw["args"])
 						// Same fallback the run store provides: a cycle.json that
 						// recorded its declared metric answers the table's Metric
 						// column without a second request.
 						item.KeyMetric = primaryMetricFromBlob(raw)
+						item.Reused, item.MeasuredOn = measuredFromBlob(raw)
 					}
 				} else if st, serr := os.Stat(filepath.Join(cyclesRoot, lp.Name(), td.Name())); serr == nil &&
 					time.Since(st.ModTime()) < 2*time.Hour {
@@ -159,6 +181,9 @@ func MeCyclesList(c *gin.Context) {
 	// install on the scheduler's own volume is genuinely readable here and
 	// carries step counts and in-flight state the store does not have.
 	rows = mergeCycleRows(rows, cycleRowsFromDB(userID, appFilter, loopFilter))
+	// Runs pressed but not yet finished: the store has them only at the end.
+	rows = append(rows, inFlightCycleRows(userID, appFilter, loopFilter, rows, time.Now())...)
+	rows = filterCyclesOfStudy(rows, c.Query("study"), c.Query("branches"))
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Ts != rows[j].Ts {
 			return rows[i].Ts > rows[j].Ts
@@ -214,10 +239,19 @@ func MeCycleDetail(c *gin.Context) {
 	//     site + arm) — see me_cycle_compute_jobs.go. `[]` when none.
 	//   - events: the per-step timeline the runner self-reported — see
 	//     me_app_run_events.go. Absent when the run reported none.
-	out := composeCycleDetail(app, loop, ts, data, found, why,
-		cycleComputeJobs(userID, app, loop, ts), cycleRunStepEvents(userID, app, loop, ts))
+	//   - when no cycle dir was read: the run's summary, ok and files as the
+	//     runner self-reported them — see me_cycle_run_store_summary.go.
+	// One read of the row serves all three.
+	rec := cycleRunStoreRow(userID, app, loop, ts)
+	jobs := []computeJobRef{}
+	var evs []runStepEvent
+	if rec != nil {
+		jobs = parseComputeJobs(rec.ComputeJobs)
+		evs = runStepEventsFromColumn(rec.Events)
+	}
+	out := composeCycleDetail(app, loop, ts, data, found, why, jobs, evs, rec)
 	if out == nil {
-		fail(c, http.StatusNotFound, 1404, "cycle not found")
+		fail(c, http.StatusNotFound, 1404, cycleMissingMessage(userID, app, loop, ts))
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": out})
@@ -608,4 +642,66 @@ func jsoniInt(n int64) string {
 func jsoniFloat(n float64) string {
 	b, _ := json.Marshal(n)
 	return string(b)
+}
+
+// runArgsFrom reads a run's recorded inputs: a small map of strings (or lists
+// of strings). Anything else — or more than 12 names — is not shown.
+func runArgsFrom(v any) map[string]any {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) == 0 || len(m) > 12 {
+		return nil
+	}
+	out := map[string]any{}
+	for k, x := range m {
+		switch t := x.(type) {
+		case string:
+			out[k] = t
+		case []any:
+			out[k] = t
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// cyclesLimit reads the ?limit= of /me/cycles: default 50, at most 1000.
+func cyclesLimit(raw string) int {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 50
+	}
+	if n > 1000 {
+		return 1000
+	}
+	return n
+}
+
+// filterCyclesOfStudy keeps one experiment's runs (?study=<id>&branches=a,b,c): a run whose args.study is that id,
+// or one that names no study and whose branch label is one of the experiment's versions. It runs before the limit,
+// so an experiment whose runs sit behind a thousand newer ones of the same workflow is still found.
+func filterCyclesOfStudy(rows []cycleListItem, study, branches string) []cycleListItem {
+	if study == "" {
+		return rows
+	}
+	ids := map[string]bool{}
+	for _, b := range strings.Split(branches, ",") {
+		if b = strings.TrimSpace(b); b != "" {
+			ids[b] = true
+		}
+	}
+	out := rows[:0:0]
+	for _, r := range rows {
+		if s, _ := r.Args["study"].(string); s != "" {
+			if s == study {
+				out = append(out, r)
+			}
+			continue
+		}
+		if r.BranchLabel != "" && ids[r.BranchLabel] {
+			out = append(out, r)
+		}
+	}
+	return out
 }

@@ -392,6 +392,11 @@ func MeLoopEnqueue(c *gin.Context) {
 		}
 	}
 
+	if refuse, words := storageRefusal(userSub); refuse { // storage_refusal.go
+		storageRunRefuse(c, words)
+		return
+	}
+
 	payload := map[string]any{
 		"app":      app,
 		"loop":     loop,

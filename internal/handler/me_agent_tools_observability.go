@@ -344,8 +344,9 @@ func toolAppConfigGet(userID, app string) (map[string]any, bool) {
 	if len(b) == 0 {
 		return map[string]any{"error": "xpcloud.yaml not found"}, false
 	}
-	if len(b) > configMaxBytes {
-		b = b[:configMaxBytes]
+	b, tooBig := specForEditor(b)
+	if tooBig != "" {
+		return map[string]any{"error": tooBig}, false
 	}
 	return map[string]any{"app": app, "yaml": string(b), "sha": contentSHA(b)}, true
 }
@@ -360,11 +361,14 @@ func toolAppConfigSet(userID string, args map[string]any) (map[string]any, bool)
 		return map[string]any{"error": "app and yaml required"}, false
 	}
 	if len(yamlText) > configMaxBytes {
-		return map[string]any{"error": "config exceeds 64 KB limit"}, false
+		return map[string]any{"error": specTooBig(len(yamlText))}, false
 	}
 	var check any
 	if err := yaml.Unmarshal([]byte(yamlText), &check); err != nil {
 		return map[string]any{"error": "invalid YAML: " + err.Error()}, false
+	}
+	if err := specV2ChainError(asMap(check)); err != nil {
+		return map[string]any{"error": err.Error()}, false
 	}
 	// Ownership, as MeUpdateAppConfig. This used resolveAppDir — the READ
 	// resolver — so it would write into the operator-shared bundle every tenant

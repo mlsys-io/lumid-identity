@@ -10,6 +10,10 @@
 //   data: {"type":"started"|"state_changed"|"completed",
 //          "run":{...RunRow}}\n\n
 //
+// Also on this stream: "app_git" (xpio_stream.go) and the frames of the
+// per-user bus (me_stream_bus.go), e.g. {"type":"guide",app,guide,step,done},
+// "terminal", "terminal_request" and "work" (me_terminals.go).
+//
 // Closes cleanly on client disconnect.
 
 package handler
@@ -29,6 +33,14 @@ func MeRunsStream(c *gin.Context) {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
 	}
+
+	// Terminals check for requests often while a stream is open (me_terminals.go).
+	presenceDone := make(chan struct{})
+	go func() {
+		defer close(presenceDone)
+		keepStreamPresence(c.Request.Context(), userID)
+	}()
+	defer func() { <-presenceDone }() // returns as soon as the request ends
 
 	// SSE headers.
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
@@ -52,10 +64,28 @@ func MeRunsStream(c *gin.Context) {
 	heartbeat := time.NewTicker(20 * time.Second)
 	defer heartbeat.Stop()
 
+	// app_git: pushes to the caller's apps (Redis) + the 60 s head-poll fallback.
+	appGitCh := startAppGit(c.Request.Context(), userID)
+	// Ready frames for this user (guide progress, …), from any replica.
+	busCh := subscribeMeStream(c.Request.Context(), userID)
+
 	for {
 		select {
 		case <-c.Request.Context().Done():
 			return
+		case m, ok := <-appGitCh:
+			if !ok {
+				appGitCh = nil // subscription ended; keep the run stream alive
+				continue
+			}
+			writeAppGit(c, userID, m)
+		case f, ok := <-busCh:
+			if !ok {
+				busCh = nil
+				continue
+			}
+			fmt.Fprintf(c.Writer, "data: %s\n\n", f)
+			c.Writer.Flush()
 		case <-heartbeat.C:
 			// Keep proxies happy.
 			fmt.Fprintf(c.Writer, ": heartbeat %s\n\n", time.Now().UTC().Format(time.RFC3339))

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -372,7 +373,7 @@ func readSchedulerState(home string) schedulerState {
 		LastDurationSeconds float64 `json:"last_duration_s"`
 	}{}}
 	p := filepath.Join(home, ".lumilake", "scheduler", "xpio_state.json")
-	b, err := os.ReadFile(p)
+	b, err := readSpecAware(p)
 	if err != nil {
 		return out
 	}
@@ -486,6 +487,14 @@ type rawLoop struct {
 	Steps          []rawStep   `json:"steps"           yaml:"steps"`
 	Engine         rawEngine   `json:"engine"          yaml:"engine"`
 	Goal           rawGoal     `json:"goal"            yaml:"goal"`
+	// The workflow graph (spec_v2.go): display title, the workflow this one is
+	// a variant of, the child node it sits in, "helper" for housekeeping, and
+	// the ordered feedback steps with the metrics each produces.
+	DisplayName string `json:"display_name" yaml:"display_name"`
+	Parent      string `json:"parent"       yaml:"parent"`
+	Node        string `json:"node"         yaml:"node"`
+	Role        string `json:"role"         yaml:"role"`
+	Feedback    []any  `json:"feedback"     yaml:"feedback"`
 }
 
 // flexStrings accepts a list whose entries are bare strings OR objects
@@ -555,9 +564,95 @@ func (f *flexStrings) UnmarshalJSON(b []byte) error {
 // its empty state. Fifth instance of the scalar-attachment bug; expLoops in
 // me_experiments.go got the same fix first.
 type rawEngine struct {
-	Type       string `json:"type"       yaml:"type"`
-	Module     string `json:"module"     yaml:"module"`
+	Type   string `json:"type"       yaml:"type"`
+	Module string `json:"module"     yaml:"module"`
+	// The step graph a lumilake/flowmesh loop runs (spec_v2 sets it from
+	// `steps: {dag: <name>}`); its file is workflows/<name>.yaml.
+	Workflow   string `json:"workflow"   yaml:"workflow"`
 	Experiment expRef `json:"experiment" yaml:"experiment"`
+	// A chain's stages, in order (spec_v2 sets them from `steps: {workflows:
+	// [...]}`; a {module: x} entry is a measure stage). The workflow detail
+	// route returns them as engine.stages so the canvas can draw one node per
+	// stage. Tolerant: see chainStageList.
+	Stages chainStageList `json:"stages,omitempty" yaml:"stages"`
+}
+
+// chainStageList is engine.stages, decoded TOTALLY — never an error. A bare
+// string is a stage too ({loop: <it>}), as the runner reads it
+// (LumidOS app_runner._chain_stages: "a hand-written legacy engine works");
+// any other shape is dropped. A strict []map here would be the scalar-
+// attachment bug again (see expRef, rawGoal): one odd stage would fail the
+// unmarshal of the WHOLE loops list and every workflow of the app would
+// vanish from /me/workflows.
+type chainStageList []map[string]any
+
+func (s *chainStageList) set(raw []any) {
+	out := make(chainStageList, 0, len(raw))
+	for _, e := range raw {
+		switch v := e.(type) {
+		case string:
+			if v = strings.TrimSpace(v); v != "" {
+				out = append(out, map[string]any{"loop": v})
+			}
+		case map[string]any:
+			out = append(out, jsonSafeMap(v))
+		case map[any]any:
+			out = append(out, jsonSafeMap(v))
+		}
+	}
+	*s = out
+}
+
+func (s *chainStageList) UnmarshalYAML(value *yaml.Node) error {
+	var raw []any
+	if value.Decode(&raw) != nil {
+		*s = nil
+		return nil
+	}
+	s.set(raw)
+	return nil
+}
+
+func (s *chainStageList) UnmarshalJSON(b []byte) error {
+	var raw []any
+	if json.Unmarshal(b, &raw) != nil {
+		*s = nil
+		return nil
+	}
+	s.set(raw)
+	return nil
+}
+
+// jsonSafeMap copies a decoded YAML mapping so encoding/json can write it:
+// yaml.v3 yields map[any]any for a mapping with a non-string key, which
+// json.Marshal refuses — and that would fail the whole detail response.
+func jsonSafeMap(m any) map[string]any {
+	out := map[string]any{}
+	switch v := m.(type) {
+	case map[string]any:
+		for k, e := range v {
+			out[k] = jsonSafeValue(e)
+		}
+	case map[any]any:
+		for k, e := range v {
+			out[fmt.Sprint(k)] = jsonSafeValue(e)
+		}
+	}
+	return out
+}
+
+func jsonSafeValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any, map[any]any:
+		return jsonSafeMap(t)
+	case []any:
+		l := make([]any, len(t))
+		for i, e := range t {
+			l[i] = jsonSafeValue(e)
+		}
+		return l
+	}
+	return v
 }
 
 type rawStep struct {
@@ -716,7 +811,7 @@ func loadLoopDetail(home, app, loop string) (rawLoop, string, string) {
 // readAutoresearchYamlFull is a richer read than the existing
 // readAutoresearchYaml — pulls description + skills + stages.
 func readAutoresearchYamlFull(p string) (rawLoop, error) {
-	b, err := os.ReadFile(p)
+	b, err := readSpecAware(p)
 	if err != nil {
 		return rawLoop{}, err
 	}
@@ -1043,7 +1138,7 @@ func loadAppStrategies(home, app string) []strategyState {
 }
 
 func readManifestLoops(p string) ([]rawLoop, error) {
-	b, err := os.ReadFile(p)
+	b, err := readSpecAware(p)
 	if err != nil {
 		return nil, err
 	}
@@ -1061,7 +1156,7 @@ func readManifestLoops(p string) ([]rawLoop, error) {
 }
 
 func readYamlLoops(p string) ([]rawLoop, error) {
-	b, err := os.ReadFile(p)
+	b, err := readSpecAware(p)
 	if err != nil {
 		return nil, err
 	}
@@ -1073,6 +1168,7 @@ func readYamlLoops(p string) ([]rawLoop, error) {
 // identity can't read from disk (svc node ≠ scheduler PVC; kind=agent apps live
 // in .xp/agents).
 func readYamlLoopsBytes(b []byte) ([]rawLoop, error) {
+	b = normalizeSpecBytes(b, "") // the simple scheme reads as legacy (spec_v2.go)
 	var doc struct {
 		Loops []rawLoop `yaml:"loops"`
 	}
@@ -1088,7 +1184,7 @@ func readYamlLoopsBytes(b []byte) ([]rawLoop, error) {
 // skills_invoked (then me_workflows falls back to manifest.json, which has no
 // goal) — this tolerant reader recovers the goal regardless.
 func readYamlLoopGoals(p string) map[string]rawGoal {
-	b, err := os.ReadFile(p)
+	b, err := readSpecAware(p)
 	if err != nil {
 		return nil
 	}
@@ -1127,7 +1223,7 @@ type loopMeasurement struct {
 // loop, a list on the next. Resolving it here is what lets the workflows table
 // render "backtest · real_tape_rate · tape_covered_v1" instead of a dash.
 func readYamlLoopMeasurement(p string) map[string]loopMeasurement {
-	b, err := os.ReadFile(p)
+	b, err := readSpecAware(p)
 	if err != nil {
 		return nil
 	}
@@ -1141,6 +1237,7 @@ func readYamlLoopMeasurement(p string) map[string]loopMeasurement {
 // must fill metric/dataset or the columns are blank for exactly the users who
 // installed the app the normal way.
 func readYamlLoopMeasurementBytes(b []byte) map[string]loopMeasurement {
+	b = normalizeSpecBytes(b, "") // the simple scheme reads as legacy (spec_v2.go)
 	var doc struct {
 		Loops []struct {
 			Name    string `yaml:"name"`
@@ -1212,7 +1309,7 @@ func readYamlLoopMeasurementBytes(b []byte) map[string]loopMeasurement {
 // readYamlMemoryAgents returns the app's knowledge agents — the top-level
 // memory_agents list unioned with roles[].memory_agent — from xpcloud.yaml.
 func readYamlMemoryAgents(p string) []string {
-	b, err := os.ReadFile(p)
+	b, err := readSpecAware(p)
 	if err != nil {
 		return nil
 	}
@@ -1243,7 +1340,7 @@ func readYamlMemoryAgents(p string) []string {
 }
 
 func readAutoresearchYaml(p string) (string, string, error) {
-	b, err := os.ReadFile(p)
+	b, err := readSpecAware(p)
 	if err != nil {
 		return "", "", err
 	}
@@ -1281,7 +1378,7 @@ func loadAppGitStatus(home, app string) appGitStatus {
 	}
 	if out.Kind == "" {
 		specPath, _ := ResolveSpecPath(appDir)
-		if b, err := os.ReadFile(specPath); err == nil {
+		if b, err := readSpecAware(specPath); err == nil {
 			var m struct {
 				Kind    string `yaml:"kind"`
 				Version string `yaml:"version"`
@@ -1430,10 +1527,35 @@ type xpcloudBranch struct {
 }
 
 func xpcloudBranches(owner, name string) []xpcloudBranch {
+	return xpcloudBranchesWith(owner, name, "")
+}
+
+// xpcloudOwnerBearer mints the bearer used to read a PRIVATE repo's refs on its
+// owner's behalf. A var so tests can stub it (the real one needs the users table).
+var xpcloudOwnerBearer = xpcloudUserJWT
+
+// xpcloudBranchesOwned is xpcloudBranches for a repo whose owner_sub is known:
+// anonymous first, then as the owner, because xpcloud answers 404 for a private
+// repo to anonymous callers (which silently disabled the head poll and the
+// head baseline for every private app).
+func xpcloudBranchesOwned(ownerSub, name string) []xpcloudBranch {
+	if b := xpcloudBranchesWith(ownerSub, name, ""); len(b) > 0 {
+		return b
+	}
+	if bearer, err := xpcloudOwnerBearer(ownerSub); err == nil {
+		return xpcloudBranchesWith(ownerSub, name, bearer)
+	}
+	return nil
+}
+
+func xpcloudBranchesWith(owner, name, bearer string) []xpcloudBranch {
 	url := xpcloudBaseURL() + "/api/v1/repos/" + owner + "/" + name + "/branches"
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)

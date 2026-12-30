@@ -86,12 +86,23 @@ func MeAgentChatStream(c *gin.Context) {
 	// Stamped before the turn runs: run_ts should be when the user asked, not
 	// when the last token arrived.
 	turnStartedAt := time.Now()
+	// Phase timing up to the sandbox request — one [chat-timing] line per turn
+	// (chat_timing.go). Rejections before the route event log too.
+	tm := newChatTimer(turnStartedAt)
+	c.Request = c.Request.WithContext(withChatTimer(c.Request.Context(), tm))
+	timingOutcome := "rejected"
+	defer func() { tm.report(timingOutcome) }()
 	var turnToolCalls []toolCallResult
 	userID, ok := currentUserID(c)
 	if !ok {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
 	}
+	tm.mark("auth")
+	if kind := authKindOf(c); kind != "" {
+		tm.field("cred", kind)
+	}
+	tm.field("body_kb", c.Request.ContentLength/1024)
 	// Cap the body BEFORE decode — an unbounded JSON document is an OOM
 	// lever on the auth authority.
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, chatStreamMaxBodyBytes)
@@ -120,10 +131,28 @@ func MeAgentChatStream(c *gin.Context) {
 			fmt.Sprintf("conversation content too large (max %d KiB total)", chatMaxTotalContentBytes/1024))
 		return
 	}
+	tm.mark("bind")
+	tm.field("msgs", len(body.Messages))
 
 	role := currentUserRole(c)
+	tm.mark("role")
 	pa := poolAccessFor(c)
 	c.Request = c.Request.WithContext(withPoolAccess(c.Request.Context(), pa))
+	tm.mark("pool")
+	// A named turn outlives the browser (2026-12-01: a refresh mid-turn lost a
+	// 4-minute build). Its context drops the request's cancellation; Stop cancels it.
+	var sink *chatStreamSink
+	if sid := strings.TrimSpace(body.StreamID); sid != "" {
+		dctx, dcancel := context.WithCancel(context.WithoutCancel(c.Request.Context()))
+		if s, ok := openChatStreamSink(userID, sid, dcancel); ok {
+			sink = s
+			c.Request = c.Request.WithContext(dctx)
+			defer func() { sink.close(); dcancel() }()
+		} else {
+			dcancel()
+		}
+		tm.mark("sink")
+	}
 	provider, providerNote, anyOpen := resolveProviderForCaller(body.Model, role, pa)
 	if !anyOpen {
 		fail(c, http.StatusForbidden, 1005, "no model is available to your Claude pool — ask an operator to enable on-prem for it")
@@ -134,12 +163,18 @@ func MeAgentChatStream(c *gin.Context) {
 	if providerNote != "" {
 		log.Printf("me_agent: provider downgrade: %s", providerNote)
 	}
+	tm.mark("resolve")
 	provider, autoRouted := autoRouteForCaller(userID, body.Messages, provider, role, pa, body.Context, body.Mode)
+	provider = codeOnlyProvider(provider, role, pa) // Studio chat is Claude Code only (me_agent_code_only.go)
+	tm.mark("autoroute")
+	tm.field("provider", provider.id)
+	tm.field("auto_routed", autoRouted)
 	apiKey, err := provider.keyFn()
 	if err != nil {
 		fail(c, http.StatusServiceUnavailable, 1503, "chat unavailable: "+err.Error())
 		return
 	}
+	tm.mark("key")
 
 	budget := effectiveDailyBudget(provider)
 	if budget > 0 && role != "super_admin" {
@@ -152,7 +187,11 @@ func MeAgentChatStream(c *gin.Context) {
 			return
 		}
 	}
+	tm.mark("budget")
 
+	// Durations only (no content, ids or tokens): lets a client split the
+	// time-to-first-event into server phases vs network.
+	c.Writer.Header().Set("Server-Timing", tm.serverTiming())
 	// SSE headers + immediate flush so the browser doesn't buffer.
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
@@ -161,16 +200,36 @@ func MeAgentChatStream(c *gin.Context) {
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.WriteHeader(http.StatusOK)
 	c.Writer.Flush()
+	tm.mark("headers")
+	timingOutcome = "pre_route"
 
 	// Serialized: the pre-headers pinger (claude-code path) and the
 	// direct-path heartbeat goroutine both write through this closure
 	// alongside the main loop, and the SSE writer is not safe for
 	// concurrent use.
 	var emitMu sync.Mutex
+	clientGone := false
 	emit := func(payload map[string]any) bool {
 		emitMu.Lock()
 		defer emitMu.Unlock()
 		b, _ := json.Marshal(payload)
+		if sink != nil {
+			// Detached: record every event; write to the browser while it's
+			// there; keep going when it isn't. Only Stop ends the turn early.
+			sink.add(b, payload["type"] == "done")
+			if !clientGone {
+				if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", b); err != nil {
+					clientGone = true
+				} else {
+					c.Writer.Flush()
+				}
+			}
+			if sink.stopRequested() {
+				sink.markStopped()
+				return false
+			}
+			return true
+		}
 		if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", b); err != nil {
 			return false
 		}
@@ -202,8 +261,10 @@ func MeAgentChatStream(c *gin.Context) {
 				emit(map[string]any{"type": "text", "text": "That didn't work: " + e})
 			}
 			emit(map[string]any{"type": "done"})
+			timingOutcome = "forced_tool"
 			return
 		}
+		tm.mark("forced")
 	}
 
 	// Record the correction before the model gets a say — see
@@ -214,6 +275,7 @@ func MeAgentChatStream(c *gin.Context) {
 		emit(map[string]any{"type": "tool_call", "name": "app_feedback", "result": res})
 		stagedNote = stagedCorrectionNote(res)
 	}
+	tm.mark("autostage")
 	// Score the candidate's answer before the model gets a say — see
 	// autoJudgeCandidate. Recorded as this turn's app_judge call, so the cycle
 	// recorder counts it like any other judged turn.
@@ -225,8 +287,10 @@ func MeAgentChatStream(c *gin.Context) {
 		stagedNote += autoJudgeNote(res)
 		c.Set(ctxAutoJudgeKey, res)
 	}
+	tm.mark("autojudge")
 
 	if !acquireChatStream(userID) {
+		timingOutcome = "concurrent_streams"
 		emit(map[string]any{
 			"type": "error", "code": "concurrent_streams",
 			"message": fmt.Sprintf("too many simultaneous chats (max %d) — close one and retry", maxConcurrentChatStreams),
@@ -250,6 +314,8 @@ func MeAgentChatStream(c *gin.Context) {
 		"model_used":  provider.id,
 		"auto_routed": autoRouted,
 	})
+	tm.mark("route")
+	timingOutcome = "post_route"
 
 	// claude-code-* delegates to the local claude CLI via the host proxy.
 	// Claude's own built-in tools (Bash, Read, Write, WebSearch) replace the
@@ -259,13 +325,15 @@ func MeAgentChatStream(c *gin.Context) {
 	// this path. The system prompt IS used (passed as context).
 	if isClaudeCodeProvider(provider) {
 		basePrompt, _, _ := resolvePromptAndTools(userID, role, body, false)
-		systemPrompt := basePrompt + modeSystemSuffix(body.Mode) + stagedNote
+		systemPrompt := basePrompt + modeSystemSuffixFor(body.Mode, true) + stagedNote
+		tm.mark("prompt")
 		// Liveness before the first upstream byte: the PAT mint (argon2id)
 		// + a sandbox cold-start precede any NDJSON.
 		if !emit(map[string]any{"type": "status", "status": "starting"}) {
 			return
 		}
-		if err := streamClaudeCodeViaProxy(ctx, c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
+		tm.mark("status")
+		if err := streamClaudeCodeViaProxy(withRepoRef(ctx, chatRepoRef(userID, body.ThreadID, body.XpioRepo)), c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
 			emit(map[string]any{"type": "error", "message": err.Error()})
 		}
 		emit(map[string]any{"type": "done"})
@@ -281,12 +349,15 @@ func MeAgentChatStream(c *gin.Context) {
 	for _, m := range body.Messages {
 		anthMsgs = append(anthMsgs, chatMessageToAnthropic(m, provider))
 	}
+	tm.mark("promote")
 
 	if provider.simpleTools {
 		body.Simple = true // this model always gets the curated core (see llmProvider.simpleTools)
 	}
 	basePrompt, tools, _ := resolvePromptAndTools(userID, role, body, true)
 	systemPrompt := basePrompt + modeSystemSuffix(body.Mode) + stagedNote
+	tm.mark("prompt")
+	tm.report("direct")
 	totalInputTokens := 0
 	totalOutputTokens := 0
 
@@ -317,6 +388,10 @@ func MeAgentChatStream(c *gin.Context) {
 	// calls with none used to send a bare `done`, which the UI renders as the
 	// tool chips and nothing else — an answer that silently never came.
 	sawText := false
+	// nudged: the model ended a turn with no words once already and was asked to
+	// answer (2026-12-01: deepseek returned 0 tokens, and once stopped right after
+	// two draft_workflow calls — both reached the person as a blank reply).
+	nudged := false
 	emitTurn := func(ev map[string]any) bool {
 		if ev["type"] == "text" {
 			sawText = true
@@ -366,6 +441,23 @@ func MeAgentChatStream(c *gin.Context) {
 			break
 		}
 		if stopReason != "tool_use" || len(toolUses) == 0 {
+			if !sawText && !nudged && ctx.Err() == nil {
+				// No words yet: ask once, in the same conversation, for the answer.
+				nudged = true
+				log.Printf("[me-agent] empty answer, nudging provider=%s user=%s stop=%q tools=%d out_tok=%d",
+					provider.id, userID, stopReason, len(turnToolCalls), outTok)
+				// The empty turn itself isn't echoed: a reasoning-only assistant
+				// message is rejected by some upstreams.
+				nudge := "Answer my last message now, in plain words."
+				if len(turnToolCalls) > 0 {
+					nudge = "You ran the tools above. Now answer me in plain words: what you did, what came back, and what I should do next."
+				}
+				anthMsgs = appendUserText(anthMsgs, nudge)
+				continue
+			}
+			if !sawText && len(turnToolCalls) == 0 {
+				emit(map[string]any{"type": "error", "message": "The model returned an empty answer. Ask again, or pick a different model."})
+			}
 			if !sawText && len(turnToolCalls) > 0 {
 				log.Printf("[me-agent] empty answer after tools provider=%s user=%s stop=%q tools=%d in_tok=%d",
 					provider.id, userID, stopReason, len(turnToolCalls), totalInputTokens)
@@ -731,4 +823,29 @@ func intOf(v any) int {
 		return x
 	}
 	return 0
+}
+
+// appendUserText adds a user-side line after the conversation so far: to the
+// last user message when it is one (its tool_result blocks keep their place),
+// else as a new user message — so roles keep alternating.
+func appendUserText(msgs []map[string]any, text string) []map[string]any {
+	if n := len(msgs); n > 0 && msgs[n-1]["role"] == "user" {
+		last := map[string]any{}
+		for k, v := range msgs[n-1] {
+			last[k] = v
+		}
+		switch c := last["content"].(type) {
+		case string:
+			last["content"] = c + "\n\n" + text
+		case []map[string]any:
+			last["content"] = append(append([]map[string]any{}, c...), map[string]any{"type": "text", "text": text})
+		case []any:
+			last["content"] = append(append([]any{}, c...), map[string]any{"type": "text", "text": text})
+		default:
+			return append(msgs, map[string]any{"role": "user", "content": text})
+		}
+		out := append([]map[string]any{}, msgs[:n-1]...)
+		return append(out, last)
+	}
+	return append(msgs, map[string]any{"role": "user", "content": text})
 }

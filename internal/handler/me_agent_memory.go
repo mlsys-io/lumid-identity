@@ -223,13 +223,19 @@ func loadLegacyPrefs(userID string, limit int) []map[string]any {
 // section. Empty string when no prefs exist, so the prompt stays
 // clean for new users.
 func renderPrefsBlock(userID string) string {
+	return renderPrefsBlockWith(userID, "These are notes the user has explicitly asked you to remember (via the `remember_about_me` tool). Apply them to your replies; cite them when relevant; update or correct them with new `remember_about_me` calls when the user signals a change.")
+}
+
+// renderPrefsBlockWith is renderPrefsBlock with a caller-chosen intro line (the
+// CLI path has no remember_about_me tool).
+func renderPrefsBlockWith(userID, intro string) string {
 	prefs := loadRecentPrefs(userID, 12)
 	if len(prefs) == 0 {
 		return ""
 	}
 	var sb strings.Builder
 	sb.WriteString("\n\n## What you know about this user (long-term memory)\n")
-	sb.WriteString("These are notes the user has explicitly asked you to remember (via the `remember_about_me` tool). Apply them to your replies; cite them when relevant; update or correct them with new `remember_about_me` calls when the user signals a change.\n\n")
+	sb.WriteString(intro + "\n\n")
 	for _, p := range prefs {
 		content, _ := p["content"].(string)
 		if content == "" {

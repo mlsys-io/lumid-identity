@@ -15,8 +15,11 @@ package handler
 // parallel decision path.
 
 import (
+	"errors"
 	"sort"
 	"strings"
+
+	"gorm.io/gorm"
 
 	"lumid_identity/internal/common"
 	"lumid_identity/models"
@@ -86,14 +89,23 @@ func expiringFirstOrder(rows []models.ClaudeQuotaToken) ([]string, bool) {
 		emails = append(emails, r.Email)
 	}
 
-	// Latest snapshot per account. Ordered ASC so the last write per email wins.
-	var snaps []models.ClaudeQuotaSnapshot
-	if err := common.DB.Where("email IN ?", emails).Order("ts ASC").Find(&snaps).Error; err != nil {
-		return nil, false // a lookup failure must not reshuffle live routing
-	}
-	latest := make(map[string]models.ClaudeQuotaSnapshot, len(snaps))
-	for _, s := range snaps {
-		latest[s.Email] = s
+	// Latest snapshot per account: one index lookup each (email, ts DESC, id DESC
+	// walks idx_cqs_email_ts backwards). This used to read EVERY snapshot of these
+	// accounts in ts order and keep the last — 50k+ rows an account by 2026-12-15,
+	// on the request path, which with the other latest-snapshot reads (which
+	// filesorted on "ts DESC, id ASC") held mysql-identity near 1.7 cores and
+	// pushed /admin/claude-user-usage past its 10 s read timeout.
+	latest := make(map[string]models.ClaudeQuotaSnapshot, len(emails))
+	for _, e := range emails {
+		var s models.ClaudeQuotaSnapshot
+		err := common.DB.Where("email = ?", e).Order("ts DESC, id DESC").Take(&s).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, false // a lookup failure must not reshuffle live routing
+		}
+		latest[e] = s
 	}
 
 	// Stable base: preserve the incoming fixed order as the final tiebreak, so

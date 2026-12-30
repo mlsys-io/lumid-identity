@@ -17,6 +17,7 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,15 +151,23 @@ func chatStoreDelete(userSub, id string) (int64, error) {
 	return n, tx.Error
 }
 
+// chatPruneQuery selects the transcripts past the newest `keep`. MySQL has no
+// OFFSET without LIMIT ("…ORDER BY updated_at DESC OFFSET 200" is Error 1064),
+// and that is what a bare .Offset() emitted: the prune failed on every save
+// from the day it shipped (found 2026-12-01). The limit is "all the rest".
+func chatPruneQuery(db *gorm.DB, userSub string, keep int) *gorm.DB {
+	return db.Model(&models.MeChat{}).
+		Where("user_sub = ?", userSub).
+		Order("updated_at DESC").Limit(math.MaxInt32).Offset(keep)
+}
+
 // chatStorePrune keeps the newest `keep` transcripts.
 func chatStorePrune(userSub string, keep int) {
 	if keep <= 0 {
 		return
 	}
 	var ids []string
-	if err := common.DB.Model(&models.MeChat{}).
-		Where("user_sub = ?", userSub).
-		Order("updated_at DESC").Offset(keep).Pluck("id", &ids).Error; err != nil || len(ids) == 0 {
+	if err := chatPruneQuery(common.DB, userSub, keep).Pluck("id", &ids).Error; err != nil || len(ids) == 0 {
 		return
 	}
 	common.DB.Where("user_sub = ? AND id IN ?", userSub, ids).Delete(&models.MeChat{})

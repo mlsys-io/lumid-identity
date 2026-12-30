@@ -177,7 +177,49 @@ func materialiseTenantApp(userSub, app string) string {
 	if cacheFreshFor(dir, userSub, app) {
 		return dir
 	}
+	// Aged out, not invalidated: serve the copy we have and refresh behind it. Every reader used to wait out the
+	// refetch (4+ s for a big app) behind one lock, so a page of parallel reads stalled together each time the TTL
+	// lapsed (2026-12-17, "serving lab app load slow"). A changed installed spec still blocks (see cacheFreshFor):
+	// that is the one staleness that misleads. The first read after a restart has nothing to serve and blocks too.
+	if cacheStaleButServable(dir, userSub, app) {
+		refreshTenantAppInBackground(userSub, app)
+		return dir
+	}
+	return materialiseTenantAppBlocking(userSub, app, dir)
+}
 
+// tenantCacheStaleMax bounds how old a copy may be served while its refresh runs.
+const tenantCacheStaleMax = time.Hour
+
+// cacheStaleButServable: a copy past its TTL (but under tenantCacheStaleMax) whose installed spec has not changed
+// since it was written.
+func cacheStaleButServable(dir, userSub, app string) bool {
+	st, err := os.Stat(filepath.Join(dir, tenantCacheMarker))
+	if err != nil || time.Since(st.ModTime()) >= tenantCacheStaleMax {
+		return false
+	}
+	if spec := storedAppSpec(userSub, app); spec != nil && spec.UpdatedAt.After(st.ModTime()) {
+		return false
+	}
+	return true
+}
+
+var tenantRefreshing sync.Map // key -> struct{}: one background refresh per (sub, app)
+
+func refreshTenantAppInBackground(userSub, app string) {
+	key := userSub + "/" + app
+	if _, busy := tenantRefreshing.LoadOrStore(key, struct{}{}); busy {
+		return
+	}
+	go func() {
+		defer tenantRefreshing.Delete(key)
+		defer func() { _ = recover() }() // a refresh must never take the process down
+		materialiseTenantAppBlocking(userSub, app, tenantCacheDir(userSub, app))
+	}()
+}
+
+// materialiseTenantAppBlocking is the fetch itself, one at a time per (sub, app); callers wait for it.
+func materialiseTenantAppBlocking(userSub, app, dir string) string {
 	key := userSub + "/" + app
 	muAny, _ := tenantCacheFlight.LoadOrStore(key, &sync.Mutex{})
 	mu := muAny.(*sync.Mutex)
@@ -193,8 +235,14 @@ func materialiseTenantApp(userSub, app string) string {
 	// and every surface and tool reports "app not found" — for an app /me/apps
 	// says is ready. The whole cross-node fallback worked only for an app's own
 	// author until now, which is why owner-only testing never saw it.
-	owner := repoOwnerFor(userSub, app)
-	paths := repoTree(owner, userSub, app, "")
+	//
+	// And WHICH repo? Not necessarily the one named like the install: an app
+	// installed under another name (`as`: quant-research as quant-research-e2e)
+	// comes from the SOURCE repo. Fetching repos/<owner>/<installed name> found
+	// nothing, the spec-only rescue below kept the echoed spec alone, and every
+	// page and surface file of a renamed install 404'd (2026-11-27).
+	owner, repo := repoSlugFor(userSub, app)
+	paths := repoTree(owner, userSub, repo, "")
 	if len(paths) == 0 {
 		// RESCUE for a bare-slug install. repoOwnerFor recovers the author from
 		// the install intent's "<owner>/<name>" slug; an install recorded as the
@@ -213,9 +261,9 @@ func materialiseTenantApp(userSub, app string) string {
 		// Placed here rather than inside repoOwnerFor on purpose: it runs only
 		// where the existing code has already failed outright, so no currently
 		// working resolution changes behaviour.
-		if alt := resolvePublishedOwner(userSub, app); alt != "" && alt != owner {
+		if alt := resolvePublishedOwner(userSub, repo); alt != "" && alt != owner {
 			owner = alt
-			paths = repoTree(owner, userSub, app, "")
+			paths = repoTree(owner, userSub, repo, "")
 		}
 	}
 	if len(paths) == 0 {
@@ -250,7 +298,7 @@ func materialiseTenantApp(userSub, app string) string {
 	total := 0
 	wrote := 0
 	for _, p := range paths {
-		body, ok := fetchRepoBlobAt(userSub, owner+"/"+app, p)
+		body, ok := fetchRepoBlobAt(userSub, owner+"/"+repo, p)
 		if !ok {
 			continue
 		}
@@ -302,14 +350,21 @@ func materialiseTenantApp(userSub, app string) string {
 	}
 	_ = os.WriteFile(filepath.Join(stage, tenantCacheMarker), []byte(time.Now().UTC().Format(time.RFC3339)), 0o644)
 
-	_ = os.RemoveAll(dir)
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return ""
 	}
+	// Readers now run while this swaps (a stale copy is served during the refresh): move the old copy aside and put
+	// the new one in place at once, deleting the old only after, so the directory is missing for one rename, not for
+	// the length of a RemoveAll.
+	old := dir + ".old"
+	_ = os.RemoveAll(old)
+	_ = os.Rename(dir, old)
 	if err := os.Rename(stage, dir); err != nil {
+		_ = os.Rename(old, dir) // put the previous copy back
 		_ = os.RemoveAll(stage)
 		return ""
 	}
+	_ = os.RemoveAll(old)
 	return dir
 }
 
@@ -539,6 +594,17 @@ func repoIsRunnable(userSub, slug string) bool {
 			return false
 		}
 	}
+	return specIsRunnable(spec)
+}
+
+// specIsRunnable is repoIsRunnable's decision on the spec bytes. It reads the
+// spec in the legacy shape first: a simple-scheme (v2) app declares
+// `workflows:` and `pages:`, not `loops:` and `ui.surfaces`, so without the
+// translation every v2 app published as kind=agent — Quant Research, MBB
+// Consultant — read as a knowledge bank and was refused install with "subscribe
+// instead" (2026-11-27).
+func specIsRunnable(spec []byte) bool {
+	spec = normalizeSpecBytes(spec, "")
 	var doc struct {
 		Loops []map[string]any `yaml:"loops"`
 		Tools []map[string]any `yaml:"tools"`
@@ -570,22 +636,51 @@ func repoIsRunnable(userSub, slug string) bool {
 // not a wrong query, and a test that needs MySQL is a test that skips in CI —
 // which is how the assumption survived a full green suite in the first place.
 func ownerFromIntentPayload(payload, app string) (string, bool) {
+	owner, _, ok := sourceFromIntentPayload(payload, app)
+	return owner, ok
+}
+
+// sourceFromIntentPayload is the install's source slug "<owner>/<repo>" when
+// the intent installed `app`. The repo name differs from `app` when the install
+// renamed it (`as`): mlsys-research installed as mlsys-research-e2e lives at
+// repos/<owner>/mlsys-research, not repos/<owner>/mlsys-research-e2e.
+func sourceFromIntentPayload(payload, app string) (string, string, bool) {
 	var pl map[string]any
 	if json.Unmarshal([]byte(payload), &pl) != nil {
-		return "", false
+		return "", "", false
 	}
 	slug, _ := pl["slug"].(string)
 	slug = strings.TrimSpace(slug)
 	owner, name, ok := strings.Cut(slug, "/")
 	if !ok || owner == "" || name == "" {
-		return "", false
+		return "", "", false
 	}
 	// installAppName applies `as` renames and strips -draft, so the local
 	// directory name is compared the same way everywhere else compares it.
 	if installAppName(pl) != app {
-		return "", false
+		return "", "", false
 	}
-	return owner, true
+	return owner, name, true
+}
+
+// repoSlugFor is the published repo behind an installed app: the install's
+// source owner AND repo name (they differ from the caller / the local name for
+// marketplace installs and `as` renames). Falls back to <caller>/<app>.
+func repoSlugFor(userSub, app string) (string, string) {
+	if common.DB == nil {
+		return userSub, app
+	}
+	var rows []models.MeAppIntent
+	if err := common.DB.Where("user_sub = ? AND action = ?", userSub, "install").
+		Order("created_at DESC").Limit(50).Find(&rows).Error; err != nil {
+		return userSub, app
+	}
+	for i := range rows {
+		if owner, repo, ok := sourceFromIntentPayload(rows[i].Payload, app); ok {
+			return owner, repo
+		}
+	}
+	return userSub, app
 }
 
 // repoOwnerFor returns the sub that OWNS the published bundle for `app`.

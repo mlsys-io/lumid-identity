@@ -77,9 +77,12 @@ func introCacheSweep() {
 // auth on lum.id.
 type IntrospectResponse struct {
 	Active   bool   `json:"active"`
-	Sub      string `json:"sub,omitempty"` // canonical user id
-	Username string `json:"username,omitempty"`
-	Email    string `json:"email,omitempty"`
+	Sub      string `json:"sub,omitempty"`      // canonical user id
+	Username string `json:"username,omitempty"` // DISPLAY name (historic key) — never a login name
+	// PosixUsername is the unified login name chosen on the Sandboxes page (nil until chosen). Consumers that need
+	// a login (sandbox-control, host agents) read THIS, never `username`.
+	PosixUsername *string `json:"posix_username,omitempty"`
+	Email         string  `json:"email,omitempty"`
 	// Role from the user record — "user" or "admin". Downstream
 	// services (Runmesh admin UI via lum.id, etc.) read this to
 	// decide whether a lum.id-issued token is allowed to hit admin
@@ -93,6 +96,26 @@ type IntrospectResponse struct {
 	Iat       int64    `json:"iat,omitempty"`
 	Source    string   `json:"source,omitempty"` // native | legacy-lqa | legacy-runmesh
 	Reason    string   `json:"reason,omitempty"` // why active=false
+	// EmailVerified is a pointer so "identity did not say" (nil, omitted) stays distinct from
+	// "identity says no". The claude-proxy MCP bridge forwards it to the runmesh broker, which
+	// overwrites accounts.email_verified with it on every call; before this field existed the
+	// bridge always sent false. Set for native PATs and JWTs; the legacy-LQA path leaves it unset.
+	EmailVerified *bool `json:"email_verified,omitempty"`
+	// Aud — the JWT's audiences (RFC 7662 `aud`). Empty for PATs. Consumers
+	// that verify locally can check it; consumers that introspect should
+	// instead send `audience=<their service>` and let identity refuse.
+	Aud []string `json:"aud,omitempty"`
+	// What the bearer was minted for (common.RunClaims), JWTs only: a tenant
+	// run's app / loop / run id, or a central measurement's one pooled model.
+	// claude-proxy forwards App/RunID on its usage charge, and serves
+	// MeasureModel genuinely for that model alone.
+	App          string `json:"app,omitempty"`
+	Loop         string `json:"loop,omitempty"`
+	RunID        string `json:"run_id,omitempty"`
+	MeasureModel string `json:"measure_model,omitempty"`
+	// unboundAud is set when a service-specific JWT was accepted only through
+	// the migration allowance (caller sent no `audience`). Never serialised.
+	unboundAud string
 	// AllowOnprem — may this identity reach the SELF-HOSTED models (the GB10
 	// fleet behind lumid-llm)? Resolved from the caller's effective Claude
 	// pool; see ClaudeOnpremAllowedFor.
@@ -145,7 +168,7 @@ type IntrospectResponse struct {
 // stays happy. The OIDC-standard `/oauth/introspect` stays flat
 // per RFC 7662.
 func Introspect(c *gin.Context) {
-	token := extractIntrospectToken(c)
+	token, audience := extractIntrospectRequest(c)
 
 	if token == "" {
 		writeIntrospect(c, IntrospectResponse{Active: false, Reason: "no token"})
@@ -163,7 +186,10 @@ func Introspect(c *gin.Context) {
 	var key string
 	if ttl > 0 {
 		introCacheSweep()
-		key = introCacheKey(token)
+		// The verdict depends on the caller's audience, so it is part of the
+		// key: a JWT cached as active for its own service must not be served
+		// from cache to a different one.
+		key = introCacheKey(token + "\x00" + audience)
 		if v, ok := introCache.Load(key); ok {
 			if e, ok := v.(introCacheEntry); ok && time.Now().Before(e.exp) {
 				writeIntrospect(c, e.resp)
@@ -172,7 +198,10 @@ func Introspect(c *gin.Context) {
 		}
 	}
 
-	resp := enrichClaudePolicy(resolveIntrospect(token))
+	resp := enrichClaudePolicy(resolveIntrospect(token, audience))
+	if resp.unboundAud != "" {
+		logUnboundAudience(resp.unboundAud, c.GetHeader("User-Agent"), c.ClientIP())
+	}
 
 	// Cache determinate verdicts (active, or a real inactive reason like
 	// revoked/expired). Skip "unknown token" so a not-yet-provisioned token
@@ -185,7 +214,7 @@ func Introspect(c *gin.Context) {
 
 // resolveIntrospect runs the actual (expensive) validation: prefix-routed to the
 // legacy/native/JWT paths. Split out of Introspect so the cache wraps it.
-func resolveIntrospect(token string) IntrospectResponse {
+func resolveIntrospect(token, audience string) IntrospectResponse {
 	// Fast path for legacy prefixes during shadow.
 	if config.G.Legacy.Enabled && strings.HasPrefix(token, "rm_pat_") {
 		if resp := introspectLegacyLQA(token); resp != nil {
@@ -200,7 +229,7 @@ func resolveIntrospect(token string) IntrospectResponse {
 	}
 	// JWT (lm_session cookies, Bearer Authorization headers)
 	if strings.Count(token, ".") == 2 {
-		if resp := introspectJWT(token); resp != nil {
+		if resp := introspectJWT(token, audience); resp != nil {
 			return *resp
 		}
 	}
@@ -228,23 +257,39 @@ func enrichClaudePolicy(resp IntrospectResponse) IntrospectResponse {
 	return resp
 }
 
-// extractIntrospectToken pulls the token out of form body, JSON body,
-// or Authorization header — whichever the caller used. Runmesh sends
-// JSON `{"token": "..."}` via WebClient; curl tends to use form;
-// OAuth2 clients may use either per the RFC 7662 spec.
-func extractIntrospectToken(c *gin.Context) string {
+// extractIntrospectRequest pulls the token, and the caller's optional
+// `audience`, out of form body, JSON body, or Authorization header — whichever
+// the caller used. Runmesh sends JSON `{"token": "..."}` via WebClient; curl
+// tends to use form; OAuth2 clients may use either per the RFC 7662 spec.
+//
+// `audience` (form field, JSON field, `?audience=` or X-Introspect-Audience)
+// is the name of the service doing the introspection. When present, a JWT is
+// active only if it was minted for that service or for the general
+// `lumid-ecosystem` audience. See common.IntrospectAudienceVerdict.
+func extractIntrospectRequest(c *gin.Context) (token, audience string) {
+	audience = strings.TrimSpace(c.GetHeader("X-Introspect-Audience"))
+	if a := strings.TrimSpace(c.Query("audience")); a != "" {
+		audience = a
+	}
 	if t := strings.TrimSpace(c.PostForm("token")); t != "" {
-		return t
+		if a := strings.TrimSpace(c.PostForm("audience")); a != "" {
+			audience = a
+		}
+		return t, audience
 	}
 	// Try JSON body.
 	ct := c.ContentType()
 	if strings.Contains(ct, "application/json") {
 		var body struct {
-			Token string `json:"token"`
+			Token    string `json:"token"`
+			Audience string `json:"audience"`
 		}
 		if err := c.ShouldBindJSON(&body); err == nil {
+			if a := strings.TrimSpace(body.Audience); a != "" {
+				audience = a
+			}
 			if t := strings.TrimSpace(body.Token); t != "" {
-				return t
+				return t, audience
 			}
 		}
 	}
@@ -254,17 +299,39 @@ func extractIntrospectToken(c *gin.Context) string {
 		b, _ := c.GetRawData()
 		raw := strings.TrimSpace(string(b))
 		if strings.HasPrefix(raw, "token=") {
-			return strings.TrimPrefix(raw, "token=")
+			v := strings.TrimPrefix(raw, "token=")
+			if i := strings.Index(v, "&audience="); i >= 0 {
+				if a := strings.TrimSpace(v[i+len("&audience="):]); a != "" {
+					audience = a
+				}
+				v = v[:i]
+			}
+			return v, audience
 		}
 		// Accept a bare JWT in the body too.
-		return raw
+		return raw, audience
 	}
 	// Authorization header: Bearer <token>.
 	if h := c.GetHeader("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")), audience
 	}
-	return ""
+	return "", audience
 }
+
+// logUnboundAudience names, at most once per 10 minutes per (aud, UA), a
+// consumer that still relies on the unbound-audience allowance — the list of
+// consumers to migrate before INTROSPECT_UNBOUND_AUDIENCES is emptied.
+func logUnboundAudience(aud, ua, ip string) {
+	k := aud + "|" + ua
+	now := time.Now()
+	if v, ok := unboundLogged.Load(k); ok && now.Sub(v.(time.Time)) < 10*time.Minute {
+		return
+	}
+	unboundLogged.Store(k, now)
+	log.Printf("[introspect] UNBOUND aud=%s accepted for a caller that sent no audience (ua=%q ip=%s) — have it send audience=%s", aud, ua, ip, aud)
+}
+
+var unboundLogged sync.Map
 
 // writeIntrospect picks the envelope shape per route. /oauth/introspect
 // stays flat (RFC 7662 + OIDC-compatible); the LQA-compatible alias
@@ -359,6 +426,7 @@ func introspectLegacyLQA(token string) *IntrospectResponse {
 		Scopes:    scopeList,
 		Scope:     strings.Join(scopeList, " "),
 		TokenType: "pat",
+		Aud:       patIntrospectAud(),
 		Exp:       exp,
 		Source:    "legacy-lqa",
 	}
@@ -394,13 +462,16 @@ func introspectNative(token string) *IntrospectResponse {
 	// authenticate. This lookup already happened for email/name; it now also
 	// decides.
 	var u struct {
-		ID     string
-		Email  string
-		Name   string
-		Role   string
-		Status string
+		ID       string
+		Email    string
+		Name     string
+		Role     string
+		Status   string
+		Username *string
+		// EmailVerified is read here, once, with the rest of the owner row.
+		EmailVerified bool
 	}
-	common.DB.Raw(`SELECT id, email, name, role, status FROM users WHERE id = ? LIMIT 1`,
+	common.DB.Raw(`SELECT id, email, name, role, status, username, email_verified FROM users WHERE id = ? LIMIT 1`,
 		row.UserID).Scan(&u)
 	if reason, ok := ownerRejection(u.ID == "", u.Status); ok {
 		// Orphans should be rare -- AdminUsersDelete removes a user's tokens in
@@ -424,26 +495,41 @@ func introspectNative(token string) *IntrospectResponse {
 		exp = row.ExpiresAt.Unix()
 	}
 	return &IntrospectResponse{
-		Active:    true,
-		Sub:       row.UserID,
-		Email:     u.Email,
-		Username:  u.Name,
-		Role:      u.Role,
-		Scopes:    scopes,
-		Scope:     strings.Join(scopes, " "),
-		TokenType: "pat",
-		Exp:       exp,
-		Source:    "native",
+		Active:        true,
+		Sub:           row.UserID,
+		Email:         u.Email,
+		Username:      u.Name,
+		PosixUsername: u.Username,
+		Role:          u.Role,
+		Scopes:        scopes,
+		Scope:         strings.Join(scopes, " "),
+		TokenType:     "pat",
+		Aud:           patIntrospectAud(),
+		Exp:           exp,
+		Source:        "native",
+		EmailVerified: &u.EmailVerified,
 	}
 }
 
 // introspectJWT — verify the signature against our JWKS + check
 // the session isn't revoked. Used when downstream services bounce
 // the bearer cookie through introspect instead of verifying locally.
-func introspectJWT(token string) *IntrospectResponse {
+func introspectJWT(token, audience string) *IntrospectResponse {
 	claims, err := common.VerifyJWT(token)
 	if err != nil {
 		return &IntrospectResponse{Active: false, Reason: "jwt verify: " + err.Error()}
+	}
+	// Audience: a JWT minted for one service (a bridge token, an OIDC
+	// id_token for a client) is not a credential for another. Until
+	// 2026-11-25 this path checked only the signature, so e.g. a 10-minute
+	// FlowMesh session-bearer authenticated at lum.id/data with the user's
+	// full role.
+	okAud, unbound := common.IntrospectAudienceVerdict(claims, audience)
+	if !okAud {
+		if audience != "" {
+			return &IntrospectResponse{Active: false, Reason: "audience mismatch: token not minted for " + audience}
+		}
+		return &IntrospectResponse{Active: false, Reason: "audience not accepted: send audience=<your service>"}
 	}
 	// Session revocation: one row per jti. Logout flips revoked_at.
 	// We treat "no such session" as expired (the JWT verified fine
@@ -458,17 +544,35 @@ func introspectJWT(token string) *IntrospectResponse {
 		return &IntrospectResponse{Active: false, Reason: "session revoked"}
 	}
 	scopes := common.ExpandFlowmeshScopes(strings.Fields(claims.Scopes))
+	var posix struct {
+		Username      *string
+		EmailVerified bool
+	}
+	common.DB.Raw(`SELECT username, email_verified FROM users WHERE id = ? LIMIT 1`, claims.Subject).Scan(&posix)
 	return &IntrospectResponse{
-		Active:    true,
-		Sub:       claims.Subject,
-		Email:     claims.Email,
-		Role:      claims.Role,
-		Scopes:    scopes,
-		Scope:     strings.Join(scopes, " "),
-		TokenType: "jwt",
-		Exp:       claims.ExpiresAt.Unix(),
-		Iat:       claims.IssuedAt.Unix(),
-		Source:    "native",
+		EmailVerified: &posix.EmailVerified,
+		Active:        true,
+		PosixUsername: posix.Username,
+		Sub:           claims.Subject,
+		Email:         claims.Email,
+		Role:          claims.Role,
+		Scopes:        scopes,
+		Scope:         strings.Join(scopes, " "),
+		TokenType:     "jwt",
+		Exp:           claims.ExpiresAt.Unix(),
+		Iat:           claims.IssuedAt.Unix(),
+		Source:        "native",
+		Aud:           []string(claims.Audience),
+		App:           claims.App,
+		Loop:          claims.Loop,
+		RunID:         claims.RunID,
+		MeasureModel:  claims.MeasureModel,
+		unboundAud: func() string {
+			if unbound && len(claims.Audience) > 0 {
+				return claims.Audience[0]
+			}
+			return ""
+		}(),
 	}
 }
 
@@ -568,3 +672,8 @@ func ownerRejection(missing bool, status string) (string, bool) {
 	}
 	return "", false
 }
+
+// patIntrospectAud: a PAT is platform-general, so its introspection reports the
+// general audience (what every session JWT carries). Informational: PAT
+// acceptance is unchanged, but a consumer that allowlists `aud` now sees one.
+func patIntrospectAud() []string { return []string{common.AudienceEcosystem} }

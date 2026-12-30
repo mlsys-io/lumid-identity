@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm/clause"
@@ -91,6 +92,10 @@ type transcriptBody struct {
 	// SessionID: the proxy's lease stickiness unit (x-claude-code-session-id,
 	// or the user sub when the client omits it). Empty from an older proxy.
 	SessionID string `json:"session_id"`
+	// SandboxID: the runmesh sandbox the turn came from (claude-proxy's
+	// X-Lumid-Sandbox). Empty/absent = not from a sandbox; a malformed value is
+	// dropped (see cleanSandboxID), never a reason to lose the turn.
+	SandboxID string `json:"sandbox_id"`
 	// TRUE wire sizes from the proxy (response counted per-chunk, so unaffected
 	// by the transcript cap).
 	RequestBytes  int64           `json:"request_bytes"`
@@ -160,6 +165,8 @@ func InternalClaudeTranscript(c *gin.Context) {
 		}
 	}
 
+	sandboxID := cleanSandboxID(body.SandboxID)
+
 	turnIndex := sess.TurnCount // 0-based
 	turn := models.ClaudeSessionTurn{
 		ConvKey:       convKey,
@@ -177,6 +184,7 @@ func InternalClaudeTranscript(c *gin.Context) {
 		PoolID:        servingPool,
 		ViaRelay:      body.ViaRelay,
 		SessionID:     body.SessionID,
+		SandboxID:     sandboxID,
 		RequestBytes:  body.RequestBytes,
 		ResponseBytes: body.ResponseBytes,
 	}
@@ -217,6 +225,10 @@ func InternalClaudeTranscript(c *gin.Context) {
 	}
 	sess.FieldBox = body.FieldBox
 	sess.ViaRelay = body.ViaRelay
+	// Last NON-EMPTY writer: a turn without the header never unlinks the session.
+	if sandboxID != nil {
+		sess.SandboxID = sandboxID
+	}
 	sess.RequestBytes += body.RequestBytes
 	sess.ResponseBytes += body.ResponseBytes
 	sess.Model = req.Model
@@ -273,6 +285,23 @@ func messageText(raw json.RawMessage) string {
 	return ""
 }
 
+// sessionTitleMaxBytes bounds claude_sessions.title (VARCHAR(255) utf8mb4).
+const sessionTitleMaxBytes = 200
+
+// clipUTF8Bytes cuts s to at most n bytes without splitting a UTF-8 rune.
+// A plain s[:n] can end mid-character (CJK is 3 bytes a rune), and strict-mode
+// MySQL then rejects the whole INSERT with Error 1366 "Incorrect string value",
+// so the session row was never stored (measured 2026-12-14: Chinese prompts).
+func clipUTF8Bytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 func firstUserText(messages []json.RawMessage) string {
 	for _, m := range messages {
 		var mm struct {
@@ -280,11 +309,7 @@ func firstUserText(messages []json.RawMessage) string {
 		}
 		_ = json.Unmarshal(m, &mm)
 		if mm.Role == "user" {
-			t := messageText(m)
-			if len(t) > 200 {
-				t = t[:200]
-			}
-			return t
+			return clipUTF8Bytes(messageText(m), sessionTitleMaxBytes)
 		}
 	}
 	return ""
@@ -349,8 +374,11 @@ type sessionCard struct {
 	PoolID string `json:"pool_id,omitempty"`
 	// FieldBox = which field-box relay served this session's latest turn
 	// ("dublin", "chicago", …); "" = dispatched direct from the cluster.
-	FieldBox     string    `json:"field_box"`
-	ViaRelay     bool      `json:"via_relay"`
+	FieldBox string `json:"field_box"`
+	ViaRelay bool   `json:"via_relay"`
+	// SandboxID = the runmesh sandbox this session's Claude Code ran in (last
+	// non-empty turn); omitted when it never came from a sandbox.
+	SandboxID    string    `json:"sandbox_id,omitempty"`
 	Model        string    `json:"model"`
 	Title        string    `json:"title"`
 	TurnCount    int       `json:"turn_count"`
@@ -394,6 +422,17 @@ func listSessions(c *gin.Context, userSub string) {
 	if userSub != "" {
 		q = q.Where("user_sub = ?", userSub)
 	}
+	// ?sandbox_id= — the sandbox page's "Claude sessions in this sandbox". On
+	// /me it is ANDed with the owner filter above, which matters: the id is
+	// client-supplied, so only the caller's own sessions may be listed by it.
+	if v, ok := c.GetQuery("sandbox_id"); ok {
+		sid := cleanSandboxID(v)
+		if sid == nil {
+			fail(c, http.StatusBadRequest, 1400, "invalid sandbox_id")
+			return
+		}
+		q = q.Where("sandbox_id = ?", *sid)
+	}
 	if err := q.Find(&rows).Error; err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "list: "+err.Error())
 		return
@@ -402,7 +441,8 @@ func listSessions(c *gin.Context, userSub string) {
 	for i, s := range rows {
 		cards[i] = sessionCard{
 			ConvKey: s.ConvKey, UserSub: s.UserSub, UserEmail: subToEmail(s.UserSub),
-			Account: s.Account, PoolID: s.PoolID, FieldBox: s.FieldBox, ViaRelay: s.ViaRelay, Model: s.Model,
+			Account: s.Account, PoolID: s.PoolID, FieldBox: s.FieldBox, ViaRelay: s.ViaRelay,
+			SandboxID: derefStr(s.SandboxID), Model: s.Model,
 			Title: s.Title, TurnCount: s.TurnCount, InputTokens: s.InputTokens,
 			OutputTokens: s.OutputTokens, ToolUseCount: s.ToolUseCount,
 			FirstTs: s.FirstTs, LastTs: s.LastTs,
@@ -479,7 +519,9 @@ func getSession(c *gin.Context, ownerSub, convKey string) {
 		Endpoint  string    `json:"endpoint"`
 		FieldBox  string    `json:"field_box"`
 		// ViaRelay: delivery, vs FieldBox's intent. See models/claude_transcript.go.
-		ViaRelay     bool            `json:"via_relay"`
+		ViaRelay bool `json:"via_relay"`
+		// SandboxID: the runmesh sandbox THIS turn came from; omitted if none.
+		SandboxID    string          `json:"sandbox_id,omitempty"`
 		Stream       bool            `json:"stream"`
 		InputTokens  int             `json:"input_tokens"`
 		OutputTokens int             `json:"output_tokens"`
@@ -502,7 +544,7 @@ func getSession(c *gin.Context, ownerSub, convKey string) {
 		}
 		out[i] = turnOut{
 			TurnIndex: t.TurnIndex, Ts: t.Ts, Model: t.Model, Endpoint: t.Endpoint,
-			FieldBox: t.FieldBox, ViaRelay: t.ViaRelay, Stream: t.Stream, InputTokens: t.InputTokens, OutputTokens: t.OutputTokens,
+			FieldBox: t.FieldBox, ViaRelay: t.ViaRelay, SandboxID: derefStr(t.SandboxID), Stream: t.Stream, InputTokens: t.InputTokens, OutputTokens: t.OutputTokens,
 			ToolUseCount: t.ToolUseCount, DurationMs: t.DurationMs, Truncated: t.Truncated,
 			RequestMeta: rawOrNull(metaRaw),
 			NewMessages: rawOrNull(msgsRaw),
@@ -512,7 +554,8 @@ func getSession(c *gin.Context, ownerSub, convKey string) {
 	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok",
 		"data": gin.H{"session": sessionCard{
 			ConvKey: sess.ConvKey, UserSub: sess.UserSub, Account: sess.Account, PoolID: sess.PoolID,
-			FieldBox: sess.FieldBox, ViaRelay: sess.ViaRelay, Model: sess.Model, Title: sess.Title, TurnCount: sess.TurnCount,
+			FieldBox: sess.FieldBox, ViaRelay: sess.ViaRelay, SandboxID: derefStr(sess.SandboxID),
+			Model: sess.Model, Title: sess.Title, TurnCount: sess.TurnCount,
 			InputTokens: sess.InputTokens, OutputTokens: sess.OutputTokens,
 			ToolUseCount: sess.ToolUseCount, FirstTs: sess.FirstTs, LastTs: sess.LastTs,
 		}, "turns": out,

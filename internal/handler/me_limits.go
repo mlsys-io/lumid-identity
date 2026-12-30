@@ -90,7 +90,12 @@ type internalChargeBody struct {
 	Count                 int    `json:"count,omitempty"`
 	CostCents             int    `json:"cost_cents,omitempty"`
 	DryRun                bool   `json:"dry_run,omitempty"`
+	RecordOnly            bool   `json:"record_only,omitempty"`
 	Meta                  string `json:"meta,omitempty"`
+	// Attribution (claude-proxy sends these from the bearer's run claims). A
+	// run-credential caller cannot choose them: they come from its credential.
+	App   string `json:"app,omitempty"`
+	RunID string `json:"run_id,omitempty"`
 }
 
 // POST /api/v1/internal/usage/charge   (X-Bridge-Secret required)
@@ -102,6 +107,12 @@ func InternalUsageCharge(c *gin.Context) {
 	if err := c.ShouldBindJSON(&body); err != nil {
 		fail(c, http.StatusBadRequest, 1400, "invalid body: "+err.Error())
 		return
+	}
+	if !allowRunWrite(c, body.UserSub) || !runChargeAllowed(c, body) {
+		return
+	}
+	if row := runCredentialOf(c); row != nil {
+		body.App, body.RunID = row.App, row.ID
 	}
 	res, err := common.CheckAndCharge(common.DB, common.ChargeReq{
 		UserSub:               body.UserSub,
@@ -116,11 +127,17 @@ func InternalUsageCharge(c *gin.Context) {
 		Count:                 body.Count,
 		CostCents:             body.CostCents,
 		DryRun:                body.DryRun,
+		RecordOnly:            body.RecordOnly,
 		Meta:                  body.Meta,
+		App:                   fleetClip(body.App, 128),
+		RunID:                 fleetClip(body.RunID, 64),
 	})
 	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "charge: "+err.Error())
 		return
+	}
+	if !body.DryRun {
+		invalidateBudgetVerdict(body.UserSub, body.App)
 	}
 	// Return 200 regardless of allowed — the caller branches on res.allowed.
 	// For the claude pool, piggyback the user's recording preference so the

@@ -26,12 +26,32 @@ type MeFleetJob struct {
 	Name       string `gorm:"column:name;size:128" json:"name,omitempty"`
 	Study      string `gorm:"column:study;size:128;index" json:"study,omitempty"`
 	Experiment string `gorm:"column:experiment;size:128" json:"experiment,omitempty"`
+	// App the job ran for, when the caller said (services 4b): its outputs are
+	// under fleet-jobs/<sub>/<app>/.
+	App string `gorm:"column:app;size:128" json:"app,omitempty"`
+	// LumidJob: the lum.id/data hub job this ran for, when the hub sent it
+	// (services batch 2): the hub's own id, so its job and this row join up.
+	LumidJob string `gorm:"column:lumid_job;size:128;index" json:"lumid_job,omitempty"`
 
 	// Last unified status observed (queued|running|succeeded|failed|canceled).
 	// A cache for the list view, refreshed whenever the job is read; the
 	// upstream service stays the source of truth.
 	Status   string `gorm:"column:status;size:16" json:"status"`
 	Terminal bool   `gorm:"column:terminal" json:"terminal"`
+
+	// The Fleet GPU line (2026-12-10, services Phase 5): a GPU job at a site
+	// with a line waits here, as status "queued", until it is its turn.
+	// LineService names the line ("fleet-gpu.office"); LineID is the
+	// provisional native id ("line-<32 hex>") the caller was given, kept
+	// after the job is submitted so that id still finds it. AdmittedAt is
+	// when it took a slot; Request is what it submits then (cleared once
+	// submitted); LineReason says why it waits, or why it ended without
+	// starting.
+	LineService string     `gorm:"column:line_service;size:64;index" json:"-"`
+	LineID      string     `gorm:"column:line_id;size:48;index" json:"-"`
+	AdmittedAt  *time.Time `gorm:"column:admitted_at" json:"-"`
+	Request     string     `gorm:"column:request;type:mediumtext" json:"-"`
+	LineReason  string     `gorm:"column:line_reason;size:300" json:"-"`
 
 	CreatedAt time.Time `gorm:"column:created_at;autoCreateTime;index:ix_fleetjob_user,priority:2" json:"created_at"`
 	UpdatedAt time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`

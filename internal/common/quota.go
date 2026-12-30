@@ -206,16 +206,27 @@ type ChargeReq struct {
 	Count                 int // for cycle_start / external_api; defaults to 1 when 0
 	CostCents             int
 	DryRun                bool
-	Meta                  string // optional JSON blob
+	// RecordOnly (cycle_start only): record the event even over a cap. Allowed
+	// still reports the cap's verdict, but the caller does not gate on it: a run
+	// a person started by hand counts in today's totals and is never refused for
+	// count (operator 12-20: such runs are limited by money only).
+	RecordOnly bool
+	Meta       string // optional JSON blob
+	// App / RunID attribute the spend to an installed app's run; "" = unattributed.
+	App   string
+	RunID string
 }
 
 // ChargeRes is the output. Same shape served by /internal/usage/charge.
 type ChargeRes struct {
 	Allowed    bool   `json:"allowed"`
 	DenyReason string `json:"deny_reason,omitempty"`
-	Today      Totals `json:"today"`
-	Limits     Limits `json:"limits"`
-	ResetAt    string `json:"reset_at"`
+	// DenyMessage: the refusal in words, when the reason has some
+	// (quota_exceeded_storage: "Not started: your apps use …").
+	DenyMessage string `json:"deny_message,omitempty"`
+	Today       Totals `json:"today"`
+	Limits      Limits `json:"limits"`
+	ResetAt     string `json:"reset_at"`
 	// kind=claude_proxy only: the user's pool utilization after this charge,
 	// as a percentage of the fixed-window 5h/7d token caps.
 	FiveHourPct *float64 `json:"five_hour_pct,omitempty"`
@@ -443,6 +454,17 @@ func ClassifyProvider(model string) LlmProvider {
 	// 2026-10-27. The retired id stays on-prem so historical usage rows keep
 	// their classification.
 	if m == "deepseek-v4.1-flash" || m == "deepseek-v4-flash" {
+		return ProviderOnPrem
+	}
+	// The BARE -1017 id is what the NUS SoC backend answers as (lumid-llm tier 0
+	// via claude-proxy-soc; claude-proxy's billedModel records the served id), and
+	// before that what the office GX10 pairs serving the same 1017 weights
+	// answered as. Neither is bought. OpenRouter's overflow copy always carries the
+	// provider prefix, "deepseek/deepseek-v4.1-flash-1017", and still falls to the
+	// catch-all below. Filing the bare id as OpenRouter showed ~$368/week of
+	// OpenRouter spend on lum.id/code (2026-12-13) while lumid-llm vetoed every
+	// actual overflow that day.
+	if m == "deepseek-v4.1-flash-1017" {
 		return ProviderOnPrem
 	}
 	// THAT DAY ARRIVED 2026-08-27 and all three edits moved together, as the
@@ -816,22 +838,21 @@ func ClaudePoolUsage(db *gorm.DB, userSub string, now time.Time) (ClaudePoolStat
 		scanBound = sevenBound
 	}
 
-	var row struct {
-		FiveTokens      int
-		SevenTokens     int
-		OpusFiveTokens  int
-		OpusSevenTokens int
-	}
-	w := ClaudeWeightedTokensSQL("")
-	if err := db.Raw(fmt.Sprintf(`
+	key := fmt.Sprintf("%s|%d|%d", userSub, fiveBound.UnixNano(), sevenBound.UnixNano())
+	row, err := cachedPoolSum(key, func() (poolSumRow, error) {
+		var row poolSumRow
+		err := db.Raw(fmt.Sprintf(`
 		SELECT
 		  COALESCE(SUM(CASE WHEN ts >= ? THEN %[1]s ELSE 0 END), 0) AS five_tokens,
 		  COALESCE(SUM(CASE WHEN ts >= ? THEN %[1]s ELSE 0 END), 0) AS seven_tokens,
 		  COALESCE(SUM(CASE WHEN ts >= ? AND model LIKE 'claude-opus%%' THEN %[1]s ELSE 0 END), 0) AS opus_five_tokens,
 		  COALESCE(SUM(CASE WHEN ts >= ? AND model LIKE 'claude-opus%%' THEN %[1]s ELSE 0 END), 0) AS opus_seven_tokens
 		FROM   usage_events
-		WHERE  user_sub = ? AND kind = 'claude_proxy' AND model LIKE 'claude-%%' AND ts >= ?`, w),
-		fiveBound, sevenBound, fiveBound, sevenBound, userSub, scanBound).Scan(&row).Error; err != nil {
+		WHERE  user_sub = ? AND kind = 'claude_proxy' AND model LIKE 'claude-%%' AND ts >= ?`, ClaudeWeightedTokensSQL("")),
+			fiveBound, sevenBound, fiveBound, sevenBound, userSub, scanBound).Scan(&row).Error
+		return row, err
+	})
+	if err != nil {
 		return status, err
 	}
 	status.FiveHourUsed = row.FiveTokens
@@ -863,6 +884,11 @@ func ClaudePoolCommit(db *gorm.DB, userSub string, now time.Time) error {
 		userSub, now, now, now, int(ClaudePoolShortWindow().Seconds())).Error
 }
 
+// StorageRefusal, when set (the handler package sets it), says whether a new
+// app run for a person is refused because their apps are over their storage
+// quota, and why in words. cycle_start asks it; nil = never refused.
+var StorageRefusal func(sub string) (bool, string)
+
 // CheckAndCharge enforces the four daily caps and (on allowed && !DryRun)
 // writes a usage_events row. Unknown kinds are recorded but ungated.
 func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
@@ -874,7 +900,7 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 	}
 
 	after := totals
-	deny := ""
+	deny, denyMessage := "", ""
 	var fivePct, sevenPct *float64
 	var fiveReset, sevenReset time.Time
 	var opus *opusState
@@ -941,6 +967,11 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 		after.Cycles += n
 		if after.Cycles > limits.CyclesDaily {
 			deny = "quota_exceeded_cycles_daily"
+		} else if StorageRefusal != nil {
+			// A new app run over the person's storage quota (handler/storage_refusal.go).
+			if refuse, words := StorageRefusal(req.UserSub); refuse {
+				deny, denyMessage = "quota_exceeded_storage", words
+			}
 		}
 	case "cycle_llm":
 		tok := req.InputTokens + req.OutputTokens
@@ -970,6 +1001,7 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 	res := ChargeRes{
 		Allowed:       deny == "",
 		DenyReason:    deny,
+		DenyMessage:   denyMessage,
 		Limits:        limits,
 		ResetAt:       NextResetAt().Format(time.RFC3339),
 		FiveHourPct:   fivePct,
@@ -1015,6 +1047,9 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 	// is recorded for any model, Claude or non-Claude).
 	overspend := deny != "" && !req.DryRun && req.Kind == "claude_proxy" &&
 		(req.InputTokens > 0 || req.OutputTokens > 0)
+	// A hand-started run over the daily cycle count is recorded too (RecordOnly).
+	// Never for claude_proxy: a refused pool charge must not move its anchors.
+	overspend = overspend || (deny != "" && !req.DryRun && req.RecordOnly && req.Kind == "cycle_start")
 
 	if !res.Allowed {
 		// Report current state, not the would-be after-state.
@@ -1045,6 +1080,8 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 		CacheCreation1hTokens: req.CacheCreation1hTokens,
 		CostCents:             req.CostCents,
 		Meta:                  req.Meta,
+		App:                   optStr(req.App),
+		RunID:                 optStr(req.RunID),
 	}
 	if err := db.Create(&ev).Error; err != nil {
 		return ChargeRes{}, err
@@ -1062,4 +1099,111 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 		res.SevenDayReset = formatPoolReset(status.SevenDayReset)
 	}
 	return res, nil
+}
+
+// optStr: nil for "", so an unattributed row stores NULL, not an empty string.
+func optStr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// ── One usage sum per user at a time (2026-12-01) ──
+//
+// Every pooled-Claude request computes the caller's 5 h / 7 d usage by summing
+// usage_events. One heavy user (2.1k requests in 2 h, 211k rows in 7 d) had 44
+// copies of that sum running at once, 16-25 s each: MySQL saturated and every
+// other write queued behind it ("Couldn't create it: queue new app intent").
+// Concurrent callers for the same user and windows now share one query, and the
+// result is reused for poolSumTTL — a few seconds of staleness is harmless for
+// a quota gate.
+
+type poolSumRow struct {
+	FiveTokens      int
+	SevenTokens     int
+	OpusFiveTokens  int
+	OpusSevenTokens int
+}
+
+type poolSumEntry struct {
+	done chan struct{}
+	at   time.Time
+	dur  time.Duration // how long compute() took
+	row  poolSumRow
+	err  error
+}
+
+const (
+	poolSumTTL = 5 * time.Second
+	// A fixed 5 s TTL is shorter than the sum itself for a heavy user (97k rows
+	// in 7 d took ~7 s on a 128 MB buffer pool), so that user's query ran back
+	// to back and pinned ~1 core of mysql-identity. The TTL therefore scales
+	// with the measured cost: poolSumTTLCostFactor x the last compute time, so a
+	// key never occupies more than ~1/factor of a DB thread. Cheap sums keep the
+	// 5 s floor; staleness is capped at poolSumTTLMax.
+	poolSumTTLCostFactor = 10
+	poolSumTTLMax        = 60 * time.Second
+)
+
+// poolSumTTLFor is how long a finished entry may be served.
+func poolSumTTLFor(dur time.Duration) time.Duration {
+	ttl := poolSumTTL
+	if scaled := dur * poolSumTTLCostFactor; scaled > ttl {
+		ttl = scaled
+	}
+	if ttl > poolSumTTLMax {
+		ttl = poolSumTTLMax
+	}
+	return ttl
+}
+
+var (
+	poolSumMu sync.Mutex
+	poolSums  = map[string]*poolSumEntry{}
+)
+
+func cachedPoolSum(key string, compute func() (poolSumRow, error)) (poolSumRow, error) {
+	poolSumMu.Lock()
+	if e, ok := poolSums[key]; ok {
+		select {
+		case <-e.done:
+			if e.err == nil && time.Since(e.at) < poolSumTTLFor(e.dur) {
+				poolSumMu.Unlock()
+				return e.row, nil
+			}
+		default: // in flight: wait for it
+			poolSumMu.Unlock()
+			<-e.done
+			return e.row, e.err
+		}
+	}
+	e := &poolSumEntry{done: make(chan struct{})}
+	poolSums[key] = e
+	if len(poolSums) > 4096 {
+		for k, old := range poolSums {
+			select {
+			case <-old.done:
+				if time.Since(old.at) >= poolSumTTLFor(old.dur) {
+					delete(poolSums, k)
+				}
+			default:
+			}
+		}
+	}
+	poolSumMu.Unlock()
+
+	start := time.Now()
+	e.row, e.err = compute()
+	e.at = time.Now()
+	e.dur = e.at.Sub(start)
+	close(e.done)
+	if e.err != nil {
+		poolSumMu.Lock()
+		if poolSums[key] == e {
+			delete(poolSums, key)
+		}
+		poolSumMu.Unlock()
+	}
+	return e.row, e.err
 }

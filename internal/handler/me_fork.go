@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -76,12 +77,42 @@ func xpcloudJSON(method, url, bearer string, body any) (int, map[string]any, err
 }
 
 // appUpstreamSlug resolves the published repo an installed app came
-// from. manifest.json's fork_of records the app's DEEP lineage, which
-// can point at a long-gone source (mbb-ai's fork_of is a dead repo) —
-// so only honor it when that repo still exists on xpcloud; otherwise
-// fall back to the canonical showcase owner the user installed from.
+// from. First the install record itself (the slug the person installed:
+// onboarding comes from its publisher, not the showcase owner — found
+// 2026-12-19, a fork and refs/resolve pointed at the wrong repo). Then
+// manifest.json's fork_of, which records the app's DEEP lineage and can
+// point at a long-gone source (mbb-ai's fork_of is a dead repo), so only
+// when that repo still exists on xpcloud; else the canonical showcase owner.
+// madeOwnSinceInstall: the person created their own app under this name after their newest finished
+// install of it (removed B/foo, then made foo), so that install no longer says where foo came from.
+func madeOwnSinceInstall(userID, app string) bool {
+	if common.DB == nil {
+		return false
+	}
+	var rows []models.MeAppIntent
+	common.DB.Select("action, payload").Where("user_sub = ? AND action IN ? AND status = ?", userID,
+		[]string{"install", "new_app"}, "done").Order("created_at DESC").Limit(500).Find(&rows)
+	for _, r := range rows {
+		var p struct{ Slug, As string }
+		if json.Unmarshal([]byte(r.Payload), &p) != nil {
+			continue
+		}
+		name := p.As
+		if name == "" && strings.Contains(p.Slug, "/") {
+			name = p.Slug[strings.LastIndex(p.Slug, "/")+1:]
+		}
+		if name == app {
+			return r.Action == "new_app"
+		}
+	}
+	return false
+}
+
 func appUpstreamSlug(userID, app string) string {
 	fallback := "a3f48236-ffe9-4fb9-9548-6e044d5cd9c7/" + app
+	if src := installSources(userID)[app]; src != "" && !strings.HasPrefix(src, userID+"/") && !madeOwnSinceInstall(userID, app) {
+		return src
+	}
 	appDir := filepath.Join(tenantAppsDir(userID), app)
 	mp, ok := ResolveManifestPath(appDir)
 	if !ok {
@@ -94,7 +125,7 @@ func appUpstreamSlug(userID, app string) string {
 	var m struct {
 		ForkOf string `json:"fork_of"`
 	}
-	if json.Unmarshal(b, &m) != nil || m.ForkOf == "" || !strings.Contains(m.ForkOf, "/") {
+	if json.Unmarshal(b, &m) != nil || !repoSlugOK(m.ForkOf) {
 		return fallback
 	}
 	if code, _, err := xpcloudJSON(http.MethodGet,
@@ -112,7 +143,7 @@ func MeAppFork(c *gin.Context) {
 		return
 	}
 	app := c.Param("app")
-	if !slugRe.MatchString(app) {
+	if !slugRe.MatchString(app) || strings.Contains(app, "..") {
 		fail(c, http.StatusBadRequest, 1400, "invalid app")
 		return
 	}
@@ -124,7 +155,7 @@ func MeAppFork(c *gin.Context) {
 	if newName == "" {
 		newName = app
 	}
-	if !slugRe.MatchString(newName) {
+	if !slugRe.MatchString(newName) || strings.ContainsAny(newName, "/\\") || strings.Contains(newName, "..") {
 		fail(c, http.StatusBadRequest, 1400, "invalid fork name")
 		return
 	}
@@ -149,9 +180,17 @@ func MeAppFork(c *gin.Context) {
 	// 409 = the fork already exists — converge: still (re)install it.
 	// Install the fork into the caller's tenant so they can edit + run it.
 	forkSlug := userID + "/" + newName
-	intentID := writeIntentDirect(userID, "install", map[string]any{
-		"slug": forkSlug, "as": newName, "bearer": bearer,
-	})
+	// fork_of tells the scheduler which repo the fork copies: when the person
+	// already has that repo installed under newName, it switches that install
+	// to the fork in place (keeping its data) instead of failing "already
+	// installed" (12-20). An older scheduler ignores the key.
+	payload := map[string]any{
+		"slug": forkSlug, "as": newName, "bearer": bearer, "fork_of": upstream,
+	}
+	// Studio edits made on the install before the copy are carried into it as the
+	// person's first commit on the fork (LumidOS switch_origin carry): authored as them.
+	addCommitIdentity(common.DB, userID, payload)
+	intentID := writeIntentDirect(userID, "install", payload)
 	c.JSON(http.StatusAccepted, gin.H{
 		"ret_code": 0, "message": "fork created; installing",
 		"data": gin.H{
@@ -175,26 +214,40 @@ func MeAppPublish(c *gin.Context) {
 		return
 	}
 	app := c.Param("app")
-	if !slugRe.MatchString(app) {
+	if !slugRe.MatchString(app) || strings.Contains(app, "..") {
 		fail(c, http.StatusBadRequest, 1400, "invalid app")
 		return
 	}
-	if st, err := os.Stat(filepath.Join(tenantAppsDir(userID), app)); err != nil || !st.IsDir() {
+	// identity on UKS can't read the scheduler's app volume, so the tenant
+	// dir is never on THIS disk (the os.Stat check here 404'd every Studio
+	// publish). The scheduler, which can see it, refuses an app that isn't
+	// installed; here, the installed spec it echoed or an install card is
+	// enough to queue the work.
+	if !tenantHasApp(userID, app) {
 		fail(c, http.StatusNotFound, 1404, "app not installed in your account")
 		return
 	}
 	var body struct {
 		Summary string `json:"summary"`
+		// "public" lists it in the Marketplace; "private" keeps it to you;
+		// empty keeps whatever it was.
+		Visibility string `json:"visibility"`
 	}
 	_ = c.ShouldBindJSON(&body)
+	if body.Visibility != "" && body.Visibility != "public" && body.Visibility != "private" {
+		fail(c, http.StatusBadRequest, 1400, "visibility must be public or private")
+		return
+	}
 	bearer, err := xpcloudUserJWT(userID)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "mint token: "+err.Error())
 		return
 	}
-	intentID := writeIntentDirect(userID, "publish_app", map[string]any{
-		"app": app, "summary": body.Summary, "bearer": bearer,
-	})
+	payload := map[string]any{"app": app, "summary": strings.TrimSpace(body.Summary), "bearer": bearer}
+	if body.Visibility != "" {
+		payload["visibility"] = body.Visibility
+	}
+	intentID := writeIntentDirect(userID, "publish_app", payload)
 	if intentID == "" {
 		fail(c, http.StatusInternalServerError, 1500, "queue publish intent")
 		return
@@ -218,7 +271,7 @@ func MeAppPropose(c *gin.Context) {
 		return
 	}
 	app := c.Param("app")
-	if !slugRe.MatchString(app) {
+	if !slugRe.MatchString(app) || strings.Contains(app, "..") {
 		fail(c, http.StatusBadRequest, 1400, "invalid app")
 		return
 	}
@@ -274,5 +327,109 @@ func MeAppPropose(c *gin.Context) {
 			"pull":      resp,
 			"pulls_url": "https://xp.io/" + upstream + "/pulls",
 		},
+	})
+}
+
+// tenantHasApp: the app is in the caller's account — on this disk (dev), in
+// the spec store the scheduler echoes, or as a ready install card.
+//
+// A stored spec outlives its app: removing an app never deletes its
+// me_app_specs row. So the row counts only while no later remove says the app
+// is gone (the same rule /me/workflows applies, dropUninstalled); otherwise a
+// removed app's name could never be used again ("you already have an app
+// named …" with nothing in My Apps).
+func tenantHasApp(userID, app string) bool {
+	if st, err := os.Stat(filepath.Join(tenantAppsDir(userID), app)); err == nil && st.IsDir() {
+		return true
+	}
+	if row := storedAppSpec(userID, app); row != nil && storedSpecStillInstalled(userID, app, row.UpdatedAt) {
+		return true
+	}
+	for _, pc := range pendingInstallCards(userID, map[string]bool{}) {
+		if pc.name == app && pc.status == "ready" {
+			return true
+		}
+	}
+	return false
+}
+
+// storedSpecStillInstalled: a stored spec written at specAt still stands for
+// an installed app unless a remove came after it (and after the app's last
+// run) with no restore since.
+func storedSpecStillInstalled(userID, app string, specAt time.Time) bool {
+	return len(dropUninstalled(userID, []string{app}, map[string]time.Time{app: specAt})) == 1
+}
+
+// newAppNameRe: the scheduler's APP_NAME_RE (sdk/ops/apps.py) — lowercase,
+// 3–64 chars, starts with a letter, hyphens inside only.
+var newAppNameRe = regexp.MustCompile(`^[a-z][a-z0-9-]{1,62}[a-z0-9]$`)
+
+// MeAppNew — POST /me/apps/new {name, title?, summary?}
+// Creates a brand-new app in the caller's account from the research-app
+// starter (the simple scheme: data, workflows, experiments, pages — all
+// empty). Queued for the scheduler, which scaffolds it in the tenant tree;
+// it shows in Your Apps as installing, then ready. Nothing is published
+// (POST /me/apps/:app/publish) and nothing runs.
+func MeAppNew(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
+		return
+	}
+	var body struct {
+		Name    string `json:"name"`
+		Title   string `json:"title"`
+		Summary string `json:"summary"`
+		newAppTemplateBody
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		fail(c, http.StatusBadRequest, 1400, "invalid body")
+		return
+	}
+	// Starting from a template (app_templates.go): checked before anything is
+	// queued, so a wrong pick is refused in words.
+	fromTemplate, code, why := templateIntentFields(body.newAppTemplateBody)
+	if why != "" {
+		fail(c, code, 1000+code, why)
+		return
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" && fromTemplate != nil && strings.TrimSpace(body.Title) != "" {
+		// One form: the name follows from the title.
+		name = newAppNameFrom(userID, strings.TrimSpace(body.Title))
+	}
+	if !newAppNameRe.MatchString(name) {
+		fail(c, http.StatusBadRequest, 1400, "the name is 3–64 lowercase letters, digits and hyphens, starting with a letter")
+		return
+	}
+	if tenantHasApp(userID, name) {
+		fail(c, http.StatusConflict, 1409, "you already have an app named "+name)
+		return
+	}
+	title, summary := strings.TrimSpace(body.Title), strings.TrimSpace(body.Summary)
+	if len(title) > 120 || len(summary) > 500 {
+		fail(c, http.StatusBadRequest, 1400, "the title is at most 120 characters and the summary 500")
+		return
+	}
+	if id, builtin := fromTemplate["template"].(string); builtin && summary == "" {
+		summary = builtinSummary[id]
+	}
+	payload := map[string]any{
+		"as": name, "name": name, "title": title, "summary": summary,
+		"kind": "autoresearch", "template": "default",
+	}
+	// From a built-in template: template becomes its id. From a published one: it becomes {app, owner, id} (instead of
+	// the starter's name) and fields carries the form's values.
+	for k, v := range fromTemplate {
+		payload[k] = v
+	}
+	intentID := writeIntentDirect(userID, "new_app", payload)
+	if intentID == "" {
+		fail(c, http.StatusInternalServerError, 1500, "queue new app intent")
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{
+		"ret_code": 0, "message": "creating",
+		"data": gin.H{"intent_id": intentID, "app": name},
 	})
 }

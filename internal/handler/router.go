@@ -247,7 +247,7 @@ func Register(r *gin.Engine) {
 		// below, because they bring their own rate limit and bound every Redis wait.
 		registerTerminalRoutes(v1)
 
-		// /claude-code/login (cc_login.go): /lumid:login in a terminal, approved on lum.id.
+		// /identity/claude-code/login (cc_login.go): /lumid:login in a terminal, approved on lum.id.
 		registerCCLoginRoutes(v1)
 
 		// User-scoped write surface for the new web-first UI (xp.io/go/*

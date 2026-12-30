@@ -4,13 +4,15 @@ package handler
 // lum.id, sees the same short code there, and presses Approve. The terminal then gets a "Claude Code" token
 // without anybody copying one.
 //
-//	POST /claude-code/login/start        no sign-in; {machine} -> device_code, user_code, verify_url
-//	POST /claude-code/login/poll         no sign-in; {device_code} -> pending | denied | approved + token, once
-//	GET  /claude-code/login/:code        signed-in browser ONLY; what is asked
-//	POST /claude-code/login/:code        signed-in browser ONLY, from our own page; {approve}
+//	POST /identity/claude-code/login/start        no sign-in; {machine} -> device_code, user_code, verify_url
+//	POST /identity/claude-code/login/poll         no sign-in; {device_code} -> pending | denied | approved + token, once
+//	GET  /identity/claude-code/login/:code        signed-in browser ONLY; what is asked
+//	POST /identity/claude-code/login/:code        signed-in browser ONLY, from our own page; {approve}
 //
 // The token is made when the terminal collects it, so its clear text is never stored. It is the same token as the
 // "claude_code" preset: mcp + xp:git, 90 days, listed and revocable on the token page.
+//
+// Under /identity/ because the front nginx of lum.id passes on only the paths it lists.
 //
 // Redis, 10 minutes, never extended:
 //
@@ -55,7 +57,7 @@ var (
 )
 
 func registerCCLoginRoutes(v1 *gin.RouterGroup) {
-	g := v1.Group("/claude-code/login", func(c *gin.Context) {
+	g := v1.Group("/identity/claude-code/login", func(c *gin.Context) {
 		c.Header("Cache-Control", "no-store")
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, ccLoginBodyMax)
 		c.Next()

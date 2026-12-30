@@ -246,6 +246,8 @@ func Register(r *gin.Engine) {
 		// /me/terminals and /me/apps/:app/work (me_terminals.go): beside the group
 		// below, because they bring their own rate limit and bound every Redis wait.
 		registerTerminalRoutes(v1)
+		// /me/cloud-sessions (me_cloud_sessions.go): the state route takes the session's own token.
+		registerCloudSessionRoutes(v1)
 
 		// /identity/claude-code/login (cc_login.go): /lumid:login in a terminal, approved on lum.id.
 		registerCCLoginRoutes(v1)

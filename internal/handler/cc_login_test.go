@@ -21,7 +21,7 @@ func cclRouter() *gin.Engine {
 }
 
 func cclCall(r http.Handler, method, path, tok, origin, kind, body string) termResp {
-	req := httptest.NewRequest(method, "/api/v1/claude-code/login"+path, strings.NewReader(body))
+	req := httptest.NewRequest(method, "/api/v1/identity/claude-code/login"+path, strings.NewReader(body))
 	if tok != "" {
 		req.AddCookie(&http.Cookie{Name: "lm_session", Value: tok})
 	}
@@ -194,5 +194,16 @@ func TestCCLoginRefusedAndSuspended(t *testing.T) {
 	}
 	if got := cclPoll(r, device); got.code != 403 || got.data("token") != "" {
 		t.Fatalf("suspended: %d %s", got.code, got.raw)
+	}
+}
+
+// The real router: the front nginx passes on /api/v1/identity/ and answers most other paths itself.
+func TestCCLoginIsRegisteredUnderIdentity(t *testing.T) {
+	withMiniRedis(t)
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	Register(r)
+	if got := cclCall(r, "POST", "/start", "", "", cclJSON, `{"machine":"m"}`); got.code != 200 || got.data("user_code") == "" {
+		t.Fatalf("start: %d %s", got.code, got.raw)
 	}
 }

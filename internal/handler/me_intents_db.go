@@ -42,7 +42,14 @@ var actionsNeedingBearer = map[string]bool{
 	"publish_app":    true,
 	"subscribe_bank": true,
 	"add_skill":      true,
-	"run_loop":       true, // cycle's auto_publish pushes to the user's xpcloud repo
+	// Git-backed edits commit AS the user (CLAUDE-CODE.md section 1), so the
+	// scheduler needs their bearer to push, and their name/email to author.
+	"patch_experiment": true,
+	"patch_loop":       true,
+	"app_file_write":   true,
+	"remove_loop":      true, // a trash-icon delete on a git install is the user's commit
+	"sync_install":     true, // clones main or the published tag of the installed repo
+	"run_loop":         true, // cycle's auto_publish pushes to the user's xpcloud repo
 }
 
 const (
@@ -88,6 +95,9 @@ func insertIntentTx(db *gorm.DB, action, userSub string, payload map[string]any)
 			bearer = tok // best-effort — a miss just means private clones 404 with a clear error
 		}
 	}
+	if commitsAsUser[action] {
+		addCommitIdentity(db, userSub, payload)
+	}
 	pj, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
@@ -103,7 +113,24 @@ func insertIntentTx(db *gorm.DB, action, userSub string, payload map[string]any)
 	if err := db.Create(&row).Error; err != nil {
 		return "", err
 	}
+	if action == "uninstall" {
+		if app, _ := payload["app"].(string); app != "" {
+			clearGuideProgress(db, userSub, app)
+		}
+	}
 	return row.ID, nil
+}
+
+// clearGuideProgress forgets every guide tick the user has for app. An uninstall
+// ends that install's story: its ticks (a copy made, workflows added, "done in
+// Claude Code") described an app and a fork that may be gone, and a fresh install
+// must start the guide from the top (12-20: a reset account showed the own-copy
+// step ticked from a deleted fork). Best effort: a store without the table is fine.
+func clearGuideProgress(db *gorm.DB, userSub, app string) {
+	if db == nil {
+		return
+	}
+	db.Where("user_sub = ? AND app = ?", userSub, app).Delete(&models.MeGuideProgress{})
 }
 
 type claimedIntent struct {
@@ -435,5 +462,49 @@ func InternalMeIntentResult(c *gin.Context) {
 	if action == serviceCommandAction {
 		appCommandSettleIntent(id, rb)
 	}
+	// A finished sync_install tells the person's Studio stream it landed (or
+	// why not), so the git badge stops saying "updating" (xpio_sync_done.go).
+	if action == "sync_install" {
+		announceSyncDone(id)
+	}
 	ok_(c, "recorded", gin.H{"intent_id": id, "status": status})
+}
+
+// commitsAsUser: intents whose scheduler side writes git as the caller.
+var commitsAsUser = map[string]bool{
+	"patch_experiment": true, "patch_loop": true, "app_file_write": true, "sync_install": true,
+	"remove_loop": true,
+}
+
+// commitAuthor is the git author for a user: username, else display name,
+// else the local part of the email.
+func commitAuthor(u models.User) (name, email string) {
+	name = strings.TrimSpace(u.Name)
+	if u.Username != nil && *u.Username != "" {
+		name = *u.Username
+	}
+	if name == "" {
+		name, _, _ = strings.Cut(u.Email, "@")
+	}
+	return name, u.Email
+}
+
+// addCommitIdentity sets payload user_name/user_email (never overriding a
+// value the caller already set). A missing user leaves the payload as is.
+func addCommitIdentity(db *gorm.DB, userSub string, payload map[string]any) {
+	var u models.User
+	if db == nil || db.Select("id", "email", "name", "username").Where("id = ?", userSub).First(&u).Error != nil {
+		return
+	}
+	setCommitIdentity(payload, u)
+}
+
+func setCommitIdentity(payload map[string]any, u models.User) {
+	name, email := commitAuthor(u)
+	if _, ok := payload["user_name"]; !ok {
+		payload["user_name"] = name
+	}
+	if _, ok := payload["user_email"]; !ok {
+		payload["user_email"] = email
+	}
 }

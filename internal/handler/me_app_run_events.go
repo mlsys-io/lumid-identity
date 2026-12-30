@@ -334,10 +334,14 @@ func onlyRunMarks(data gin.H) ([]any, bool) {
 //   - dir not found AND no "unavailable" reason, but the store recorded a
 //     timeline: that run happened, so it is served from the store rather
 //     than 404'd.
+//
+// `rec` is the caller's run-store row for this run (nil when none): when no
+// cycle dir was read, its summary, ok and files fill the detail
+// (fillFromRunStore), and its existence alone is enough to serve the run.
 func composeCycleDetail(app, loop, ts string, data gin.H, found bool, why string,
-	jobs []computeJobRef, evs []runStepEvent) gin.H {
+	jobs []computeJobRef, evs []runStepEvent, rec *models.MeAppRun) gin.H {
 	if !found {
-		if why == "" && len(evs) == 0 {
+		if why == "" && len(evs) == 0 && rec == nil {
 			return nil
 		}
 		data = gin.H{"app": app, "loop": loop, "ts": ts, "steps": []any{}}
@@ -361,6 +365,9 @@ func composeCycleDetail(app, loop, ts string, data gin.H, found bool, why string
 			data["steps"] = marks
 			data["steps_source"] = "run_store"
 		}
+	}
+	if !found {
+		fillFromRunStore(data, rec)
 	}
 	return data
 }

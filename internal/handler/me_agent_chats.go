@@ -315,10 +315,16 @@ func MeChatDelete(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "invalid chat id")
 		return
 	}
+	// The Claude Code lane pushes a chat's work to branch cc/<thread> of the app's repo; read where
+	// before the row goes, drop the branch after it has.
+	branchApp := chatApp(userID, id)
 	n, err := chatStoreDelete(userID, id)
 	if err != nil {
 		fail(c, http.StatusInternalServerError, 1500, "remove: "+err.Error())
 		return
+	}
+	if n > 0 && branchApp != "" {
+		scheduleChatBranchCleanup(userID, branchApp, id)
 	}
 	// Deleting nothing is not success.
 	//

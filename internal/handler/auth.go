@@ -83,7 +83,7 @@ func LoginHandler(c *gin.Context) {
 		ID:        uuid.NewString(),
 		UserID:    u.ID,
 		JTI:       jti,
-		ClientID:  "lumid-web",
+		ClientID:  webSessionClientID,
 		UserAgent: c.GetHeader("User-Agent"),
 		IP:        c.ClientIP(),
 		ExpiresAt: exp,

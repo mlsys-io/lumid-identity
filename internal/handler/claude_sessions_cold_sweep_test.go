@@ -6,6 +6,8 @@ package handler
 //	  go test ./internal/handler -run ColdSweep
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -152,5 +154,57 @@ func TestColdSweepRefusesWithoutColdTierOrBelowFloor(t *testing.T) {
 	withStores(t, hot, cold)
 	if _, err := SweepColdSessions(ColdSweepOptions{ColdAfter: 24 * time.Hour}); err == nil {
 		t.Fatal("sweep accepted a cold-after below the 7-day floor")
+	}
+}
+
+func quickRetries(t *testing.T) {
+	was := coldRetryWaits
+	coldRetryWaits = []time.Duration{0, 0, 0}
+	t.Cleanup(func() { coldRetryWaits = was })
+}
+
+func TestRetryBlob(t *testing.T) {
+	quickRetries(t)
+	for _, k := range []struct {
+		name      string
+		fails     int
+		err       error
+		wantCalls int
+		wantOK    bool
+	}{
+		{"works at once", 0, errors.New("x"), 1, true},
+		{"works on the last try", 3, errors.New("503"), 4, true},
+		{"never works", 99, errors.New("503"), 4, false},
+		{"not there is an answer", 99, fmt.Errorf("%w: k", common.ErrNotFound), 1, false},
+	} {
+		calls := 0
+		err := retryBlob(func() error {
+			if calls++; calls <= k.fails {
+				return k.err
+			}
+			return nil
+		})
+		if calls != k.wantCalls || (err == nil) != k.wantOK {
+			t.Errorf("%s: %d calls, err %v", k.name, calls, err)
+		}
+	}
+}
+
+// Storage that fails now and then on every kind of call must not leave a session behind.
+func TestColdSweepOutlastsBriefErrors(t *testing.T) {
+	db := setupColdSweepDB(t)
+	quickRetries(t)
+	hotF, hot := newFakeS3(t)
+	coldF, cold := newFakeS3(t)
+	hotF.flaky, coldF.flaky = 2, 2
+	withStores(t, hot, cold)
+	seedSweepSession(t, db, hotF, "sweepflaky0000000000000000000001", time.Now().Add(-40*24*time.Hour), 2)
+
+	st, err := SweepColdSessions(ColdSweepOptions{ColdAfter: 30 * 24 * time.Hour, Workers: 1})
+	if err != nil || st.Moved != 1 || st.Failed != 0 {
+		t.Fatalf("sweep = %+v, %v; want the session moved", st, err)
+	}
+	if left, there := countPrefix(hotF, "/hot/claude-sessions/sweepflaky"), countPrefix(coldF, "/cold/claude-sessions/sweepflaky"); left != 0 || there != 6 {
+		t.Fatalf("hot %d, cold %d; want 0 and 6", left, there)
 	}
 }

@@ -14,7 +14,10 @@ env:
 
 jobs:
   build-and-push:
-    runs-on: ubuntu-latest
+    # While the repository variable SBX_CD is "on", the job dispatcher (deploy_infra k8s-lift/sbx-jobs) builds and
+    # publishes vX.Y.Z on a tag push, and this build skips it. Unset = as before. Pre-release tags (with "-") stay here.
+    if: github.event_name != 'push' || github.ref_type != 'tag' || contains(github.ref_name, '-') || vars.SBX_CD != 'on'
+    runs-on: ${{ vars.SBX_CI == 'on' && 'sbx-lumid-identity' || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write

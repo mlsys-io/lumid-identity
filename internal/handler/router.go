@@ -140,6 +140,10 @@ func Register(r *gin.Engine) {
 		v1.POST("/identity/sandbox-admit", RequireSandboxRoleSecret(), SandboxAdmit)
 		// The SSH front door: "whose key is this fingerprint?" Own secret, see ssh_key_owner.go.
 		v1.POST("/identity/ssh-key-owner", RequireSSHKeyOwnerSecret(), SSHKeyOwner)
+		// The sbx SSH gateway: "which account is this lum.id username?" Own secret, see user_by_username.go.
+		v1.POST("/identity/user-by-username", RequireUserLookupSecret(), UserByUsername)
+		// …and its reverse for the sbx legacy-site adapter: "which username is this user id?" Same secret, see username_by_id.go.
+		v1.POST("/identity/username-by-id", RequireUserLookupSecret(), UsernameByID)
 		// Drives the PAT mint dialog scope picker — tells the UI what
 		// services + levels the caller can actually grant.
 		v1.GET("/identity/grantable-scopes", GrantableScopesHandler)
@@ -239,6 +243,15 @@ func Register(r *gin.Engine) {
 			admin.PATCH("/storage-quota", AdminStorageQuotaPatch)
 		}
 
+		// /me/terminals and /me/apps/:app/work (me_terminals.go): beside the group
+		// below, because they bring their own rate limit and bound every Redis wait.
+		registerTerminalRoutes(v1)
+		// /me/cloud-sessions (me_cloud_sessions.go): the state route takes the session's own token.
+		registerCloudSessionRoutes(v1)
+
+		// /identity/claude-code/login (cc_login.go): /lumid:login in a terminal, approved on lum.id.
+		registerCCLoginRoutes(v1)
+
 		// User-scoped write surface for the new web-first UI (xp.io/go/*
 		// during P0 — landing at /app/* later). All routes here are
 		// gated by currentUserID() (session JWT or PAT). CORS is open
@@ -276,6 +289,9 @@ func Register(r *gin.Engine) {
 			me.GET("/code/model-usage", MeCodeModelUsage)
 			me.GET("/code/token-totals", MeCodeTokenTotals)
 			me.GET("/code/soc-usage", MeCodeSocUsage)
+			// Sandbox runs: own for a person, all for an admin (me_code_sandbox_runs.go).
+			me.GET("/code/sandbox-runs", MeCodeSandboxRuns)
+			me.GET("/code/sandbox-stats", MeCodeSandboxStats)
 			// Job status for the workflow canvas. The browser cannot reach
 			// Lumilake directly — /ll/<site>/ wants a PAT, the SPA carries a
 			// session, and session-bearer rejects PATs — so the hop is here.
@@ -291,6 +307,14 @@ func Register(r *gin.Engine) {
 			// Research Fleet jobs: run / get / cancel for FlowMesh compute
 			// graphs and Lumilake workflows, one id form and one status
 			// vocabulary (me_fleet_jobs.go). Writes run as the caller.
+			// Sandbox servers at every site (admin; proxies the broker roster).
+			me.GET("/fleet/sbx-roster", MeFleetSbxRoster)
+			// Studio's own sbx sandboxes: create / list / kill via the broker's MCP
+			// bridge (me_sbx_sandboxes.go). Signed-in users; the broker polices.
+			me.POST("/sbx/sandboxes", MeSbxSandboxCreate)
+			me.GET("/sbx/sandboxes", MeSbxSandboxList)
+			me.GET("/sbx/hardware", MeSbxHardware)
+			me.DELETE("/sbx/sandboxes/:id", MeSbxSandboxKill)
 			me.POST("/fleet/jobs", MeFleetJobRun)
 			me.GET("/fleet/jobs", MeFleetJobList)
 			me.GET("/fleet/jobs/:id", MeFleetJobGet)
@@ -302,6 +326,11 @@ func Register(r *gin.Engine) {
 			me.GET("/measure/gpus", MeMeasureGPUs)
 			me.POST("/measure/gpu-check", MeMeasureGPUCheck)
 			me.GET("/measure/:key", MeMeasureGet)
+			// Sandbox sessions: zero-key app sandboxes (me_sandbox_sessions.go; SANDBOX_SESSIONS=on).
+			me.POST("/sandboxes", MeSandboxCreate)
+			me.GET("/sandboxes", MeSandboxList)
+			me.POST("/sandboxes/:id/exec", MeSandboxExec)
+			me.DELETE("/sandboxes/:id", MeSandboxDelete)
 			// Shared services and their lines (service_line.go, me_services.go).
 			me.GET("/services", MeServices)
 			me.GET("/services/detail", MeServiceDetail)
@@ -367,7 +396,9 @@ func Register(r *gin.Engine) {
 			// A study (experiments compared on one metric) defined — and with
 			// ?run=1 run — in one call. Same patch_experiment intent as above,
 			// validated against the agent's workflow (me_studies.go).
-			me.POST("/agents/:agent/studies", MeStudyDefine)
+			me.POST("/agents/:agent/experiments", MeStudyDefine)
+			// "study" is retired: alias of the route above.
+			me.POST("/agents/:agent/studies", deprecatedRoute("/api/v1/me/agents/:agent/experiments"), MeStudyDefine)
 			// Workflows and runs in the verb contract's shape
 			// (me_canonical_routes.go); the routes above that they supersede
 			// answer with a Deprecation header naming these.
@@ -479,6 +510,12 @@ func Register(r *gin.Engine) {
 			// to render text deltas + tool-call events as they arrive,
 			// instead of waiting 5-10s for a synchronous reply.
 			me.POST("/agent/chat/stream", MeAgentChatStream)
+			// Composer focus: best-effort resume of a paused sandbox (always 204).
+			me.POST("/agent/chat/prewarm", MeAgentChatPrewarm)
+			// "Continue in terminal": sandbox commits + pushes cc/<thread> (me_agent_chat_continue.go).
+			me.POST("/agent/chat/:thread/continue-in-terminal", MeAgentChatContinueInTerminal)
+			// Session transcript as .jsonl for `claude --resume` on the user's machine.
+			me.GET("/claude-sessions/:conv/export", MeClaudeSessionExport)
 			// Tool approval — unblocks a destructive tool pending user consent.
 			me.POST("/agent/chat/tool-approve", MeAgentToolApprove)
 			// Studio surface interactions (closed vocabulary, no payload
@@ -663,6 +700,15 @@ func Register(r *gin.Engine) {
 			me.GET("/runs/:run_id", MeRunDetail)
 			me.POST("/runs/:run_id/mark", deprecatedRoute("/api/v1/me/runs/:run_id/feedback"), MeRunMark)
 			me.GET("/runs/stream", MeRunsStream)
+			// Guide progress (me_guides.go): ticks show up on /runs/stream.
+			me.GET("/guides/:app/:guide", MeGuideGet)
+			me.PUT("/guides/:app/:guide/steps/:step", MeGuideStepPut)
+			me.GET("/refs/resolve", MeRefsResolve)
+			me.GET("/apps/:app/git", MeAppGit)
+			me.GET("/apps/:app/repo/tree", MeAppRepoTree)
+			me.GET("/apps/:app/repo/commits", MeAppRepoCommits)
+			me.GET("/apps/:app/repo/commits/:sha", MeAppRepoCommit)
+			me.POST("/apps/:app/git/sync", MeAppGitSync)
 
 			// Fleet — P4. Cross-workflow rollup: per-workflow health +
 			// 30d cost/tokens/learning, plus fleet totals.
@@ -724,6 +770,8 @@ func Register(r *gin.Engine) {
 			// The scheduler daemon mints each TENANT cycle a per-run refresh
 			// credential (run_credential.go) so the cycle never holds this secret.
 			internal.POST("/run-credential", InternalRunCredentialMint)
+			// xpcloud git events (CLAUDE-CODE.md section 8).
+			internal.POST("/xpio/events", InternalXpioEvent)
 			// The lum.id/data hub reports its job line; the answer carries the
 			// line's supply and Services-page cancels (warehouse_line.go).
 			internal.POST("/warehouse-line", InternalWarehouseLine)
@@ -830,6 +878,8 @@ func Register(r *gin.Engine) {
 			// Reset the per-user SHORT-window quota clock. super_admin, not admin:
 			// it hands capacity back to users, which is a budget decision.
 			superAdmin.POST("/claude-pool/reset-window", AdminClaudePoolResetWindow)
+			// Add prepaid credit (sandboxes, GPU machines) to one person: handing out money.
+			superAdmin.POST("/user-credits/:email/grant", AdminUserCreditGrant)
 			// FIXED 2026-09-02 (security audit finding): these three used to sit
 			// in adminQuota below, reachable by plain `admin`. That contradicted
 			// BOTH the public docs (claude_pool.md's "Session recording" section:
@@ -874,6 +924,7 @@ func Register(r *gin.Engine) {
 			adminQuota.POST("/claude-api-usage/clear", AdminClaudeAPIUsageClear)
 			adminQuota.GET("/openrouter-balance", AdminOpenRouterBalance)
 			adminQuota.GET("/vast-balance", AdminVastBalance)
+			adminQuota.GET("/user-credits", AdminUserCredits) // what each person has left (lum.id/code, Users tab)
 			adminQuota.GET("/onprem-gpu-stats", AdminOnpremGpuStats)
 			adminQuota.GET("/claude-account-users", AdminClaudeAccountUsers)
 			adminQuota.POST("/claude-token", AdminClaudeTokenAdd)

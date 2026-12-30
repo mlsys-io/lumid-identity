@@ -613,6 +613,9 @@ func usageSpent(sub, app, workflow string, t time.Time) spent {
 		}
 		s.ByDay[r.CreatedAt.UTC().Format("2006-01-02")] += gpu
 	}
+	// The caller's sandbox sessions (me_sandbox_sessions.go): their device time
+	// is charged to the same budget. Nothing while sessions are off.
+	sessionUsageInto(&s, sub, app, workflow, t)
 	if workflow == "" {
 		if l, ok := llmSpent(sub, app, t); ok {
 			s.LLM, s.HasLLM = l, true
@@ -695,7 +698,7 @@ func budgetRefusal(sub, app, workflow, instrument, appLabel string) string {
 		return ""
 	}
 	sb := appBudgets(sub, app)
-	gpuEst, cpuEst, gpuType, _ := measureEstimate(instrument)
+	gpuEst, cpuEst, gpuType, nEst := measureEstimate(instrument)
 	usdEst := currentRates().cost(gpuEst, cpuEst, gpuType)
 	// A pooled-llm call has no device time; its own cost is the estimate.
 	if llmUSD, k := measureCostEstimate(instrument); k > 0 {
@@ -703,6 +706,7 @@ func budgetRefusal(sub, app, workflow, instrument, appLabel string) string {
 	}
 	est := budgetEstimate{USD: usdEst, GPUS: gpuEst, CPUS: cpuEst}
 	check := func(b computeBudget, scope, wf string) string {
+		b = budgetForDevices(b, gpuEst, cpuEst, nEst)
 		if b.empty() {
 			return ""
 		}
@@ -718,6 +722,25 @@ func budgetRefusal(sub, app, workflow, instrument, appLabel string) string {
 		}
 	}
 	return ""
+}
+
+// budgetForDevices drops a device dimension from b when the instrument's own
+// history (n settled, metered runs) shows it never uses that device. A budget
+// already spent on GPU minutes by an app's GPU runs must not refuse a CPU-only
+// measurement of the same app: mlsys-research's simulator `evaluate` was
+// refused for every student ("0 of 240 GPU-min left") although it uses no GPU.
+// With no history (n == 0) nothing is known, so nothing is dropped.
+func budgetForDevices(b computeBudget, gpuEst, cpuEst float64, n int) computeBudget {
+	if n == 0 {
+		return b
+	}
+	if gpuEst == 0 {
+		b.GPUMinutes = 0
+	}
+	if cpuEst == 0 {
+		b.CPUMinutes = 0
+	}
+	return b
 }
 
 // appParallel: the app's (or workflow's) declared parallel limit, 0 = none.

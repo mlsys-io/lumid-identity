@@ -206,7 +206,12 @@ type ChargeReq struct {
 	Count                 int // for cycle_start / external_api; defaults to 1 when 0
 	CostCents             int
 	DryRun                bool
-	Meta                  string // optional JSON blob
+	// RecordOnly (cycle_start only): record the event even over a cap. Allowed
+	// still reports the cap's verdict, but the caller does not gate on it: a run
+	// a person started by hand counts in today's totals and is never refused for
+	// count (operator 12-20: such runs are limited by money only).
+	RecordOnly bool
+	Meta       string // optional JSON blob
 	// App / RunID attribute the spend to an installed app's run; "" = unattributed.
 	App   string
 	RunID string
@@ -1042,6 +1047,9 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 	// is recorded for any model, Claude or non-Claude).
 	overspend := deny != "" && !req.DryRun && req.Kind == "claude_proxy" &&
 		(req.InputTokens > 0 || req.OutputTokens > 0)
+	// A hand-started run over the daily cycle count is recorded too (RecordOnly).
+	// Never for claude_proxy: a refused pool charge must not move its anchors.
+	overspend = overspend || (deny != "" && !req.DryRun && req.RecordOnly && req.Kind == "cycle_start")
 
 	if !res.Allowed {
 		// Report current state, not the would-be after-state.

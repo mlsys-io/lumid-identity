@@ -2175,7 +2175,11 @@ type meAgentChatBody struct {
 	// Optional working-context scope (like picking a git repo) — which xpio repo
 	// / FlowMesh cluster / lumid-data app the LumidOS MCP tools default to. Threaded
 	// to the sandbox → .mcp.json env (claude-code provider only). All optional.
-	XpioRepo  string `json:"xpio_repo,omitempty"`
+	XpioRepo string `json:"xpio_repo,omitempty"`
+	// Optional: the saved chat thread this turn belongs to. With xpio_repo it
+	// lets the sandbox keep the app's working copy on branch cc/<thread>
+	// (chatRepoRef); absent or unsaved = the app's main branch.
+	ThreadID  string `json:"thread_id,omitempty"`
 	ClusterID string `json:"cluster_id,omitempty"`
 	DataApp   string `json:"data_app,omitempty"`
 	// Optional, claude-code provider only: "plan" runs this turn under the
@@ -2509,7 +2513,7 @@ func MeAgentChat(c *gin.Context) {
 			}
 			return true
 		}
-		if err := streamClaudeCodeViaProxy(ccCtx, c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
+		if err := streamClaudeCodeViaProxy(withRepoRef(ccCtx, chatRepoRef(userID, body.ThreadID, body.XpioRepo)), c, userID, role, body.Messages, systemPrompt, provider.upstreamModel, body.ClaudeSessionID, struct{ XpioRepo, ClusterID, DataApp string }{body.XpioRepo, body.ClusterID, body.DataApp}, body.PermissionMode, emit); err != nil {
 			fail(c, http.StatusBadGateway, 1502, "llm call: "+err.Error())
 			return
 		}
@@ -3418,7 +3422,7 @@ Start, queue or cancel a run (workflow_run, job_run, measure, run_feedback, anyt
 changes a workflow's history) ONLY when the person asked for that action in this conversation — "run it",
 "try c6", "yes, go". When the data that exists can't answer them and a run would, say which run, what it
 would cost (GPU minutes or budget, when a tool tells you), and ask; then stop and wait. Answer from what
-exists first. Reading (run_get, study_get, job_get, workflow_get) never needs asking, and draft_try on a
+exists first. Reading (run_get, experiment_get, job_get, workflow_get) never needs asking, and draft_try on a
 draft they are building is part of drafting.
 
 Stay grounded: don't invent apps, loops, or features. If a tool fails, surface the error briefly and suggest the next step.` + func() string {

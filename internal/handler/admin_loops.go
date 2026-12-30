@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -569,6 +570,89 @@ type rawEngine struct {
 	// `steps: {dag: <name>}`); its file is workflows/<name>.yaml.
 	Workflow   string `json:"workflow"   yaml:"workflow"`
 	Experiment expRef `json:"experiment" yaml:"experiment"`
+	// A chain's stages, in order (spec_v2 sets them from `steps: {workflows:
+	// [...]}`; a {module: x} entry is a measure stage). The workflow detail
+	// route returns them as engine.stages so the canvas can draw one node per
+	// stage. Tolerant: see chainStageList.
+	Stages chainStageList `json:"stages,omitempty" yaml:"stages"`
+}
+
+// chainStageList is engine.stages, decoded TOTALLY — never an error. A bare
+// string is a stage too ({loop: <it>}), as the runner reads it
+// (LumidOS app_runner._chain_stages: "a hand-written legacy engine works");
+// any other shape is dropped. A strict []map here would be the scalar-
+// attachment bug again (see expRef, rawGoal): one odd stage would fail the
+// unmarshal of the WHOLE loops list and every workflow of the app would
+// vanish from /me/workflows.
+type chainStageList []map[string]any
+
+func (s *chainStageList) set(raw []any) {
+	out := make(chainStageList, 0, len(raw))
+	for _, e := range raw {
+		switch v := e.(type) {
+		case string:
+			if v = strings.TrimSpace(v); v != "" {
+				out = append(out, map[string]any{"loop": v})
+			}
+		case map[string]any:
+			out = append(out, jsonSafeMap(v))
+		case map[any]any:
+			out = append(out, jsonSafeMap(v))
+		}
+	}
+	*s = out
+}
+
+func (s *chainStageList) UnmarshalYAML(value *yaml.Node) error {
+	var raw []any
+	if value.Decode(&raw) != nil {
+		*s = nil
+		return nil
+	}
+	s.set(raw)
+	return nil
+}
+
+func (s *chainStageList) UnmarshalJSON(b []byte) error {
+	var raw []any
+	if json.Unmarshal(b, &raw) != nil {
+		*s = nil
+		return nil
+	}
+	s.set(raw)
+	return nil
+}
+
+// jsonSafeMap copies a decoded YAML mapping so encoding/json can write it:
+// yaml.v3 yields map[any]any for a mapping with a non-string key, which
+// json.Marshal refuses — and that would fail the whole detail response.
+func jsonSafeMap(m any) map[string]any {
+	out := map[string]any{}
+	switch v := m.(type) {
+	case map[string]any:
+		for k, e := range v {
+			out[k] = jsonSafeValue(e)
+		}
+	case map[any]any:
+		for k, e := range v {
+			out[fmt.Sprint(k)] = jsonSafeValue(e)
+		}
+	}
+	return out
+}
+
+func jsonSafeValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any, map[any]any:
+		return jsonSafeMap(t)
+	case []any:
+		l := make([]any, len(t))
+		for i, e := range t {
+			l[i] = jsonSafeValue(e)
+		}
+		return l
+	}
+	return v
 }
 
 type rawStep struct {
@@ -1443,10 +1527,35 @@ type xpcloudBranch struct {
 }
 
 func xpcloudBranches(owner, name string) []xpcloudBranch {
+	return xpcloudBranchesWith(owner, name, "")
+}
+
+// xpcloudOwnerBearer mints the bearer used to read a PRIVATE repo's refs on its
+// owner's behalf. A var so tests can stub it (the real one needs the users table).
+var xpcloudOwnerBearer = xpcloudUserJWT
+
+// xpcloudBranchesOwned is xpcloudBranches for a repo whose owner_sub is known:
+// anonymous first, then as the owner, because xpcloud answers 404 for a private
+// repo to anonymous callers (which silently disabled the head poll and the
+// head baseline for every private app).
+func xpcloudBranchesOwned(ownerSub, name string) []xpcloudBranch {
+	if b := xpcloudBranchesWith(ownerSub, name, ""); len(b) > 0 {
+		return b
+	}
+	if bearer, err := xpcloudOwnerBearer(ownerSub); err == nil {
+		return xpcloudBranchesWith(ownerSub, name, bearer)
+	}
+	return nil
+}
+
+func xpcloudBranchesWith(owner, name, bearer string) []xpcloudBranch {
 	url := xpcloudBaseURL() + "/api/v1/repos/" + owner + "/" + name + "/branches"
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)

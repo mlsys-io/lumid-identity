@@ -231,6 +231,13 @@ type moduleKnob struct {
 	In     string `json:"in,omitempty"`
 	Values []any  `json:"values,omitempty"`
 	About  string `json:"about,omitempty"`
+	// What the knob accepts, declared so a form and the platform check it the
+	// same way without reading prose: a number from Min to Max (either may be
+	// absent), a whole number when Integer, only the listed Values when Strict.
+	Min     *float64 `json:"min,omitempty"`
+	Max     *float64 `json:"max,omitempty"`
+	Integer *bool    `json:"integer,omitempty"`
+	Strict  bool     `json:"strict,omitempty"`
 }
 
 var moduleKnobPathRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.-]{0,127}$`)
@@ -315,6 +322,9 @@ func parseModuleKnobs(id string, v any, inputs map[string]string) ([]moduleKnob,
 			}
 			k.Values = vals
 		}
+		if err := parseKnobRule(id, &k, x); err != nil {
+			return nil, err
+		}
 		key := k.In + "|" + k.Name
 		if seen[key] {
 			return nil, fmt.Errorf("module %s: knob %s is declared twice", id, k.Name)
@@ -323,6 +333,109 @@ func parseModuleKnobs(id string, v any, inputs map[string]string) ([]moduleKnob,
 		out = append(out, k)
 	}
 	return out, nil
+}
+
+// parseKnobRule reads `min`, `max`, `integer` and `strict` of one knob.
+func parseKnobRule(id string, k *moduleKnob, x map[string]any) error {
+	for _, f := range []struct {
+		key string
+		dst **float64
+	}{{"min", &k.Min}, {"max", &k.Max}} {
+		raw, has := x[f.key]
+		if !has || raw == nil {
+			continue
+		}
+		n, ok := moduleNumber(raw)
+		if !ok || math.IsNaN(n) || math.IsInf(n, 0) {
+			return fmt.Errorf("module %s: knob %s: %s is a number", id, k.Name, f.key)
+		}
+		*f.dst = &n
+	}
+	if k.Min != nil && k.Max != nil && *k.Min > *k.Max {
+		return fmt.Errorf("module %s: knob %s: min is above max", id, k.Name)
+	}
+	if raw, has := x["integer"]; has && raw != nil {
+		b, ok := raw.(bool)
+		if !ok {
+			return fmt.Errorf("module %s: knob %s: integer is true or false", id, k.Name)
+		}
+		k.Integer = &b
+	}
+	if raw, has := x["strict"]; has && raw != nil {
+		b, ok := raw.(bool)
+		if !ok {
+			return fmt.Errorf("module %s: knob %s: strict is true or false", id, k.Name)
+		}
+		if b && len(k.Values) == 0 {
+			return fmt.Errorf("module %s: knob %s: strict needs values (the only ones it takes)", id, k.Name)
+		}
+		k.Strict = b
+	}
+	return nil
+}
+
+// problem says in words why v is not a value of the knob, or "" when it is (or
+// the knob declares nothing). The words match the form's (lib/form-checks.ts).
+func (k moduleKnob) problem(v any) string {
+	if k.Strict {
+		text := strings.TrimSpace(fmt.Sprint(v))
+		for _, ok := range k.Values {
+			if fmt.Sprint(ok) == text {
+				return ""
+			}
+		}
+		parts := make([]string, len(k.Values))
+		for i, ok := range k.Values {
+			parts[i] = fmt.Sprint(ok)
+		}
+		return fmt.Sprintf("%s takes one of %s", k.Title, strings.Join(parts, ", "))
+	}
+	if k.Min == nil && k.Max == nil && k.Integer == nil {
+		return ""
+	}
+	n, isNum := mlsysNumber(v)
+	switch {
+	case !isNum:
+		return k.Title + " takes a number"
+	case k.Min != nil && n < *k.Min, k.Max != nil && n > *k.Max:
+		return k.Title + " must be " + knobSpan(k.Min, k.Max)
+	case k.Integer != nil && *k.Integer && n != math.Trunc(n):
+		return k.Title + " takes a whole number"
+	}
+	return ""
+}
+
+func knobSpan(lo, hi *float64) string {
+	f := func(x float64) string { return strconv.FormatFloat(x, 'g', -1, 64) }
+	switch {
+	case lo != nil && hi != nil:
+		return f(*lo) + " to " + f(*hi)
+	case lo != nil:
+		return "at least " + f(*lo)
+	}
+	return "at most " + f(*hi)
+}
+
+// checkKnobInputs refuses, before anything is queued, an input value a declared
+// knob cannot take. A knob with `in` lives inside that object input (an object,
+// or the JSON text of one); without it the knob is the input itself.
+func checkKnobInputs(knobs []moduleKnob, inputs map[string]any) error {
+	for _, k := range knobs {
+		var v any
+		var has bool
+		if k.In == "" {
+			v, has = inputs[k.Name]
+		} else if obj := mlsysOverridesMap(inputs[k.In]); obj != nil {
+			v, has = obj[k.Name]
+		}
+		if !has || v == nil || v == "" {
+			continue
+		}
+		if msg := k.problem(v); msg != "" {
+			return errors.New(msg)
+		}
+	}
+	return nil
 }
 
 func (m appModule) digest() string { return m.Image[strings.Index(m.Image, "@")+1:] }
@@ -989,6 +1102,9 @@ func moduleInstrument(name string, m appModule) measureInstrument {
 // modulePlan: ONE FlowMesh python stage on the pinned image, running the
 // fixed wrapper around the module's `run`.
 func modulePlan(name string, m appModule, inputs map[string]any) (measurePlan, error) {
+	if err := checkKnobInputs(m.Knobs, inputs); err != nil {
+		return measurePlan{}, err
+	}
 	inJSON, err := canonicalJSON(inputs)
 	if err != nil {
 		return measurePlan{}, err

@@ -289,6 +289,9 @@ func MeAppsList(c *gin.Context) {
 		// Update: installed from someone else's repo whose published version is
 		// newer ("Update available · v0.10.6 → v0.10.8"; me_app_updates.go).
 		Update *appUpdate `json:"update,omitempty"`
+		// InstalledAt: when the person's CURRENT install completed (RFC3339
+		// UTC; installedAtFromIntents). Absent when unknown, never a zero time.
+		InstalledAt string `json:"installed_at,omitempty"`
 	}
 	out := make([]appCard, 0, 16)
 	onDisk := map[string]bool{} // names backed by a real install (dedupe vs pending intents)
@@ -335,13 +338,22 @@ func MeAppsList(c *gin.Context) {
 	// card shows immediately (the picker writes the real dir up to ~60s
 	// later). Strictly user_sub-filtered: the me-intents dir is shared
 	// across users, so an unfiltered scan would leak other tenants' installs.
-	for _, pc := range pendingInstallCards(userID, onDisk) {
+	intentRows := installIntentRows(userID)
+	for _, pc := range cardsFromIntents(intentRows, onDisk) {
 		out = append(out, appCard{
 			Name:   pc.name,
 			Tenant: true,
 			Status: pc.status,
 			Error:  pc.err,
 		})
+	}
+	// The install time of each ready card, from the same rows (no extra query).
+	// The guide anchors "this take" on it (lumid-ui lib/guide guideAnchor).
+	installedAt := installedAtFromIntents(intentRows)
+	for i := range out {
+		if t, ok := installedAt[out[i].Name]; ok && out[i].Tenant && out[i].Status == "ready" {
+			out[i].InstalledAt = t.UTC().Format(time.RFC3339)
+		}
 	}
 
 	// Cross-node enrichment: on UKS identity (svc node) can't read the
@@ -430,6 +442,12 @@ type pendingCard struct {
 // app really is still installed, and hiding it would be a lie that leaves the
 // user no way to retry.
 func pendingInstallCards(userSub string, onDisk map[string]bool) []pendingCard {
+	return cardsFromIntents(installIntentRows(userSub), onDisk)
+}
+
+// installIntentRows is THIS user's install-type intents, newest first: the
+// rows cardsFromIntents and installedAtFromIntents decide from. nil on error.
+func installIntentRows(userSub string) []models.MeAppIntent {
 	var rows []models.MeAppIntent
 	if err := common.DB.
 		// new_app: an app created in Studio (POST /me/apps/new) is installed
@@ -440,7 +458,61 @@ func pendingInstallCards(userSub string, onDisk map[string]bool) []pendingCard {
 		Find(&rows).Error; err != nil {
 		return nil
 	}
-	return cardsFromIntents(rows, onDisk)
+	return rows
+}
+
+// installedAtFromIntents is, per install name, when the person's CURRENT
+// install completed: the completed_at of the completed install-type intent
+// (install, a fork's install, new_app, restore_app) that began the install as
+// it stands, i.e. the OLDEST one after the newest uninstall that did not fail.
+// So an uninstall and a re-install give a new time.
+//
+// Oldest, not newest, after that uninstall: "Make my copy" (me_fork.go) is an
+// install of the fork under the SAME name that switches the install in place,
+// and a repeated Install of a present app is refused, not a new install. If
+// the fork's time won, the guide's anchor (lumid-ui guideAnchor: saved rows
+// older than it belong to an earlier take) would jump past every step the
+// learner had done before making the copy.
+//
+// A name whose deciding row has no completed_at is left out (unknown, never a
+// zero time). `rows` MUST be newest-first, as installIntentRows returns them.
+func installedAtFromIntents(rows []models.MeAppIntent) map[string]time.Time {
+	out := map[string]time.Time{}
+	closed := map[string]bool{} // an uninstall newer than every row still to come
+	for i := range rows {
+		r := rows[i]
+		var payload map[string]any
+		if r.Payload != "" {
+			_ = json.Unmarshal([]byte(r.Payload), &payload)
+		}
+		name := intentAppName(payload)
+		if name == "" || closed[name] {
+			continue
+		}
+		if r.Action == "uninstall" {
+			// A failed uninstall removed nothing; any other ends the older
+			// installs' story for this name.
+			if r.Status != "failed" {
+				closed[name] = true
+			}
+			continue
+		}
+		if r.Status != "done" {
+			continue
+		}
+		if r.Result != "" {
+			if ok, _ := installResultOK([]byte(r.Result)); !ok {
+				continue // ok:true envelope around a failed install
+			}
+		}
+		// Walking newest-first, each older completed row replaces the newer.
+		if r.CompletedAt == nil || r.CompletedAt.IsZero() {
+			delete(out, name) // the deciding row so far has no time
+			continue
+		}
+		out[name] = r.CompletedAt.UTC()
+	}
+	return out
 }
 
 // cardsFromIntents is the newest-intent-wins decision, split out from the query

@@ -96,6 +96,11 @@ type IntrospectResponse struct {
 	Iat       int64    `json:"iat,omitempty"`
 	Source    string   `json:"source,omitempty"` // native | legacy-lqa | legacy-runmesh
 	Reason    string   `json:"reason,omitempty"` // why active=false
+	// EmailVerified is a pointer so "identity did not say" (nil, omitted) stays distinct from
+	// "identity says no". The claude-proxy MCP bridge forwards it to the runmesh broker, which
+	// overwrites accounts.email_verified with it on every call; before this field existed the
+	// bridge always sent false. Set for native PATs and JWTs; the legacy-LQA path leaves it unset.
+	EmailVerified *bool `json:"email_verified,omitempty"`
 	// Aud — the JWT's audiences (RFC 7662 `aud`). Empty for PATs. Consumers
 	// that verify locally can check it; consumers that introspect should
 	// instead send `audience=<their service>` and let identity refuse.
@@ -421,6 +426,7 @@ func introspectLegacyLQA(token string) *IntrospectResponse {
 		Scopes:    scopeList,
 		Scope:     strings.Join(scopeList, " "),
 		TokenType: "pat",
+		Aud:       patIntrospectAud(),
 		Exp:       exp,
 		Source:    "legacy-lqa",
 	}
@@ -462,8 +468,10 @@ func introspectNative(token string) *IntrospectResponse {
 		Role     string
 		Status   string
 		Username *string
+		// EmailVerified is read here, once, with the rest of the owner row.
+		EmailVerified bool
 	}
-	common.DB.Raw(`SELECT id, email, name, role, status, username FROM users WHERE id = ? LIMIT 1`,
+	common.DB.Raw(`SELECT id, email, name, role, status, username, email_verified FROM users WHERE id = ? LIMIT 1`,
 		row.UserID).Scan(&u)
 	if reason, ok := ownerRejection(u.ID == "", u.Status); ok {
 		// Orphans should be rare -- AdminUsersDelete removes a user's tokens in
@@ -496,8 +504,10 @@ func introspectNative(token string) *IntrospectResponse {
 		Scopes:        scopes,
 		Scope:         strings.Join(scopes, " "),
 		TokenType:     "pat",
+		Aud:           patIntrospectAud(),
 		Exp:           exp,
 		Source:        "native",
+		EmailVerified: &u.EmailVerified,
 	}
 }
 
@@ -534,9 +544,13 @@ func introspectJWT(token, audience string) *IntrospectResponse {
 		return &IntrospectResponse{Active: false, Reason: "session revoked"}
 	}
 	scopes := common.ExpandFlowmeshScopes(strings.Fields(claims.Scopes))
-	var posix struct{ Username *string }
-	common.DB.Raw(`SELECT username FROM users WHERE id = ? LIMIT 1`, claims.Subject).Scan(&posix)
+	var posix struct {
+		Username      *string
+		EmailVerified bool
+	}
+	common.DB.Raw(`SELECT username, email_verified FROM users WHERE id = ? LIMIT 1`, claims.Subject).Scan(&posix)
 	return &IntrospectResponse{
+		EmailVerified: &posix.EmailVerified,
 		Active:        true,
 		PosixUsername: posix.Username,
 		Sub:           claims.Subject,
@@ -658,3 +672,8 @@ func ownerRejection(missing bool, status string) (string, bool) {
 	}
 	return "", false
 }
+
+// patIntrospectAud: a PAT is platform-general, so its introspection reports the
+// general audience (what every session JWT carries). Informational: PAT
+// acceptance is unchanged, but a consumer that allowlists `aud` now sees one.
+func patIntrospectAud() []string { return []string{common.AudienceEcosystem} }

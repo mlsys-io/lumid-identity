@@ -146,11 +146,11 @@ func toolSaveArtifact(userID string, args map[string]any) (map[string]any, bool)
 	srcTool, _ := args["source_tool"].(string)
 
 	title = strings.TrimSpace(title)
-	content = strings.TrimSpace(content)
+	// Content is kept byte for byte: a patch or a file loses meaning when its last newline is cut.
 	if title == "" {
 		return map[string]any{"error": "title required"}, false
 	}
-	if content == "" {
+	if strings.TrimSpace(content) == "" {
 		return map[string]any{"error": "content required"}, false
 	}
 	kind, kindOK := normalizeArtifactKind(kind)
@@ -216,10 +216,20 @@ func MeArtifactsList(c *gin.Context) {
 
 // MeArtifactGet — GET /api/v1/me/artifacts/:id. Full envelope incl. content.
 func MeArtifactGet(c *gin.Context) {
-	userID, ok := currentUserID(c)
+	// Also a command service's bearer (aud lumid-measure, me_measure_command.go):
+	// a grader running AS the caller reads the deliverable the caller's run
+	// saved. Read-only, this one route, still only the caller's own rows, and
+	// only while that command's measurement is queued or running.
+	userID, ok := measureCaller(c)
 	if !ok {
 		fail(c, http.StatusUnauthorized, 1003, "not authenticated")
 		return
+	}
+	if cl := commandBearerClaims(c); cl != nil {
+		if why := commandSpendRefusal(cl.RunID); why != "" {
+			fail(c, http.StatusUnauthorized, 1003, "this command's measurement has ended")
+			return
+		}
 	}
 	id := c.Param("id")
 	if !artifactIDRe.MatchString(id) {
@@ -301,12 +311,12 @@ func MeArtifactCreate(c *gin.Context) {
 		return
 	}
 	title := strings.TrimSpace(body.Title)
-	content := strings.TrimSpace(body.Content)
+	content := body.Content // kept byte for byte (see toolSaveArtifact)
 	if title == "" {
 		fail(c, http.StatusBadRequest, 1400, "title required")
 		return
 	}
-	if content == "" {
+	if strings.TrimSpace(content) == "" {
 		fail(c, http.StatusBadRequest, 1400, "content required")
 		return
 	}

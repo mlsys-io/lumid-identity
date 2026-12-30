@@ -292,6 +292,7 @@ func runRowFromStore(r models.MeAppRun) (RunRow, bool) {
 	var m map[string]any
 	if r.Metrics != "" && json.Unmarshal([]byte(r.Metrics), &m) == nil {
 		row.Version = runVersionOf(map[string]any{"metrics": m})
+		row.setProvenance(provenanceOf(m))
 		// SPECIFIC BEATS TERSE — and this used to run the other way round:
 		// `outcome` ("bad_cases") overwrote a step error already found above,
 		// replacing the CAUSE with its CATEGORY.
@@ -323,8 +324,23 @@ func mergeRunRows(disk, db []RunRow) []RunRow {
 			ver[d.RunID] = d.Version
 		}
 	}
+	prov := make(map[string]RunRow, len(db))
+	for _, d := range db {
+		prov[d.RunID] = d
+	}
 	out := disk
 	for i := range out {
+		if d, ok := prov[out[i].RunID]; ok {
+			if out[i].Git == nil {
+				out[i].Git = d.Git
+			}
+			if out[i].Inputs == nil {
+				out[i].Inputs = d.Inputs
+			}
+			if out[i].Client == "" {
+				out[i].Client = d.Client
+			}
+		}
 		if out[i].Version == "" {
 			out[i].Version = ver[out[i].RunID]
 		}

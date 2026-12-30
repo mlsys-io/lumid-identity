@@ -224,6 +224,11 @@ type appFileOverlayEntry struct {
 	Deleted  bool
 	IntentID string
 	At       time.Time
+	// written: the newest write of this path is one whose bytes the payload does not
+	// hold (a layout-v2 split save, see splitWriteOf). It hides older overlays of the
+	// path while precedence is decided, and is then dropped: the reader goes on to the
+	// scheduler's echo or the repo, which have what landed.
+	written bool
 }
 
 // appFileOverlayScan bounds how many recent write rows a read looks at. Each
@@ -340,12 +345,15 @@ func overlaysFromIntents(writes, resets []models.MeAppIntent, app string) map[st
 		if p.Path != "" {
 			files = append(files, p.afwFile)
 		}
+		splitPaths, split := splitWriteOf(w.Result)
+		// newer reports whether this write is the newest seen so far for rel.
+		newer := func(rel string) bool {
+			cur, has := out[rel]
+			return !has || w.CompletedAt.After(cur.At)
+		}
 		for _, f := range files {
 			rel := normAppFileRel(f.Path)
-			if rel == "" {
-				continue
-			}
-			if cur, has := out[rel]; has && !w.CompletedAt.After(cur.At) {
+			if rel == "" || !newer(rel) {
 				continue
 			}
 			out[rel] = appFileOverlayEntry{
@@ -353,10 +361,50 @@ func overlaysFromIntents(writes, resets []models.MeAppIntent, app string) map[st
 				Deleted:  f.Op == "delete",
 				IntentID: w.ID,
 				At:       *w.CompletedAt,
+				// On a split save the spec text sent is not what landed: the scheduler wrote the
+				// workflows/ and experiments/ files it is made of and echoed the merged spec.
+				written: split && rel == appFileSpecRel,
+			}
+		}
+		for _, sp := range splitPaths {
+			if rel := normAppFileRel(sp); rel != "" && newer(rel) {
+				out[rel] = appFileOverlayEntry{IntentID: w.ID, At: *w.CompletedAt, written: true}
 			}
 		}
 	}
+	for rel, e := range out {
+		if e.written {
+			delete(out, rel)
+		}
+	}
 	return out
+}
+
+// splitWriteOf reads an app_file_write's stored result. A save of the whole spec on a
+// layout-v2 app (LumidOS v0.4.216+, sdk/apps/layout_split.py) is split by the scheduler
+// into the files the spec is made of; it answers {ok, files, split: [paths], sha: <merged
+// spec sha>}, or {ok, unchanged: true, sha} when nothing differed. Either way the spec
+// text in the payload is Studio's rendering of the merged spec, never a file on disk, and
+// serving it as an overlay made GET /config hash to a sha the scheduler never has: every
+// save after the first conflicted (2026-12-20, ylu onboarding fork). `sha` alone is no
+// sign of a split: a v1 single-file write answers with the written file's sha too.
+func splitWriteOf(result string) (paths []string, split bool) {
+	if result == "" {
+		return nil, false
+	}
+	var env struct {
+		Data struct {
+			Split     *[]string `json:"split"`
+			Unchanged bool      `json:"unchanged"`
+		} `json:"data"`
+	}
+	if json.Unmarshal([]byte(result), &env) != nil {
+		return nil, false
+	}
+	if env.Data.Split != nil {
+		return *env.Data.Split, true
+	}
+	return nil, env.Data.Unchanged
 }
 
 // appFileOverlay returns the applied-but-unpublished state of one file.

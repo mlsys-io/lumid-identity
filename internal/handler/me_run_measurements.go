@@ -225,6 +225,10 @@ func measurementRow(req models.MeasureRequest, row models.MeasureResult) gin.H {
 	return e
 }
 
+// measureNestDepth: how deep a run's measurements are followed (the run's own,
+// then what a command service among them asked for).
+const measureNestDepth = 3
+
 // MeRunMeasurements: GET /me/runs/measurements — a run's measurements, oldest first.
 func MeRunMeasurements(c *gin.Context) {
 	sub, authed := currentUserID(c)
@@ -265,23 +269,50 @@ func MeRunMeasurements(c *gin.Context) {
 	seen := map[string]bool{}
 	admin := isAdminRole(currentUserRole(c))
 	placed := 0 // at most a few FlowMesh reads per call
-	for _, r := range reqs {
-		if seen[r.Key] {
-			continue
-		}
-		seen[r.Key] = true
-		var row models.MeasureResult
-		if common.DB.First(&row, "mkey = ?", r.Key).Error != nil {
-			continue
-		}
-		e := measurementRow(r, row)
-		if placed < 3 {
-			if p := runningPlacement(c, row, admin); p != nil {
-				e["placement"] = p
-				placed++
+	// A command service that measures with another service (grade_tweets asks
+	// quant-research.backtest) files that request under its own run id,
+	// "cmd:<its key>". Those are part of this run too: listed after the one that
+	// asked, marked with it (via), two levels deep at most.
+	via := map[string]string{}
+	for depth, level := 0, reqs; len(level) > 0 && depth < measureNestDepth; depth++ {
+		var parents []string
+		for _, r := range level {
+			if !seen[r.Key] {
+				parents = append(parents, appCommandRunPrefix+r.Key)
 			}
 		}
-		items = append(items, e)
+		var next []models.MeasureRequest
+		for _, r := range level {
+			if seen[r.Key] {
+				continue
+			}
+			seen[r.Key] = true
+			var row models.MeasureResult
+			if common.DB.First(&row, "mkey = ?", r.Key).Error != nil {
+				continue
+			}
+			// A command's own model calls are its cost, already summed on its row
+			// (llm_so_far, cost), not a service it used: one row per call would bury the list.
+			if depth > 0 && row.Instrument == llmInstrument {
+				continue
+			}
+			e := measurementRow(r, row)
+			if v := via[r.RunID]; v != "" {
+				e["via"] = v
+			}
+			if placed < 3 {
+				if p := runningPlacement(c, row, admin); p != nil {
+					e["placement"] = p
+					placed++
+				}
+			}
+			items = append(items, e)
+			via[appCommandRunPrefix+r.Key] = fmt.Sprint(e["instrument"])
+		}
+		if len(parents) > 0 {
+			common.DB.Where("user_sub = ? AND run_id IN ?", sub, parents).Order("id").Limit(200).Find(&next)
+		}
+		level = next
 	}
 	out := gin.H{"run_id": runID, "items": items}
 	// The run's steps as they go (LumidOS pushes them; see run_progress.go).

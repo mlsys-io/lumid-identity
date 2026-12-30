@@ -94,9 +94,14 @@ func main() {
 	// The service line's dispatcher: admits whoever's turn it is, advances
 	// admitted measurements, drops abandoned ones (service_line.go).
 	handler.StartServiceLineLoop()
+	// Sandbox sessions' reaper (off unless sessions or a sandbox measure canary are on).
+	handler.StartSandboxSessionReaper()
 
 	// Sweep expired auto-minted claude-sandbox PATs hourly.
 	handler.StartClaudeSandboxPATSweep()
+
+	// Archive or delete stale cc/<thread> branches on users' app repos (every 6 h).
+	handler.StartChatBranchSweep()
 
 	// Delete long-expired rows from `sessions`. Nothing pruned that table: it had
 	// reached 238,758 rows of which 238,732 were expired, i.e. 26 live sessions

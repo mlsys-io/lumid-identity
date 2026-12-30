@@ -28,6 +28,7 @@ var AllTables = []interface{}{
 	&MicrosoftGrant{},
 	&MicrosoftGrantPending{},
 	&GpuRental{},
+	&SandboxSession{},
 	&MeAppIntent{},
 	&MeAppSignal{},
 	&MeAppRun{},
@@ -64,6 +65,8 @@ var AllTables = []interface{}{
 	&ClaudeFingerprintObservation{},
 	&ClaudeFieldPresenting{},
 	&MeChat{},
+	&XpioEvent{},
+	&XpioAppHead{},
 	&MeDraft{},
 	&MePersona{},
 	&ClaudePool{},
@@ -75,6 +78,7 @@ var AllTables = []interface{}{
 	&TokenLifetime{},
 	&TokenHourlyTotals{},
 	&RunCredential{},
+	&MeGuideProgress{},
 }
 
 func AutoMigrate(db *gorm.DB) error {

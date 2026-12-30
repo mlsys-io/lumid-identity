@@ -142,9 +142,20 @@ func withPoolAccess(ctx context.Context, pa poolAccess) context.Context {
 // openrouter_policy.go sends the same).
 const lumidLLMOpenRouterHeader = "X-Lumid-Openrouter"
 
-// applyOpenRouterPolicy sets the veto on a request to lumid-llm when the
-// caller's pool has OpenRouter off. No verdict on ctx (a background job with
-// no user) leaves the request as it was.
+// lumidLLMOpenRouterAllow is the delegate-stated verdict (lumid-llm accepts it
+// only from LUMID_LLM_OPENROUTER_DELEGATES; from anyone else it is ignored).
+const lumidLLMOpenRouterAllow = "allow"
+
+// applyOpenRouterPolicy sets the OpenRouter verdict on a request to lumid-llm.
+//
+// Chatbox turns are the one caller that must not be vetoed by a user's pool
+// switch: the deepseek/qwen chips are served from the SoC (tier 0) first, and
+// when its line is full (queue/concurrency roof) the turn spills to OpenRouter
+// rather than making an ordinary user wait or fail. The gateway only spills on
+// those roofs / an unhealthy backend, and only for ids in its OpenRouter map,
+// so this does not open any other model. The pool's allow_openrouter switch
+// still governs claude-proxy / lum.id/code; it no longer vetoes the chatbox.
+// No verdict on ctx (a background job with no user) leaves the request alone.
 func applyOpenRouterPolicy(req *http.Request) {
 	req.Header.Del(lumidLLMOpenRouterHeader)
 	pa, ok := req.Context().Value(poolAccessCtxKey{}).(poolAccess)
@@ -152,6 +163,6 @@ func applyOpenRouterPolicy(req *http.Request) {
 		return
 	}
 	if strings.HasPrefix(req.URL.String(), lumidLLMBase()) {
-		req.Header.Set(lumidLLMOpenRouterHeader, "deny")
+		req.Header.Set(lumidLLMOpenRouterHeader, lumidLLMOpenRouterAllow)
 	}
 }

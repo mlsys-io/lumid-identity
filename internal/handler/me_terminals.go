@@ -10,6 +10,7 @@ package handler
 //	POST   /me/terminals/:id/requests/:rid  PAT with mcp
 //	DELETE /me/terminals/:id                PAT with mcp, or browser
 //	GET    /me/apps/:app/work               PAT with mcp, or browser
+//	POST   /me/deliveries/:run/approve      signed-in browser ONLY, admin (me_work_approve.go)
 //
 // Everything lives in Redis under the caller's sub (me_terminals_store.go), so
 // another user's terminal or request is simply not there: 404. A request carries a
@@ -68,6 +69,7 @@ func registerTerminalRoutes(v1 *gin.RouterGroup) {
 	g.POST("/terminals/:id/requests/:rid", MeTerminalRequestDone)
 	g.DELETE("/terminals/:id", MeTerminalDelete)
 	g.GET("/apps/:app/work", MeAppWork)
+	g.POST("/deliveries/:run/approve", MeDeliveryApprove)
 }
 
 // ── who may call ─────────────────────────────────────────────────────────────

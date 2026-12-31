@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gin-gonic/gin"
 )
@@ -42,9 +43,20 @@ type experimentMetric struct {
 	HigherIsBetter *bool  `json:"higher_is_better,omitempty"`
 }
 
+// experimentTitle is one line of at most 200 characters: findings take their
+// titles from reports and checks, and the title is shown in lists.
+func experimentTitle(s string) string {
+	s = strings.Join(strings.FieldsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || !unicode.IsPrint(r) }), " ")
+	if r := []rune(s); len(r) > 200 {
+		s = strings.TrimSpace(string(r[:199])) + "…"
+	}
+	return s
+}
+
 type experimentWriteBody struct {
 	ID          string            `json:"id"`
 	Loop        string            `json:"loop"`
+	Title       string            `json:"title,omitempty"`
 	Kind        string            `json:"kind,omitempty"`
 	Description string            `json:"description,omitempty"`
 	Hypothesis  string            `json:"hypothesis,omitempty"`
@@ -339,7 +351,9 @@ func MeAppExperimentUpsert(c *gin.Context) {
 		"metric":     body.Metric,
 	}
 	for k, v := range map[string]any{
-		"kind": body.Kind, "description": body.Description, "hypothesis": body.Hypothesis,
+		// Without one, the scheduler keeps the title that the experiment has.
+		"title": experimentTitle(body.Title),
+		"kind":  body.Kind, "description": body.Description, "hypothesis": body.Hypothesis,
 		"dataset_id": body.DatasetID, "success_criteria": body.Criteria,
 	} {
 		if s, _ := v.(string); s != "" {

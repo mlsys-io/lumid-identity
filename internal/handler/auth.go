@@ -426,8 +426,8 @@ func setSessionCookie(c *gin.Context, token string, exp time.Time) {
 	//     flow needs this). SameSite=None REQUIRES Secure per the
 	//     modern cookie spec, so dev http://localhost stays Lax to
 	//     avoid the "SameSite=None without Secure" browser reject.
-	//     CSRF risk mitigated by the explicit CORS allowlist (xp.io
-	//     + lum.id only) and the per-PAT-scope gates on /me/*.
+	//     So the browser sends it with requests from ANY website: CORS
+	//     only hides the answer. WritesFromOurPages refuses the write.
 	secure := !strings.HasPrefix(config.G.App.Issuer, "http://")
 	sameSite := http.SameSiteLaxMode
 	if secure {

@@ -252,3 +252,29 @@ func TestSandboxWriteScopeGrantable(t *testing.T) {
 		}
 	}
 }
+
+// lqt:trading reads other tenants' strategies, so only an admin may put it on a token.
+func TestLqtTradingIsAdminOnly(t *testing.T) {
+	const s = "lqt:trading"
+	for _, role := range []string{"admin", "super_admin"} {
+		if !canGrant(models.User{Role: role, Status: "active"}, nil, s) {
+			t.Fatalf("an active %s must be able to mint %q", role, s)
+		}
+		if canGrant(models.User{Role: role, Status: "suspended"}, nil, s) {
+			t.Fatalf("a suspended %s must not be able to mint %q", role, s)
+		}
+	}
+	for _, role := range []string{"user", ""} {
+		if canGrant(models.User{Role: role, Status: "active"}, nil, s) {
+			t.Fatalf("role %q must not be able to mint %q", role, s)
+		}
+	}
+	if svc, _ := parseScope(s); svc != "" {
+		t.Fatalf("%q must stay opaque to parseScope, got service %q", s, svc)
+	}
+	for tag := range adminOnlyCapabilities {
+		if !capabilityScopes[tag] {
+			t.Fatalf("admin-only tag %q is not on the allowlist", tag)
+		}
+	}
+}

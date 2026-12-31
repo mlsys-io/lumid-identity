@@ -9,7 +9,8 @@ package handler
 // Admins only: the pull request numbers in a work report are the caller's own
 // words, and some of these repositories are private.
 //
-// The pod's own account may only get and list these runs. Without that right, or
+// The pod's own account may read these runs, and open the gate of one
+// (me_work_approve.go). Without that right, or
 // outside the cluster, there is no delivery to show, and /work answers as before.
 
 import (
@@ -17,9 +18,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -39,6 +38,7 @@ type workDelivery struct {
 	State  string         `json:"state"` // running waiting done failed stopped
 	Trial  bool           `json:"trial"` // it only says what it would do; nothing is shipped
 	Commit string         `json:"commit"`
+	Run    string         `json:"run"`    // its name, to approve it by
 	Detail string         `json:"detail"` // why it failed
 	Steps  []deliveryStep `json:"steps"`
 	AsOf   string         `json:"as_of"`
@@ -118,6 +118,7 @@ func (n argoNode) result() string {
 
 type argoRun struct {
 	Metadata struct {
+		Name      string `json:"name"`
 		CreatedAt string `json:"creationTimestamp"`
 	} `json:"metadata"`
 	Spec struct {
@@ -166,8 +167,8 @@ func readDelivery(r argoRun) (key string, d workDelivery, ok bool) {
 		return "", d, false
 	}
 	pr, _ := strconv.Atoi(m[2])
-	d.Commit = m[3]
-	// The pipeline has only a trial mode today. A live run will have to say that it is one.
+	d.Commit, d.Run = m[3], r.Metadata.Name
+	// A run that ships says so.
 	d.Trial = !strings.Contains(byStep["validate"].result(), ", mode live")
 	d.AsOf = latest
 	switch r.Status.Phase {
@@ -285,33 +286,14 @@ var clusterHTTP = sync.OnceValues(func() (*http.Client, error) {
 })
 
 func fetchDeliveryRuns() ([]byte, error) {
-	host, port := os.Getenv("KUBERNETES_SERVICE_HOST"), os.Getenv("KUBERNETES_SERVICE_PORT")
-	if host == "" {
-		return nil, errors.New("not in a cluster")
-	}
-	client, err := clusterHTTP()
-	if err != nil {
-		return nil, err
-	}
-	tok, err := os.ReadFile(saDir + "/token") // read each time: the cluster replaces it
-	if err != nil {
-		return nil, err
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), deliveryWait)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://"+host+":"+port+"/apis/argoproj.io/v1alpha1/namespaces/argo-workflows/workflows?limit=500", nil)
+	code, body, err := clusterCall(ctx, http.MethodGet, deliveryPath+"?limit=500", "", nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tok)))
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("the cluster answered %d", code)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("the cluster answered %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, deliveryMaxBytes))
+	return body, nil
 }

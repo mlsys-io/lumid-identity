@@ -2,8 +2,6 @@ package handler
 
 import (
 	"net/http"
-	"os"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -18,17 +16,7 @@ import (
 // browsers reject anyway. The Vary header keeps CDNs honest if any
 // front-of-origin caching appears.
 func meCORS() gin.HandlerFunc {
-	allowed := os.Getenv("ME_CORS_ALLOWED_ORIGINS")
-	if allowed == "" {
-		allowed = "https://xp.io,https://lum.id,https://lumid.market,https://lumid.market:2443,http://localhost:3000,http://localhost:5173,http://localhost:13080"
-	}
-	set := map[string]bool{}
-	for _, o := range strings.Split(allowed, ",") {
-		o = strings.TrimSpace(o)
-		if o != "" {
-			set[o] = true
-		}
-	}
+	set := ourOrigins()
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
 		if origin != "" && set[origin] {
@@ -72,7 +60,7 @@ func Register(r *gin.Engine) {
 	// session-bearer/forgot-password/reset-password just as much as the
 	// /me/* write endpoints. Allowlist is bounded (xp.io + lum.id +
 	// localhost dev); see meCORS() for the source-of-truth list.
-	v1 := r.Group("/api/v1", meCORS())
+	v1 := r.Group("/api/v1", meCORS(), WritesFromOurPages())
 	{
 		// Catch-all OPTIONS for the v1 surface. meCORS aborts with
 		// 204 + allow headers before this handler runs, so the inner

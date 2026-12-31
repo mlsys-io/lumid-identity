@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -422,6 +423,12 @@ func MeAppNew(c *gin.Context) {
 	// the starter's name) and fields carries the form's values.
 	for k, v := range fromTemplate {
 		payload[k] = v
+	}
+	// A deleted app of this name leaves its branch heads behind, and the new app would show their commit and age until its
+	// own first push arrives. Published tags stay: people who installed that app still follow them.
+	if err := common.DB.Where("owner_sub = ? AND app = ? AND ref LIKE ?", userID, name, "refs/heads/%").
+		Delete(&models.XpioAppHead{}).Error; err != nil {
+		log.Printf("new app %s: old heads kept: %v", name, err)
 	}
 	intentID := writeIntentDirect(userID, "new_app", payload)
 	if intentID == "" {

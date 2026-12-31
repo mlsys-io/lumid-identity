@@ -764,6 +764,20 @@ var capabilityScopes = map[string]bool{
 	// level from "run", so this stays out of the access matrix; lumid:write
 	// stays gated because a PAT carrying it can mint more PATs.
 	"lumid:run": true,
+
+	// Read every tenant's LQT strategies and run records, not only your own. FinData
+	// takes it as the mark of an LQT platform service. No bare service level carries
+	// it, and "lqt:trading" is not a (service, level) pair to parseScope, so until
+	// 2026-12-31 nobody could mint it, admins included, and replacing the mailbox
+	// service's token needed a database edit. Admins only: see adminOnlyCapabilities.
+	"lqt:trading": true,
+}
+
+// adminOnlyCapabilities are the tags on the allowlist that reach past the caller's
+// own data. canGrant refuses them to everybody below admin, so the token page does
+// not offer them either.
+var adminOnlyCapabilities = map[string]bool{
+	"lqt:trading": true,
 }
 
 // capabilityCatalog is capabilityScopes made SERVABLE: the same allowlist, plus
@@ -798,6 +812,8 @@ var capabilityCatalog = []capabilityInfo{
 		"Read and push your apps' git repos on xp.io, including private ones."},
 	{"lqt:strategy", "LQT strategy deploy",
 		"Submit and deploy your own LQT strategies (the strategy.deploy mailbox topic). Confers no admin and no real-trade — live trading is gated separately."},
+	{"lqt:trading", "LQT platform service",
+		"Read every tenant's LQT strategies and run records. For Lumid's own LQT services; admins only."},
 	{"lqt:universe:refresh", "LQT universe refresh",
 		"Trigger a monitored-universe refresh (the universe.refresh mailbox topic). Nothing else."},
 	{"findata:sql", "FinData warehouse SQL",
@@ -858,8 +874,9 @@ func init() {
 }
 
 // isCapabilityScope reports whether a raw scope is an opaque LQT-style
-// capability tag on the allowlist (see capabilityScopes). Such scopes are
-// grantable by any active authenticated user and carry no platform access.
+// capability tag on the allowlist (see capabilityScopes). Such scopes carry no
+// platform access and, except adminOnlyCapabilities, are grantable by any active
+// authenticated user.
 func isCapabilityScope(rawScope string) bool {
 	return capabilityScopes[rawScope]
 }
@@ -874,6 +891,9 @@ func canGrant(u models.User, toks []models.Token, rawScope string) bool {
 	// ignores them, so computeAccess is unchanged) and are enforced by the
 	// downstream consumer. This is strictly additive to the matrix logic below.
 	if isCapabilityScope(rawScope) {
+		if adminOnlyCapabilities[rawScope] && u.Role != "admin" && u.Role != "super_admin" {
+			return false
+		}
 		return u.Status == "active"
 	}
 	// "claude-pool:<id>" — see isClaudePoolScope (claude_pool_admin.go).

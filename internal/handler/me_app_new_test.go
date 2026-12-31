@@ -75,6 +75,36 @@ func TestNewAppQueuesACreateAndRefusesBadNamesAndDuplicates(t *testing.T) {
 	}
 }
 
+func TestNewAppForgetsTheBranchHeadsOfADeletedOneByThatName(t *testing.T) {
+	db := setupIntentDB(t)
+	if err := db.AutoMigrate(&models.MeAppSpec{}, &models.XpioAppHead{}); err != nil {
+		t.Fatal(err)
+	}
+	const sub, other = "u-newapp-heads", "u-newapp-other"
+	clean := func() { db.Where("owner_sub IN ?", []string{sub, other}).Delete(&models.XpioAppHead{}) }
+	clean()
+	t.Cleanup(clean)
+	for _, h := range [][3]string{{sub, "again", "refs/heads/main"}, {sub, "again", "refs/tags/v0.1.0"},
+		{sub, "another", "refs/heads/main"}, {other, "again", "refs/heads/main"}} {
+		if err := db.Create(&models.XpioAppHead{Repo: h[0] + "/" + h[1], Ref: h[2], App: h[1], OwnerSub: h[0],
+			HeadSha: "abc", PushedAt: time.Now().Add(-24 * time.Hour)}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, out := newAppDo(t, newAppRouter(), "/me/apps/new", `{"name":"again"}`, queueTestToken(t, sub)); code != http.StatusAccepted {
+		t.Fatalf("create: %d %v", code, out)
+	}
+	var left []models.XpioAppHead
+	db.Where("owner_sub IN ?", []string{sub, other}).Find(&left)
+	got := map[string]bool{}
+	for _, h := range left {
+		got[h.Repo+" "+h.Ref] = true
+	}
+	if len(got) != 3 || got[sub+"/again refs/heads/main"] {
+		t.Errorf("only the old main of this person's app should go, left: %v", got)
+	}
+}
+
 func TestAFailedCreateLeavesNoCard(t *testing.T) {
 	rows := []models.MeAppIntent{{Action: "new_app", Status: "failed", Payload: `{"as":"nope-app"}`, Result: `{"ok":false,"error":"x"}`, CreatedAt: time.Now()}}
 	if cards := cardsFromIntents(rows, map[string]bool{}); len(cards) != 0 {

@@ -230,9 +230,10 @@ func assignableAccounts(poolID string) ([]string, error) {
 }
 
 // accountQuota is the placement-relevant slice of an account's quota state.
-// `known` is false when there is no snapshot or it has gone stale — in that
-// case the account is treated as SERVABLE, because lease-time will re-probe it
-// and a missing snapshot must never be read as "exhausted".
+// `known` is false when there is no snapshot, or when it has gone stale without
+// showing a spent window — in that case the account is treated as SERVABLE,
+// because lease-time will re-probe it and a missing snapshot must never be read
+// as "exhausted".
 type accountQuota struct {
 	pct5, pct7 float64
 	known      bool
@@ -251,13 +252,31 @@ func accountQuotas(accounts []string) map[string]accountQuota {
 			out[a] = accountQuota{} // unknown -> servable
 			continue
 		}
-		if time.Since(snap.Ts) >= quotaCacheTTL {
-			out[a] = accountQuota{} // stale -> unknown -> servable
-			continue
-		}
-		out[a] = accountQuota{pct5: snap.FiveHourPct, pct7: snap.SevenDayPct, known: true}
+		out[a] = quotaFromSnapshot(&snap, time.Now())
 	}
 	return out
+}
+
+// quotaFromSnapshot is what placement may believe of an account's last snapshot.
+//
+// A fresh one is taken as it is. From a stale one only a spent window is kept,
+// and only until that window resets: usage never falls before then, so "98 %,
+// resets on Saturday" is still true on Thursday (see exhaustedSnapshotStillTrue,
+// which the lease uses). Nobody is served by a spent account, so its snapshots
+// are often stale; reading those as "unknown, so servable" made such accounts
+// come and go as placement targets from one tick to the next (2027-01-01).
+func quotaFromSnapshot(snap *models.ClaudeQuotaSnapshot, now time.Time) accountQuota {
+	if now.Sub(snap.Ts) < quotaCacheTTL {
+		return accountQuota{pct5: snap.FiveHourPct, pct7: snap.SevenDayPct, known: true}
+	}
+	var q accountQuota
+	if snap.FiveHourPct >= nearExhaustCeiling && models.ResetAt(snap.FiveHourReset).After(now) {
+		q.pct5, q.known = snap.FiveHourPct, true
+	}
+	if snap.SevenDayPct >= nearExhaustCeiling && models.ResetAt(snap.SevenDayReset).After(now) {
+		q.pct7, q.known = snap.SevenDayPct, true
+	}
+	return q
 }
 
 // servableAccounts drops accounts the lease-time exhaustion valve would refuse.

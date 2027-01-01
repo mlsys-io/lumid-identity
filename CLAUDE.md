@@ -21,6 +21,13 @@ Stack-wide auth architecture, role matrix and Runmesh SSO bridge: root `/proj/CL
 
 ## Release / deploy
 
+**The usual way (since 2027-01): the Release button.** Every pull request gets a delivery run that checks it and then waits.
+On the pull request's session in Studio an admin presses **Release**; the run then merges it, cuts the next tag, and watches
+the new version until it serves. A pull request that changes `.github/` is released by hand. In the cluster this service is an
+Argo **Rollout** (blue-green), not a Deployment: a new version is tested before anybody gets it, and a failed one changes nothing.
+
+By hand, or to understand what the button does:
+
 Tag-driven and **self-deploying**: cut a `vX.Y.Z` tag → CI builds
 `ghcr.io/mlsys-io/lumid-identity:vX.Y.Z` → **Argo CD Image Updater** (semver, allow-tags
 `^v\d+\.\d+\.\d+$`) writes the resolved tag back to

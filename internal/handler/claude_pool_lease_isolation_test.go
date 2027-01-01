@@ -10,9 +10,16 @@ package handler
 // TEST_MYSQL_DSN is set.
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
+	"lumid_identity/internal/common"
 	"lumid_identity/models"
 )
 
@@ -83,5 +90,75 @@ func TestTheSharedSessionPinDoesNotCrossUsers(t *testing.T) {
 	}
 	if got := sessionPinPrefer(key, other); got != "" {
 		t.Fatalf("another user presenting the same session id was handed %q as prefer_email", got)
+	}
+}
+
+// What lets the balancer re-home somebody who is busy (activeMoves): after the
+// home changes, a conversation already open keeps its account and only a new one
+// opens on the new home. Without this, moving a busy user splits a live session
+// across two subscriptions.
+func TestANewHomeOnlyTakesNewConversations(t *testing.T) {
+	t.Setenv("IDENTITY_GRANT_KEY", strings.Repeat("ab", 32))
+	db := setupClaudePoolTestDB(t)
+	const poolID, openKey, newKey = "iso-rehome", "rehome-open-session", "rehome-new-session"
+	const oldHome, newHome = "rehome-old@example.com", "rehome-new@example.com"
+	cleanupClaudePool(t, db, poolID)
+	user := claudePoolTestUser(t, db, "rehome")
+	clean := func() {
+		db.Exec(`DELETE FROM claude_session_bindings WHERE session_key IN (?, ?)`, openKey, newKey)
+		db.Exec(`DELETE FROM claude_quota_tokens WHERE email IN (?, ?)`, oldHome, newHome)
+		db.Exec(`DELETE FROM claude_quota_snapshots WHERE email IN (?, ?)`, oldHome, newHome)
+		db.Exec(`DELETE FROM claude_user_assignments WHERE user_sub = ?`, user)
+	}
+	clean()
+	t.Cleanup(clean)
+
+	now := time.Now()
+	enc, err := common.EncryptGrant("opaque-test-token")
+	if err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+	rows := []any{
+		&models.ClaudePool{ID: poolID, Name: "Rehome", Mode: models.ClaudePoolModeDistributed},
+		&models.ClaudePoolMember{PoolID: poolID, UserSub: user, IsPrimary: true, AddedAt: now},
+		&models.ClaudeUserAssignment{PoolID: poolID, UserSub: user, Account: newHome, Reason: "rebalance-active"},
+		&models.ClaudeSessionBinding{SessionKey: openKey, Email: oldHome, UserSub: user, CreatedAt: now, LastSeenAt: now},
+	}
+	for _, email := range []string{oldHome, newHome} {
+		rows = append(rows,
+			&models.ClaudeQuotaToken{Email: email, PoolID: poolID, ValueEncrypted: enc},
+			&models.ClaudeQuotaSnapshot{Email: email, Ts: now, Severity: "normal"})
+	}
+	for _, r := range rows {
+		if err := db.Create(r).Error; err != nil {
+			t.Fatalf("seed %T: %v", r, err)
+		}
+	}
+	lastAssignmentRunMu.Lock()
+	lastAssignmentRun[poolID] = now // keep the balancer out of this test
+	lastAssignmentRunMu.Unlock()
+
+	lease := func(session string) string {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(
+			`{"user_sub":"`+user+`","session_key":"`+session+`"}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		InternalClaudeTokenLease(c)
+		var out struct {
+			Data struct {
+				Email string `json:"email"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("lease %s: HTTP %d %v", session, w.Code, err)
+		}
+		return out.Data.Email
+	}
+	if got := lease(openKey); got != oldHome {
+		t.Fatalf("the open conversation was leased %q, want its own account %q", got, oldHome)
+	}
+	if got := lease(newKey); got != newHome {
+		t.Fatalf("a new conversation was leased %q, want the new home %q", got, newHome)
 	}
 }

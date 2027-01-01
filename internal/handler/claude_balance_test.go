@@ -2,6 +2,7 @@ package handler
 
 import (
 	"testing"
+	"time"
 
 	"lumid_identity/models"
 )
@@ -363,6 +364,95 @@ func TestSettledUsersDoNotChurnWhileAMoveIsDeferred(t *testing.T) {
 				t.Fatalf("tick %d: settled user churned to %s", tick, w.Account)
 			}
 		}
+	}
+}
+
+// --- moving users who never go quiet -----------------------------------------
+
+// The pool as it stood on 2027-01-01 (loads in millions): the two heavy users
+// share "sjo", "ac4" holds one light user, and everybody is active.
+func busyPool() placementInputs {
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	long := now.Add(-24 * time.Hour)
+	yes := map[string]bool{"ac4": true, "sjo": true, "chi": true}
+	return placementInputs{
+		ideal:      map[string]string{"heavy": "ac4", "mid": "sjo", "light": "chi"},
+		cur:        map[string]string{"heavy": "sjo", "mid": "sjo", "light": "ac4"},
+		load:       map[string]int64{"heavy": 270, "mid": 125, "light": 30},
+		valid:      yes,
+		servable:   yes,
+		active:     map[string]bool{"heavy": true, "mid": true, "light": true},
+		rebalance:  true,
+		curSkew:    100,
+		moveActive: true,
+		assignedAt: map[string]time.Time{"heavy": long, "mid": long, "light": long},
+		maxPer:     5,
+		now:        now,
+	}
+}
+
+func homesOf(writes []models.ClaudeUserAssignment) map[string]string {
+	out := map[string]string{}
+	for _, w := range writes {
+		out[w.UserSub] = w.Account
+	}
+	return out
+}
+
+func TestBusyUserMovesToAnUnusedAccount(t *testing.T) {
+	writes, deferred := placementWrites("default", busyPool())
+	got := homesOf(writes)
+	if len(writes) != 2 || got["heavy"] != "ac4" || got["light"] != "chi" || deferred != 0 {
+		t.Fatalf("writes = %+v, deferred = %d; want heavy on ac4 and light on chi", writes, deferred)
+	}
+	if writes[0].Reason != "rebalance-active" {
+		t.Fatalf("reason = %q", writes[0].Reason)
+	}
+}
+
+// `ideal` may name another account every tick. Somebody alone on an account
+// gains nothing from swapping it for an equal one, so they stay.
+func TestBusyUserDoesNotFollowADriftingIdeal(t *testing.T) {
+	in := busyPool()
+	in.cur = map[string]string{"heavy": "ac4", "mid": "sjo", "light": "chi"}
+	for _, ideal := range []map[string]string{
+		{"heavy": "chi", "mid": "ac4", "light": "sjo"},
+		{"heavy": "sjo", "mid": "chi", "light": "ac4"},
+	} {
+		in.ideal = ideal
+		if writes, deferred := placementWrites("default", in); len(writes) != 0 || deferred != 3 {
+			t.Fatalf("ideal %v: writes = %+v, deferred = %d", ideal, writes, deferred)
+		}
+	}
+}
+
+func TestBusyUserMovesAtMostOncePerCooldown(t *testing.T) {
+	in := busyPool()
+	in.assignedAt["heavy"] = in.now.Add(-activeMoveCooldown + time.Minute)
+	if writes, _ := placementWrites("default", in); homesOf(writes)["heavy"] != "" {
+		t.Fatalf("moved again inside the cooldown: %+v", writes)
+	}
+	in.assignedAt["heavy"] = in.now.Add(-activeMoveCooldown)
+	if writes, _ := placementWrites("default", in); homesOf(writes)["heavy"] != "ac4" {
+		t.Fatalf("not moved after the cooldown: %+v", writes)
+	}
+}
+
+func TestBusyMoveRespectsTheUserCap(t *testing.T) {
+	in := busyPool()
+	in.maxPer = 1
+	in.ideal["light"] = "ac4" // stays, so ac4 is full
+	if writes, deferred := placementWrites("default", in); len(writes) != 0 || deferred != 1 {
+		t.Fatalf("writes = %+v, deferred = %d; want the move held", writes, deferred)
+	}
+}
+
+// A conservative pool concentrates on purpose, so its busy users still wait.
+func TestConservativePoolStillDefersBusyUsers(t *testing.T) {
+	in := busyPool()
+	in.moveActive = false
+	if writes, deferred := placementWrites("default", in); len(writes) != 0 || deferred != 2 {
+		t.Fatalf("writes = %+v, deferred = %d", writes, deferred)
 	}
 }
 

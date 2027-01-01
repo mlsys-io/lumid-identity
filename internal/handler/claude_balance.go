@@ -64,6 +64,10 @@ const (
 	// a real conversation (reading a diff, running a build), short enough that the
 	// user cap is still enforced within an hour of a busy pool going quiet.
 	activeSessionWindow = 30 * time.Minute
+	// The shortest time between two homes for somebody who never goes quiet. Each
+	// new home adds an account their new conversations open on while the old ones
+	// finish where they are, so this bounds how many accounts one person is on.
+	activeMoveCooldown = 6 * time.Hour
 )
 
 // lastAssignmentRun is keyed per pool so one pool's TTL/skip decision never
@@ -502,6 +506,13 @@ type placementInputs struct {
 	rebalance      bool
 	sharingTooWide bool
 	curSkew        float64
+	// moveActive lets a user who never goes quiet change home (see
+	// activeMoves). Distributed pools only: a conservative pool concentrates
+	// people on purpose, so "lighter" is not an improvement there.
+	moveActive bool
+	assignedAt map[string]time.Time // when each current placement was made
+	maxPer     int                  // user cap per account; <= 0 is no cap
+	now        time.Time
 }
 
 // placementWrites decides which users to move, and reports how many moves were
@@ -524,6 +535,13 @@ type placementInputs struct {
 // re-runs on its 10-minute cadence, and the move lands as soon as the user goes
 // quiet. Only the TIMING changes.
 //
+// Somebody who runs agents around the clock never goes quiet, though. On
+// 2027-01-01 the two heaviest users shared one account while another sat at 0 %,
+// and every tick deferred the move. activeMoves lets those through when the move
+// clearly helps. It does not bring 2026-08-16 back: since 2026-08-19 each
+// session is pinned to its account (models.ClaudeSessionBinding) and the lease
+// ranks that pin ahead of the home, so a new home only takes NEW conversations.
+//
 // `initial`, `account-gone` and `exhausted` are deliberately NOT deferred —
 // those users have no stable origin to protect, because lease-time is already
 // sending them elsewhere on every request. Moving them is placement catching up
@@ -531,6 +549,7 @@ type placementInputs struct {
 func placementWrites(poolID string, in placementInputs) ([]models.ClaudeUserAssignment, int) {
 	var writes []models.ClaudeUserAssignment
 	deferred := 0
+	var busy []string // active users the balancer would like to move
 	for sub, want := range in.ideal {
 		have, placed := in.cur[sub]
 		reason := ""
@@ -566,8 +585,9 @@ func placementWrites(poolID string, in placementInputs) ([]models.ClaudeUserAssi
 			// all-paused fallback cannot produce a self-move.
 			reason = "drain"
 		case in.rebalance && have != want && in.servable[have] && in.active[sub]:
-			// Mid-session, and their current origin still works — leave them.
-			deferred++
+			// Mid-session, and their current origin still works. Settled below,
+			// once every other move is known.
+			busy = append(busy, sub)
 			continue
 		case in.rebalance && have != want:
 			// Distinguish the triggers: an operator reading the table should be
@@ -589,7 +609,58 @@ func placementWrites(poolID string, in placementInputs) ([]models.ClaudeUserAssi
 			PoolID: poolID, UserSub: sub, Account: want, Load7d: in.load[sub], Reason: reason,
 		})
 	}
-	return writes, deferred
+	moved := activeMoves(poolID, in, busy, writes)
+	return append(writes, moved...), deferred + len(busy) - len(moved)
+}
+
+// activeMoves picks which of the busy users change home now instead of waiting
+// for a quiet half hour that may never come.
+//
+// `ideal` is recomputed from a rolling 7d window and drifts, and the skew test
+// does not hold it back: one account with nobody on it keeps the skew over the
+// threshold. Following `ideal` blindly would therefore walk a busy user across
+// the pool. So a move must
+//
+//   - leave the busier of the two accounts less loaded than it was, counting the
+//     moves already made this tick. With steady loads that cannot go in circles;
+//   - respect the user cap on the new account; and
+//   - come at least activeMoveCooldown after the user's last placement.
+func activeMoves(poolID string, in placementInputs, busy []string, writes []models.ClaudeUserAssignment) []models.ClaudeUserAssignment {
+	if !in.moveActive || len(busy) == 0 {
+		return nil
+	}
+	home := make(map[string]string, len(in.cur))
+	for sub, acct := range in.cur {
+		home[sub] = acct
+	}
+	for _, w := range writes {
+		home[w.UserSub] = w.Account
+	}
+	tot, cnt := map[string]int64{}, map[string]int{}
+	for sub, acct := range home {
+		tot[acct] += in.load[sub]
+		cnt[acct]++
+	}
+	sort.Slice(busy, func(i, j int) bool { // heaviest first, same order on every replica
+		if in.load[busy[i]] != in.load[busy[j]] {
+			return in.load[busy[i]] > in.load[busy[j]]
+		}
+		return busy[i] < busy[j]
+	})
+	var out []models.ClaudeUserAssignment
+	for _, sub := range busy {
+		have, want, load := in.cur[sub], in.ideal[sub], in.load[sub]
+		if tot[want]+load >= tot[have] || (in.maxPer > 0 && cnt[want] >= in.maxPer) ||
+			in.now.Sub(in.assignedAt[sub]) < activeMoveCooldown {
+			continue
+		}
+		tot[have], tot[want] = tot[have]-load, tot[want]+load
+		cnt[have], cnt[want] = cnt[have]-1, cnt[want]+1
+		out = append(out, models.ClaudeUserAssignment{
+			PoolID: poolID, UserSub: sub, Account: want, Load7d: load, Reason: "rebalance-active",
+		})
+	}
+	return out
 }
 
 // activeUsers reports who has made a pooled request within `window`, i.e. who is
@@ -835,8 +906,10 @@ func ensurePoolAssignments(pool models.ClaudePool, force bool) error {
 		var existing []models.ClaudeUserAssignment
 		common.DB.Where("pool_id = ?", poolID).Find(&existing)
 		cur := make(map[string]string, len(existing))
+		assignedAt := make(map[string]time.Time, len(existing))
 		for _, e := range existing {
 			cur[e.UserSub] = e.Account
+			assignedAt[e.UserSub] = e.AssignedAt
 		}
 		valid := make(map[string]bool, len(accounts))
 		for _, a := range accounts {
@@ -945,11 +1018,16 @@ func ensurePoolAssignments(pool models.ClaudePool, force bool) error {
 			rebalance:      rebalance,
 			sharingTooWide: sharingTooWide,
 			curSkew:        curSkew,
+			moveActive:     pool.Mode != models.ClaudePoolModeConservative,
+			assignedAt:     assignedAt,
+			maxPer:         maxPer,
+			now:            time.Now(),
 		})
 		if deferred > 0 {
 			// Visible on purpose: while this is non-zero the cap may read as
 			// violated on the dashboard and that is the intended state, not a
-			// stuck balancer. It clears on its own as those users go quiet.
+			// stuck balancer. It clears as those users go quiet, or when a move
+			// starts to pay (see activeMoves).
 			log.Printf("claude-pool[%s]: deferred %d mid-session move(s) to the next tick (skew %.2f, cap-wide %v)", poolID, deferred, curSkew, sharingTooWide)
 		}
 		if len(writes) == 0 {

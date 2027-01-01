@@ -43,10 +43,14 @@ const (
 // recomputes it at read time so the >48h "stale" verdict stays live even for
 // a cached doc.
 type loopsSummaryDoc struct {
-	GeneratedAt  time.Time      `json:"generated_at"`
-	OperatorHome string         `json:"operator_home"`
-	Loops        []loopRow      `json:"loops"`
-	Apps         []appGitStatus `json:"apps"`
+	GeneratedAt  time.Time `json:"generated_at"`
+	OperatorHome string    `json:"operator_home"`
+	// Which part of the scheduler this is (LumidOS v0.4.227+). Each part owns its
+	// own tenants and publishes only those, so each has its own cached doc.
+	ShardIndex int            `json:"shard_index"`
+	ShardCount int            `json:"shard_count"`
+	Loops      []loopRow      `json:"loops"`
+	Apps       []appGitStatus `json:"apps"`
 }
 
 // loopStatusFor is the single source of the per-loop status verdict, shared by
@@ -90,7 +94,7 @@ func InternalLoopsSummary(c *gin.Context) {
 	}
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 500*time.Millisecond)
 	defer cancel()
-	if err := common.Redis.Set(ctx, loopsSummaryKey, body, loopsSummaryTTL).Err(); err != nil {
+	if err := common.Redis.Set(ctx, loopsShardKey(doc.ShardIndex, doc.ShardCount), body, loopsSummaryTTL).Err(); err != nil {
 		fail(c, http.StatusServiceUnavailable, 1503, "cache write failed")
 		return
 	}
@@ -101,24 +105,25 @@ func InternalLoopsSummary(c *gin.Context) {
 // Returns false when no usable cached doc exists (caller falls back to the
 // local filesystem walk).
 func adminLoopsFromCache(c *gin.Context) bool {
-	if common.Redis == nil {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 500*time.Millisecond)
-	defer cancel()
-	raw, err := common.Redis.Get(ctx, loopsSummaryKey).Result()
-	if err != nil || raw == "" {
-		return false
-	}
-	var doc loopsSummaryDoc
-	if json.Unmarshal([]byte(raw), &doc) != nil {
+	doc, found := loadLoopsSummary(c.Request.Context())
+	if !found {
 		return false
 	}
 
+	caller, _ := currentUserID(c)
 	now := time.Now().Unix()
-	rows := scopeLoopRows(c, doc.Loops)
+	// A copy: the joined doc is shared between requests.
+	rows := append([]loopRow(nil), scopeLoopRows(c, doc.Loops)...)
 	for i := range rows {
 		rows[i].Status = loopStatusFor(rows[i].Schedule, rows[i].LastRunTS, rows[i].ConsecutiveFailures, now)
+		rows[i].Mine = caller != "" && rows[i].TenantSub == caller
+		// Declared, and it will not run: never "ok", "stale" or "manual".
+		if rows[i].ScheduleProblem != "" {
+			rows[i].Status = "failing"
+			if len(rows[i].LastErrors) == 0 && rows[i].ScheduleProblemReason != "" {
+				rows[i].LastErrors = []loopErrorRow{{Error: rows[i].ScheduleProblemReason}}
+			}
+		}
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
 		if rows[i].App != rows[j].App {
@@ -130,7 +135,7 @@ func adminLoopsFromCache(c *gin.Context) bool {
 	for _, r := range rows {
 		summary[r.Status]++
 	}
-	apps := doc.Apps
+	apps := append([]appGitStatus(nil), doc.Apps...)
 	if _, scoped := c.Get(loopsTenantScopeKey); scoped {
 		keep := loopRowApps(rows)
 		narrowed := make([]appGitStatus, 0, len(keep))
@@ -200,7 +205,14 @@ type loopRow struct {
 	LastOk              *bool   `json:"last_ok,omitempty"`
 	ConsecutiveFailures int     `json:"consecutive_failures"`
 	LastDurationSeconds float64 `json:"last_duration_s"`
-	Status              string  `json:"status"` // "never" | "ok" | "failing" | "stale" | "manual"
+	// NextRunTS — when the scheduler fires it next; 0 = it holds no job for it.
+	NextRunTS float64 `json:"next_run_ts,omitempty"`
+	// ScheduleProblem — declared but it will not run: "rejected" (the scheduler
+	// could not load it, or read its schedule) or "stopped" (it failed too often in
+	// a row and was taken off its schedule). Empty = nothing wrong.
+	ScheduleProblem       string `json:"schedule_problem,omitempty"`
+	ScheduleProblemReason string `json:"schedule_problem_reason,omitempty"`
+	Status                string `json:"status"` // "never" | "ok" | "failing" | "stale" | "manual"
 	// Detail fields populated on click; cheap enough to ship inline so
 	// the tile doesn't need a second fetch when a row expands.
 	Description    string     `json:"description,omitempty"`
@@ -231,6 +243,11 @@ type loopRow struct {
 	// Cycle outcome — hydrated from score.json / insight.md / proposal.json
 	// in the latest cycle dir. Present when any of those files exist.
 	Outcome *loopOutcome `json:"outcome,omitempty"`
+	// Mine — the caller's own copy: an admin gets every person's, and several have
+	// the same app and loop names.
+	Mine bool `json:"mine,omitempty"`
+	// When the scheduler part that owns this loop last reported.
+	reportedAt time.Time
 }
 
 // loopOutcome surfaces the most recent cycle's key metrics so the

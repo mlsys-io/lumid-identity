@@ -445,9 +445,12 @@ type WorkflowRow struct {
 	LastRunVersion string `json:"last_run_version,omitempty"`
 	// Whether the run before the last succeeded: the run spark says it for a
 	// journal-backed install; a cloud install has no spark, only this.
-	PrevRunOK   *bool   `json:"prev_run_ok,omitempty"`
-	NextRunTS   float64 `json:"next_run_ts,omitempty"`
-	Description string  `json:"description,omitempty"`
+	PrevRunOK *bool   `json:"prev_run_ok,omitempty"`
+	NextRunTS float64 `json:"next_run_ts,omitempty"`
+	// Set when it will not run although it is declared (see loopRow.ScheduleProblem).
+	ScheduleProblem       string `json:"schedule_problem,omitempty"`
+	ScheduleProblemReason string `json:"schedule_problem_reason,omitempty"`
+	Description           string `json:"description,omitempty"`
 	// The workflow graph (2026-11-25, spec_v2.go). Title is the human name;
 	// Parent the workflow this is a variant of; Node the child node it sits in;
 	// Role "helper" folds it into its parent on the graph; Feedback the ordered
@@ -599,6 +602,8 @@ func MeWorkflows(c *gin.Context) {
 			}
 		}
 	}
+
+	applyScheduleState(c.Request.Context(), userID, rows, time.Now())
 
 	c.JSON(http.StatusOK, gin.H{
 		"ret_code": 0, "message": "ok",

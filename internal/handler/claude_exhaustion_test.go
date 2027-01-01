@@ -1,6 +1,11 @@
 package handler
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"lumid_identity/models"
+)
 
 // The core fix: an account the lease-time valve will always refuse must not be
 // given users, or they are homed to a field box they can never egress from.
@@ -106,6 +111,34 @@ func TestExhaustedPredicate(t *testing.T) {
 	for _, c := range cases {
 		if got := c.q.exhausted(); got != c.want {
 			t.Errorf("%s: exhausted() = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// A spent window stays spent until it resets, however old the snapshot is. Any
+// other stale reading says nothing, and the account stays servable.
+func TestStaleSnapshotKeepsASpentWindowUntilItsReset(t *testing.T) {
+	now := time.Date(2027, 1, 1, 16, 0, 0, 0, time.UTC)
+	fresh, stale := now.Add(-time.Minute), now.Add(-quotaCacheTTL)
+	ahead, past := now.Add(10*time.Hour), now.Add(-time.Second)
+	for _, c := range []struct {
+		name string
+		snap models.ClaudeQuotaSnapshot
+		want bool
+	}{
+		{"fresh, week spent", models.ClaudeQuotaSnapshot{Ts: fresh, SevenDayPct: 98, SevenDayReset: &ahead}, true},
+		{"fresh, room left", models.ClaudeQuotaSnapshot{Ts: fresh, SevenDayPct: 50, SevenDayReset: &ahead}, false},
+		{"stale, week spent", models.ClaudeQuotaSnapshot{Ts: stale, SevenDayPct: 98, SevenDayReset: &ahead}, true},
+		{"stale, 5 h spent", models.ClaudeQuotaSnapshot{Ts: stale, FiveHourPct: 95, FiveHourReset: &ahead}, true},
+		{"stale, at the placement ceiling", models.ClaudeQuotaSnapshot{Ts: stale, SevenDayPct: nearExhaustCeiling, SevenDayReset: &ahead}, true},
+		{"stale, week has reset", models.ClaudeQuotaSnapshot{Ts: stale, SevenDayPct: 98, SevenDayReset: &past}, false},
+		{"stale, reset unknown", models.ClaudeQuotaSnapshot{Ts: stale, SevenDayPct: 98}, false},
+		{"stale, room left", models.ClaudeQuotaSnapshot{Ts: stale, SevenDayPct: 50, SevenDayReset: &ahead}, false},
+		{"stale, 5 h reset but week spent", models.ClaudeQuotaSnapshot{Ts: stale,
+			FiveHourPct: 99, FiveHourReset: &past, SevenDayPct: 98, SevenDayReset: &ahead}, true},
+	} {
+		if got := quotaFromSnapshot(&c.snap, now).exhausted(); got != c.want {
+			t.Errorf("%s: exhausted = %v, want %v", c.name, got, c.want)
 		}
 	}
 }

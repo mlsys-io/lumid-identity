@@ -201,6 +201,22 @@ func lookupPATKDF(tok string) (*models.Token, bool, bool) {
 	return row, true, kdf
 }
 
+const scopeModelOnly = "claude:model"
+
+// isModelOnly: a token that opens the model and nothing else, so no route here takes
+// it as the person. What a cloud session reports goes by the token itself
+// (cloudSessionCaller).
+func isModelOnly(scopes string) bool {
+	is := false
+	for _, s := range strings.Fields(scopes) {
+		if s != scopeModelOnly && !strings.HasPrefix(s, "claude-pool:") { // which pool, not a right
+			return false
+		}
+		is = is || s == scopeModelOnly
+	}
+	return is
+}
+
 // patRowUsable: not revoked, not expired. Read off the row findPATRow just
 // fetched, so a revoke or expiry is seen on the very next request.
 func patRowUsable(row *models.Token, now time.Time) bool {
@@ -638,7 +654,7 @@ func resolveBearer(c *gin.Context, tok string, audiences []string) (string, bool
 		if kdf {
 			kind = "pat-kdf"
 		}
-		if ok {
+		if ok && !isModelOnly(row.Scopes) {
 			return row.UserID, true, kind
 		}
 		return "", false, kind

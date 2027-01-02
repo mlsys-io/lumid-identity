@@ -69,7 +69,7 @@ func TestRunReadsWhatIsOpen(t *testing.T) {
 	if got := termCall(r, theirs, "GET", "/terminals", ""); got.raw != `{"terminals":[]}` {
 		t.Errorf("B: %s", got.raw)
 	}
-	if got := termCall(r, theirs, "GET", "/cloud-sessions", ""); got.raw != `{"session":null}` {
+	if got := termCall(r, theirs, "GET", "/cloud-sessions", ""); got.raw != `{"session":null,"sessions":[]}` {
 		t.Errorf("B cloud: %s", got.raw)
 	}
 

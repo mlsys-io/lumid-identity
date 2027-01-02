@@ -64,7 +64,7 @@ func TestExtractIntrospectRequestAudience(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tok, aud := extractIntrospectRequest(tc.c)
+			tok, aud, _ := extractIntrospectRequest(tc.c)
 			if tok != tc.wantTok || aud != tc.wantAu {
 				t.Fatalf("got (%q,%q), want (%q,%q)", tok, aud, tc.wantTok, tc.wantAu)
 			}

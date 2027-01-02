@@ -168,7 +168,8 @@ type IntrospectResponse struct {
 // stays happy. The OIDC-standard `/oauth/introspect` stays flat
 // per RFC 7662.
 func Introspect(c *gin.Context) {
-	token, audience := extractIntrospectRequest(c)
+	token, audience, use := extractIntrospectRequest(c)
+	forModel := use == "model" && fleetHubCaller(c)
 
 	if token == "" {
 		writeIntrospect(c, IntrospectResponse{Active: false, Reason: "no token"})
@@ -192,7 +193,7 @@ func Introspect(c *gin.Context) {
 		key = introCacheKey(token + "\x00" + audience)
 		if v, ok := introCache.Load(key); ok {
 			if e, ok := v.(introCacheEntry); ok && time.Now().Before(e.exp) {
-				writeIntrospect(c, e.resp)
+				writeIntrospect(c, modelOnlyVerdict(e.resp, forModel))
 				return
 			}
 		}
@@ -209,7 +210,19 @@ func Introspect(c *gin.Context) {
 	if ttl > 0 && resp.Reason != "unknown token" {
 		introCache.Store(key, introCacheEntry{resp: resp, exp: time.Now().Add(ttl)})
 	}
-	writeIntrospect(c, resp)
+	writeIntrospect(c, modelOnlyVerdict(resp, forModel))
+}
+
+// modelOnlyVerdict calls a claude:model token inactive for everybody but
+// claude-proxy, because many services take any active token without reading its
+// scopes. The proxy says `"use": "model"` and proves itself with the bridge
+// secret; others hold that secret too, so it alone is not enough. Applied after
+// the cache, so the cached answer never depends on who asked.
+func modelOnlyVerdict(resp IntrospectResponse, forModel bool) IntrospectResponse {
+	if resp.Active && !forModel && isModelOnly(resp.Scope) {
+		return IntrospectResponse{Active: false, Reason: "model only"}
+	}
+	return resp
 }
 
 // resolveIntrospect runs the actual (expensive) validation: prefix-routed to the
@@ -266,7 +279,9 @@ func enrichClaudePolicy(resp IntrospectResponse) IntrospectResponse {
 // is the name of the service doing the introspection. When present, a JWT is
 // active only if it was minted for that service or for the general
 // `lumid-ecosystem` audience. See common.IntrospectAudienceVerdict.
-func extractIntrospectRequest(c *gin.Context) (token, audience string) {
+//
+// `use` is read from a JSON body only; see modelOnlyVerdict.
+func extractIntrospectRequest(c *gin.Context) (token, audience, use string) {
 	audience = strings.TrimSpace(c.GetHeader("X-Introspect-Audience"))
 	if a := strings.TrimSpace(c.Query("audience")); a != "" {
 		audience = a
@@ -275,7 +290,7 @@ func extractIntrospectRequest(c *gin.Context) (token, audience string) {
 		if a := strings.TrimSpace(c.PostForm("audience")); a != "" {
 			audience = a
 		}
-		return t, audience
+		return t, audience, ""
 	}
 	// Try JSON body.
 	ct := c.ContentType()
@@ -283,13 +298,14 @@ func extractIntrospectRequest(c *gin.Context) (token, audience string) {
 		var body struct {
 			Token    string `json:"token"`
 			Audience string `json:"audience"`
+			Use      string `json:"use"`
 		}
 		if err := c.ShouldBindJSON(&body); err == nil {
 			if a := strings.TrimSpace(body.Audience); a != "" {
 				audience = a
 			}
 			if t := strings.TrimSpace(body.Token); t != "" {
-				return t, audience
+				return t, audience, body.Use
 			}
 		}
 	}
@@ -306,16 +322,16 @@ func extractIntrospectRequest(c *gin.Context) (token, audience string) {
 				}
 				v = v[:i]
 			}
-			return v, audience
+			return v, audience, ""
 		}
 		// Accept a bare JWT in the body too.
-		return raw, audience
+		return raw, audience, ""
 	}
 	// Authorization header: Bearer <token>.
 	if h := c.GetHeader("Authorization"); strings.HasPrefix(h, "Bearer ") {
-		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")), audience
+		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")), audience, ""
 	}
-	return "", audience
+	return "", audience, ""
 }
 
 // logUnboundAudience names, at most once per 10 minutes per (aud, UA), a
@@ -487,7 +503,7 @@ func introspectNative(token string) *IntrospectResponse {
 	// Expand flowmesh:read/write shortcuts to the fine-grained vocab
 	// FlowMesh's plugin v0.2.0+ requires. See common/scopes.go.
 	scopes := common.ExpandFlowmeshScopes(strings.Fields(row.Scopes))
-	if u.Role == "admin" || u.Role == "super_admin" {
+	if (u.Role == "admin" || u.Role == "super_admin") && !isModelOnly(row.Scopes) {
 		scopes = ensureAdminFlowmeshScopes(scopes)
 	}
 	var exp int64

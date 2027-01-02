@@ -29,7 +29,7 @@ func resolveRole(tok string) (userID, role string, ok bool) {
 		return claims.Subject, claims.Role, true
 	}
 	if strings.HasPrefix(tok, "lm_pat_") || strings.HasPrefix(tok, "rm_pat_") {
-		if row, found := lookupPAT(tok); found {
+		if row, found := lookupPAT(tok); found && !isModelOnly(row.Scopes) {
 			var u models.User
 			if err := common.DB.Select("id, role").Where("id = ?", row.UserID).First(&u).Error; err == nil {
 				return u.ID, u.Role, true

@@ -55,12 +55,13 @@ type workView struct {
 	PRs        []workPRView `json:"prs"`
 	PreviewURL *string      `json:"preview_url"`
 	AsOf       string       `json:"as_of"`
+	Repos      []string     `json:"repos,omitempty"`
 }
 
 func workViews(work map[string]workStatus, runs map[string]workDelivery) map[string]workView {
 	out := make(map[string]workView, len(work))
 	for id, w := range work {
-		v := workView{PRs: make([]workPRView, 0, len(w.PRs)), PreviewURL: w.PreviewURL, AsOf: w.AsOf}
+		v := workView{PRs: make([]workPRView, 0, len(w.PRs)), PreviewURL: w.PreviewURL, AsOf: w.AsOf, Repos: w.Repos}
 		for _, p := range w.PRs {
 			pv := workPRView{workPR: p}
 			if d, ok := runs[deliveryKey(p.Repo, p.Number)]; ok {

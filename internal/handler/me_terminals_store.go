@@ -11,6 +11,7 @@ package handler
 //	me:stream:open:<sub>           present while a /me/runs/stream is open anywhere
 //	me:work:<sub>:<app>            hash experiment → "<as_of ms>|<JSON workStatus>"
 //	me:workat:<sub>:<app>          zset experiment → last report (ms)
+//	me:repos:<sub>:<app>           "<as_of ms>|<JSON repoReport>", 30 days
 
 import (
 	"context"

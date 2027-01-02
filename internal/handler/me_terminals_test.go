@@ -232,6 +232,12 @@ func TestTerminalTokenKinds(t *testing.T) {
 		check("heartbeat", termCall(r, k.tok, "POST", "/terminals/heartbeat", beat(id, "")), k.both)
 		check("list", termCall(r, k.tok, "GET", "/terminals", ""), k.both)
 		check("work", termCall(r, k.tok, "GET", "/apps/demo/work", ""), k.both)
+		check("repos", termCall(r, k.tok, "GET", "/apps/demo/repos", ""), k.both)
+		put := k.ack_ // PAT only, as the answer to a request
+		if put == 404 {
+			put = 200
+		}
+		check("put repos", termCall(r, k.tok, "PUT", "/apps/demo/repos", `{"repos":{}}`), put)
 		check("delete", termCall(r, k.tok, "DELETE", "/terminals/"+id, ""), k.both)
 	}
 
@@ -494,6 +500,8 @@ func TestTerminalsWithoutRedis(t *testing.T) {
 			{pat, "POST", "/terminals/" + id + "/requests/" + id, `{"status":"done"}`},
 			{pat, "DELETE", "/terminals/" + id, ""},
 			{pat, "GET", "/apps/demo/work", ""},
+			{pat, "GET", "/apps/demo/repos", ""},
+			{pat, "PUT", "/apps/demo/repos", `{"repos":{}}`},
 		} {
 			start := time.Now()
 			got := termCall(r, c.tok, c.method, c.path, c.body)

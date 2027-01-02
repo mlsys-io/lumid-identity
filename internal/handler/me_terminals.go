@@ -10,6 +10,8 @@ package handler
 //	POST   /me/terminals/:id/requests/:rid  PAT with mcp
 //	DELETE /me/terminals/:id                PAT with mcp, or browser
 //	GET    /me/apps/:app/work               PAT with mcp, or browser
+//	PUT    /me/apps/:app/repos              PAT with mcp (me_app_repos.go)
+//	GET    /me/apps/:app/repos              PAT with mcp, or browser
 //	POST   /me/deliveries/:run/approve      signed-in browser ONLY, admin (me_work_approve.go)
 //
 // Everything lives in Redis under the caller's sub (me_terminals_store.go), so
@@ -23,6 +25,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"regexp"
@@ -46,6 +49,7 @@ const (
 	terminalPollFast       = 3
 	terminalPollSlow       = 20
 	workMaxPRs             = 20
+	workMaxRepos           = 12
 
 	// webSessionClientID marks the `sessions` rows of a browser login (auth.go,
 	// oauth_google.go). isWebSession depends on it.
@@ -69,6 +73,8 @@ func registerTerminalRoutes(v1 *gin.RouterGroup) {
 	g.POST("/terminals/:id/requests/:rid", MeTerminalRequestDone)
 	g.DELETE("/terminals/:id", MeTerminalDelete)
 	g.GET("/apps/:app/work", MeAppWork)
+	g.PUT("/apps/:app/repos", MeAppReposPut)
+	g.GET("/apps/:app/repos", MeAppRepos)
 	g.POST("/deliveries/:run/approve", MeDeliveryApprove)
 }
 
@@ -192,6 +198,8 @@ type workStatus struct {
 	PRs        []workPR `json:"prs"`
 	PreviewURL *string  `json:"preview_url"`
 	AsOf       string   `json:"as_of"`
+	// Ids from the app's repos.yaml (keepRepoIDs); the first is the session's main repository.
+	Repos []string `json:"repos,omitempty"`
 }
 
 type terminalRequest struct {
@@ -262,19 +270,25 @@ func (b *heartbeatBody) check(now time.Time) string {
 	return ""
 }
 
+// reportTime reads a report's as_of; none is now. A time in the future is taken as
+// now, so a machine with a wrong clock cannot block later reports.
+func reportTime(s string, now time.Time) (time.Time, error) {
+	if s == "" {
+		return now, nil
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	if err != nil || t.After(now) {
+		return now, err
+	}
+	return t, nil
+}
+
 // clean normalizes a work report and returns its time; the message is for the
-// person. A time in the future is taken as now, so a machine with a wrong clock
-// cannot block later reports.
+// person.
 func (w *workStatus) clean(now time.Time) (time.Time, string) {
-	asOf := now
-	if w.AsOf != "" {
-		t, err := time.Parse(time.RFC3339, w.AsOf)
-		if err != nil {
-			return now, "work.as_of must be a time like 2026-12-29T10:00:00Z"
-		}
-		if t.Before(now) {
-			asOf = t
-		}
+	asOf, err := reportTime(w.AsOf, now)
+	if err != nil {
+		return now, "work.as_of must be a time like 2026-12-29T10:00:00Z"
 	}
 	w.AsOf = asOf.UTC().Format(time.RFC3339)
 	prs := make([]workPR, 0, len(w.PRs))
@@ -296,6 +310,7 @@ func (w *workStatus) clean(now time.Time) (time.Time, string) {
 		prs = append(prs, p)
 	}
 	w.PRs = prs
+	w.Repos = keepRepoIDs(w.Repos, workMaxRepos)
 	if w.PreviewURL != nil && webURL(*w.PreviewURL) == "" {
 		w.PreviewURL = nil
 	}
@@ -402,11 +417,15 @@ func failNoTerminal(c *gin.Context) {
 
 // bindTerminalBody reads a size-capped JSON body; on failure it has answered.
 func bindTerminalBody(c *gin.Context, into any) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, terminalBodyMax)
+	return bindCappedBody(c, into, terminalBodyMax)
+}
+
+func bindCappedBody(c *gin.Context, into any, limit int64) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 	if err := json.NewDecoder(c.Request.Body).Decode(into); err != nil {
 		var big *http.MaxBytesError
 		if errors.As(err, &big) {
-			fail(c, http.StatusRequestEntityTooLarge, 1413, "body is over 8 KB")
+			fail(c, http.StatusRequestEntityTooLarge, 1413, fmt.Sprintf("body is over %d KB", limit>>10))
 		} else {
 			fail(c, http.StatusBadRequest, 1400, "body must be JSON of the documented shape")
 		}

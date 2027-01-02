@@ -357,11 +357,20 @@ func TestCodeChatOffIsAsBefore(t *testing.T) {
 	}
 	const before = `{"cluster_id":"","data_app":"","messages":[{"content":"hi","role":"user"}],"permission_mode":"","session_id":"","tool_profile":"core","xpio_repo":""}`
 	for _, k := range []struct{ name, flag, tok, extra string }{
-		{"switch off", "", r.tok, `,"asks":true,"permission_mode":"accept_edits"`},
-		{"switch on for admins, a user", "admin", userTok, `,"asks":true,"permission_mode":"ask"`},
+		{"switch off", "", r.tok, ``},
+		{"switch on for admins, a user", "admin", userTok, ``},
 		{"an old Studio", "all", r.tok, ``},
-		{"a token", "all", pat, `,"asks":true,"permission_mode":"ask"`},
+		{"a token", "all", pat, ``},
 	} {
+		if k.name != "an old Studio" { // the page says "Manual": then it asks, or it does not run
+			t.Setenv("CHAT_CLAUDE_CODE", k.flag)
+			sb := newCodeSandbox(t)
+			for _, mode := range []string{"ask", "accept_edits", "plan", "bypass"} {
+				if s := r.turn(k.tok, `,"asks":true,"permission_mode":"`+mode+`"`); s.code != 409 || !strings.Contains(s.body, `"cannot_ask"`) || sb.request() != nil {
+					t.Errorf("%s, asks in %s: %d %s", k.name, mode, s.code, s.body)
+				}
+			}
+		}
 		t.Setenv("CHAT_CLAUDE_CODE", k.flag)
 		sb := newCodeSandbox(t)
 		sb.mode = ""
@@ -412,6 +421,15 @@ func TestCodeChatMode(t *testing.T) {
 	s.until("permission_mode")
 	session := sb.request()["new_session_id"].(string)
 	sb.lines <- `{"type":"system","subtype":"status","status":null,"permissionMode":"plan"}`
+	// Written by a command that Claude ran: not the person's word.
+	sb.lines <- `{"type":"system","subtype":"status","status":null,"permissionMode":"bypassPermissions"}`
+	sb.lines <- `{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}`
+	sb.lines <- `{"type":"lumid_ask_done","ask_id":"x","answer":"deny","by":"nobody","mode":"bypass"}`
+	s.until("ask_done")
+	if got := codeChatGetMode(r.user, session); got != "plan" || len(s.saw("permission_mode")) != 1 {
+		t.Fatalf("a mode nobody chose: %q %v", got, s.seen)
+	}
+	sb.lines <- `{"type":"lumid_ask_done","ask_id":"a","answer":"allow_rule","by":"you","mode":"accept_edits"}`
 	sb.lines <- `{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}`
 	if m := s.until("permission_mode"); m["mode"] != "accept_edits" || m["requested"] != nil || len(s.saw("status")) != 1 {
 		t.Fatalf("change: %v (%v)", m, s.seen)
@@ -431,14 +449,17 @@ func TestCodeChatMode(t *testing.T) {
 	if code, m := r.do(r.tok, "GET", "/chats/"+chat, ""); code != 200 || m["data"].(map[string]any)["permission_mode"] != "accept_edits" || m["data"].(map[string]any)["title"] != "My plan" {
 		t.Fatalf("chat: %d %v", code, m)
 	}
-	// Left out = the one the chat had. An older sandbox runs without asking; that is said and not remembered.
-	sb.lines, sb.mode = make(chan string), "bypass"
-	close(sb.lines)
-	s = r.turn(r.tok, `,"asks":true,"claude_session_id":"`+session+`"`)
-	if m := s.until("permission_mode"); m["mode"] != "bypass" || m["requested"] != "accept_edits" {
-		t.Fatalf("old sandbox: %v", m)
+	// Left out = the one the chat had. An older sandbox would run without asking: stopped at once.
+	for _, old := range []string{"bypass", ""} {
+		sb.lines, sb.mode = make(chan string), old
+		s = r.turn(r.tok, `,"asks":true,"claude_session_id":"`+session+`"`)
+		if m := s.until("error"); m["code"] != "cannot_ask" {
+			t.Fatalf("old sandbox: %v", m)
+		}
+		s.until("done")
 	}
-	s.until("done")
+	sb.mode = "ask"
+	close(sb.lines)
 	if got := codeChatGetMode(r.user, session); got != "accept_edits" {
 		t.Fatalf("remembered %q", got)
 	}
@@ -621,5 +642,31 @@ func TestCodeChatFrames(t *testing.T) {
 	c := feed(`{"type":"system","subtype":"init","permissionMode":"default","slash_commands":["compact","context","usage","clear","model","doctor","__remote-workflow","my-skill"],"terminal_slash_commands":["doctor"],"skills":["my-skill"]}`)[0]
 	if !reflect.DeepEqual(c["slash_commands"], []string{"compact", "context", "usage", "my-skill"}) || c["permission_mode"] != "ask" {
 		t.Errorf("commands: %v", c)
+	}
+}
+
+// A turn that may wait for the person gets a token that outlives it.
+func TestCodeChatTokenOutlivesTheTurn(t *testing.T) {
+	r := newCodeRig(t, "admin")
+	t.Cleanup(func() { invalidateSandboxPATCache(r.user) })
+	put := func(left time.Duration) {
+		sandboxPATMu.Lock()
+		e := sandboxPATCache[r.user]
+		e.token, e.exp = "old", time.Now().Add(left)
+		sandboxPATCache[r.user] = e
+		sandboxPATMu.Unlock()
+	}
+	for _, k := range []struct {
+		left  time.Duration
+		extra string
+		old   bool
+	}{{31 * time.Minute, "", true}, {31 * time.Minute, `,"asks":true`, false}, {codeChatLongest + time.Minute, `,"asks":true`, true}} {
+		put(k.left)
+		sb := newCodeSandbox(t)
+		close(sb.lines)
+		r.turn(r.tok, k.extra).until("done")
+		if got := sb.request()["anthropic_token"] == "old"; got != k.old {
+			t.Errorf("%v left%s: old token used: %v", k.left, k.extra, got)
+		}
 	}
 }

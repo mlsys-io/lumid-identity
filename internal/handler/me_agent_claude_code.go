@@ -107,7 +107,7 @@ func claudeSandboxPAT(userID string) (string, error) {
 // claudeSandboxPATFor: one that still lives for at least `left` (a turn that waits for the person is long).
 func claudeSandboxPATFor(userID string, left time.Duration) (string, error) {
 	sandboxPATMu.Lock()
-	if e, ok := sandboxPATCache[userID]; ok && time.Until(e.exp) > claudeSandboxPATFresh {
+	if e, ok := sandboxPATCache[userID]; ok && time.Until(e.exp) > left {
 		sandboxPATMu.Unlock()
 		return e.token, nil
 	}
@@ -123,7 +123,7 @@ func claudeSandboxPATFor(userID string, left time.Duration) (string, error) {
 	// Re-check under the user lock — a concurrent turn may have minted
 	// while we waited.
 	sandboxPATMu.Lock()
-	if e, ok := sandboxPATCache[userID]; ok && time.Until(e.exp) > claudeSandboxPATFresh {
+	if e, ok := sandboxPATCache[userID]; ok && time.Until(e.exp) > left {
 		sandboxPATMu.Unlock()
 		return e.token, nil
 	}

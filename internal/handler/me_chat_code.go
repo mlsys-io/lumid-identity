@@ -6,14 +6,17 @@ package handler
 //
 // One switch, CHAT_CLAUDE_CODE: unset = nobody, "admin" = admins, "all" = everyone. A turn takes this path only
 // when the switch covers the person, the browser says that it can show questions (`asks: true`), the person is
-// signed in there, and the turn has a stream_id. Every other turn runs exactly as before: codeChatFrom(ctx) is nil
-// and nothing in the old path looks any further.
+// signed in there, and the turn has a stream_id. A turn without `asks` runs exactly as before: codeChatFrom(ctx) is
+// nil and nothing in the old path looks any further. One with `asks` that cannot ask is refused: the page would say
+// "Manual" while everything runs.
 //
 // Who decides what:
 //   - The sandbox holds the questions. It answers each one once, ends it after 30 minutes with a no, and runs the
 //     command it has shown: no command ever travels from the browser back to it.
 //   - Identity proves who answers: the owner's signed-in browser, for the turn that runs now. Chat and sandbox
 //     tokens are refused, so what runs in the sandbox cannot answer itself.
+//   - How much runs without a question is the person's word only: the choice sent with the turn, and their answers.
+//     The CLI may tell a stricter mode, never a looser one.
 //   - Rules and mode belong to the Claude session of the chat. The sandbox names the rule, never the browser, and
 //     checks it again when the next turn brings it back.
 
@@ -169,24 +172,38 @@ type codeChatTurn struct {
 	Vision  bool   `json:"vision"`
 }
 
+const cannotAskWords = "Claude cannot ask you here right now, so nothing was run. Reload the page: it then works without questions, as before."
+
 // newCodeChat says whether this turn can ask. nil and "" = it runs as before. Words = it must not run: somebody
-// wants to be asked and we could not do that, or the model cannot see the picture.
+// wants to be asked and we could not do that.
 func newCodeChat(c *gin.Context, userID, role string, body *meAgentChatBody, sink *chatStreamSink) (*codeChat, int, string) {
-	if !body.Asks || !codeChatOn(role) {
+	if !body.Asks {
 		return nil, 0, ""
+	}
+	if !codeChatOn(role) {
+		return nil, http.StatusConflict, cannotAskWords
 	}
 	web, err := isWebSession(bearerToken(c), userID)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, "could not check your sign-in right now; try again"
 	}
 	if !web {
-		return nil, 0, "" // a token starts a turn as before, and can never answer one
+		return nil, http.StatusConflict, "Only your signed-in browser can answer Claude's questions. Send this without `asks`."
 	}
 	if sink == nil {
 		return nil, http.StatusServiceUnavailable, "Claude could not start, because its questions could not reach you. Try again."
 	}
 	return &codeChat{userID: userID, streamID: sink.id, admin: roleRank(role) >= 1, requested: codeChatMode(body.PermissionMode),
 		parents: map[string]string{}, open: map[string]bool{}}, 0, ""
+}
+
+// failCannotAsk: 409 with code "cannot_ask" = it will not work here; 503 = try again.
+func failCannotAsk(c *gin.Context, status int, words string) {
+	if status == http.StatusConflict {
+		c.JSON(status, gin.H{"code": "cannot_ask", "message": words})
+		return
+	}
+	fail(c, status, status*10, words)
 }
 
 // useModel refuses pictures that this model cannot see, or that are none, before anything runs.
@@ -317,7 +334,12 @@ func (cc *codeChat) begin(turnID, runMode string, emit func(map[string]any) bool
 		}
 	})
 	if codeChatMode(runMode) == "" {
-		runMode = "bypass" // a sandbox from before the modes: it asks nothing, and the chat says so
+		runMode = "bypass" // a sandbox from before the modes: it asks nothing
+	}
+	if codeChatRank[runMode] > codeChatRank[cc.requested] { // ending here stops it, before Claude has done anything
+		log.Printf("code chat turn %s: asked for %s, sandbox runs %s; stopped", turnID, cc.requested, runMode)
+		emit(map[string]any{"type": "error", "code": "cannot_ask", "message": "Your sandbox is from before Claude could ask, so this turn was stopped. Try again later, or choose “Do not ask” to go on without questions."})
+		return false
 	}
 	cc.mode = runMode
 	return emit(map[string]any{"type": "permission_mode", "mode": runMode, "requested": cc.requested})
@@ -358,8 +380,17 @@ func codeChatQuiet(lastEvent time.Time) string {
 
 const codeChatLostFrame = `{"type":"error","message":"The connection to Claude was lost, so this turn ended. What was done so far is kept. Send a message to go on."}`
 
-func (cc *codeChat) setMode(mode string, t *claudeTranslator) bool {
+// codeChatRank: how much runs without a question.
+var codeChatRank = map[string]int{"plan": 0, "ask": 1, "accept_edits": 2, "bypass": 3}
+
+// setMode: chosen = the person's own answer made it so. Everything else may only make it stricter: what the CLI says
+// could have been written by a command it ran.
+func (cc *codeChat) setMode(mode string, chosen bool, t *claudeTranslator) bool {
 	if mode == "" || mode == cc.mode {
+		return true
+	}
+	if !chosen && codeChatRank[mode] > codeChatRank[cc.mode] {
+		log.Printf("code chat %s: mode %s was not chosen by the person; ignored", cc.streamID, mode)
 		return true
 	}
 	cc.mode = mode
@@ -395,7 +426,13 @@ func (cc *codeChat) handle(t *claudeTranslator, ev map[string]any) (done, ok boo
 		if str(ev, "rule_id") != "" {
 			out["rule_id"] = ev["rule_id"]
 		}
-		return true, t.emit(out)
+		if !t.emit(out) {
+			return true, false
+		}
+		if ev["by"] != "you" {
+			return true, true
+		}
+		return true, cc.setMode(codeChatMode(str(ev, "mode")), true, t)
 
 	case "assistant":
 		if u, _ := ev["context_usage"].(map[string]any); intField(u, "raw_max_tokens") > 0 { // the answer of /context
@@ -461,7 +498,7 @@ func (cc *codeChat) handle(t *claudeTranslator, ev map[string]any) (done, ok boo
 			ev["slash_commands"] = chatCommands(ev["slash_commands"], ev["terminal_slash_commands"])
 			ev["skills"] = chatCommands(ev["skills"], ev["terminal_slash_commands"])
 		case "status":
-			if !cc.setMode(codeChatModeOfCLI(str(ev, "permissionMode")), t) {
+			if !cc.setMode(codeChatModeOfCLI(str(ev, "permissionMode")), false, t) {
 				return true, false
 			}
 			if ev["status"] == nil {

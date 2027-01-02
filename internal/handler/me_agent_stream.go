@@ -155,7 +155,7 @@ func MeAgentChatStream(c *gin.Context) {
 	}
 	cc, status, words := newCodeChat(c, userID, role, &body, sink) // nil: the turn runs as it always did (me_chat_code.go)
 	if words != "" {
-		fail(c, status, status*10, words)
+		failCannotAsk(c, status, words)
 		return
 	}
 	provider, providerNote, anyOpen := resolveProviderForCaller(body.Model, role, pa)
@@ -175,7 +175,8 @@ func MeAgentChatStream(c *gin.Context) {
 	}
 	provider = codeOnlyProvider(provider, role, pa) // Studio chat is Claude Code only (me_agent_code_only.go)
 	if cc != nil && !isClaudeCodeProvider(provider) {
-		cc = nil
+		failCannotAsk(c, http.StatusConflict, cannotAskWords)
+		return
 	}
 	if cc != nil {
 		if words := cc.useModel(provider, body.Messages); words != "" {

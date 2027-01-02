@@ -64,7 +64,7 @@ func MeLimits(c *gin.Context) {
 		"ret_code": 0, "message": "ok",
 		"data": gin.H{
 			"today":    totals,
-			"limits":   common.DefaultLimits(),
+			"limits":   common.LimitsFor(common.DB, userID),
 			"reset_at": common.NextResetAt().Format("2006-01-02T15:04:05Z07:00"),
 		},
 	})

@@ -452,10 +452,10 @@ func MeAppExperimentControl(c *gin.Context) {
 		return
 	}
 	switch body.Op {
-	case "conclude", "archive", "reopen", "checkpoint", "fork", "remove_arm", "delete", "revert":
+	case "conclude", "archive", "sleep", "reopen", "checkpoint", "fork", "remove_arm", "delete", "revert":
 	default:
 		fail(c, http.StatusBadRequest, 1400,
-			"op must be one of conclude|archive|reopen|checkpoint|fork|remove_arm|delete|revert")
+			"op must be one of conclude|archive|sleep|reopen|checkpoint|fork|remove_arm|delete|revert")
 		return
 	}
 	// The same three refusals the chat tool makes, stated as rules. A checkpoint

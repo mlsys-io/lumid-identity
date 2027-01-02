@@ -74,13 +74,19 @@ type expDecl struct {
 	// spec says so. Optional and passed through verbatim: identity never infers
 	// lineage, so an experiment whose spec omits it simply has no parent.
 	ForkedFrom string `yaml:"forked_from" json:"forked_from,omitempty"`
+	// SleptAt tells an archived session that went to sleep from one a person
+	// archived. Passed through verbatim.
+	SleptAt string `yaml:"slept_at" json:"slept_at,omitempty"`
 }
 
-// setForkedFrom adds `forked_from` to a list/detail row only when the spec
-// declares it (omitempty semantics for a gin.H row).
-func setForkedFrom(row gin.H, d *expDecl) {
+// setDeclared adds `forked_from` and `slept_at` to a list/detail row only when the
+// spec declares them (omitempty semantics for a gin.H row).
+func setDeclared(row gin.H, d *expDecl) {
 	if f := strings.TrimSpace(d.ForkedFrom); f != "" {
 		row["forked_from"] = f
+	}
+	if s := strings.TrimSpace(d.SleptAt); s != "" {
+		row["slept_at"] = s
 	}
 }
 
@@ -455,7 +461,7 @@ func loadAppExperimentsFor(userSub, app, appDir string) []gin.H {
 		if len(d.Dispatch) > 0 {
 			row["dispatch"] = d.Dispatch
 		}
-		setForkedFrom(row, d)
+		setDeclared(row, d)
 		for _, k := range []string{
 			"n_results", "variants", "best_variant", "baseline_value",
 			"delta", "delta_pp", "criteria_met", "criteria_reason",
@@ -1170,7 +1176,7 @@ func loadExperimentDetailFor(userSub, app, appDir, id string) (gin.H, bool) {
 		detail["series_truncated"] = seriesTruncated
 		detail["series_cap"] = expRunSeriesCap
 	}
-	setForkedFrom(detail, decl)
+	setDeclared(detail, decl)
 	return detail, true
 }
 
@@ -1272,7 +1278,7 @@ func MeAppExperiments(c *gin.Context) {
 					"status": strOr(d.Status, "active"), "loops": loops[d.ID],
 					"n_results": 0, "criteria_met": false,
 				}
-				setForkedFrom(row, &d)
+				setDeclared(row, &d)
 				mname := ""
 				if d.Metric != nil {
 					if s, ok := d.Metric["name"].(string); ok {

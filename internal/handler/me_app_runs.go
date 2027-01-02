@@ -420,17 +420,18 @@ func expStateFromRuns(runs []models.MeAppRun, metricName string, baseline float6
 // cloud-installed app the journal is absent and this is the only evidence a
 // cycle ever happened.
 func lastRunFromDB(userSub, app, loop string) (float64, bool, bool) {
-	ts, ok, _, _, found := lastRunDetailFromDB(userSub, app, loop)
+	ts, ok, _, _, _, found := lastRunDetailFromDB(userSub, app, loop)
 	return ts, ok, found
 }
 
 // lastRunDetailFromDB is lastRunFromDB plus the experiment version that run
 // ran ("" for a plain run) and whether the run before it succeeded (nil when
 // there is none) — together they tell a failure on one version from a broken
-// workflow (Studio's lib/version-failure).
-func lastRunDetailFromDB(userSub, app, loop string) (float64, bool, string, *bool, bool) {
+// workflow (Studio's lib/version-failure) — and what it found (nil when it
+// recorded nothing of the kind).
+func lastRunDetailFromDB(userSub, app, loop string) (float64, bool, string, *bool, *RunResult, bool) {
 	if common.DB == nil {
-		return 0, false, "", nil, false
+		return 0, false, "", nil, nil, false
 	}
 	var rows []models.MeAppRun
 	// Alias-aware like appRunsFor: a renamed app must not appear to have never
@@ -439,7 +440,7 @@ func lastRunDetailFromDB(userSub, app, loop string) (float64, bool, string, *boo
 	err := common.DB.Where("user_sub = ? AND app IN ? AND `loop` = ?", userSub, appAliases(app), loop).
 		Order("run_ts DESC").Limit(2).Find(&rows).Error
 	if err != nil || len(rows) == 0 || rows[0].RunTs == 0 {
-		return 0, false, "", nil, false
+		return 0, false, "", nil, nil, false
 	}
 	row := rows[0]
 	var prev *bool
@@ -448,9 +449,45 @@ func lastRunDetailFromDB(userSub, app, loop string) (float64, bool, string, *boo
 		prev = &p
 	}
 	version := ""
+	var result *RunResult
 	var m map[string]any
 	if row.Metrics != "" && json.Unmarshal([]byte(row.Metrics), &m) == nil {
 		version = runVersionOf(map[string]any{"metrics": m})
+		result = runResultOf(m)
 	}
-	return float64(row.RunTs), row.Ok, version, prev, true
+	return float64(row.RunTs), row.Ok, version, prev, result, true
+}
+
+// RunResult is what a run that checks something found (CLAUDE-CODE.md section
+// 12.10). A number the run did not record is absent, not 0.
+type RunResult struct {
+	Failing *int `json:"failing,omitempty"`
+	Checks  *int `json:"checks,omitempty"`
+	Skipped *int `json:"skipped,omitempty"`
+	// What the run says it cost; not always whole, unlike the counts.
+	CostUSD *float64 `json:"cost_usd,omitempty"`
+	Summary string   `json:"summary,omitempty"` // the app's own words: untrusted text
+}
+
+// runResultOf reads the run's own metrics, top level only: the same names deeper in
+// the blob (command_engine, a chain's stages) are about something else. nil when the
+// run recorded none of them.
+func runResultOf(metrics map[string]any) *RunResult {
+	count := func(name string) *int {
+		f, isNum := metrics[name].(float64)
+		if !isNum || f < 0 || f > 1e9 {
+			return nil
+		}
+		n := int(f)
+		return &n
+	}
+	summary, _ := metrics["result_summary"].(string)
+	r := RunResult{Failing: count("failing"), Checks: count("checks"), Skipped: count("skipped"), Summary: cleanLabel(summary, 300)}
+	if f, isNum := metrics["cost_usd"].(float64); isNum && f >= 0 { // JSON has no NaN or infinity
+		r.CostUSD = &f
+	}
+	if r == (RunResult{}) {
+		return nil
+	}
+	return &r
 }

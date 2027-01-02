@@ -13,11 +13,14 @@ package handler
 // token. What it adds is a token that is safe to put into a sandbox (it can use
 // Claude and nothing else, and dies with the session), one place that says where
 // the session is, and sleep: when nothing happens there any more it shortens that
-// sandbox's timer (me_cloud_sleep.go), since the plugin cannot while its computer is off.
+// sandbox's timer (me_cloud_job.go), since the plugin cannot while its computer is off.
 //
-// One at a time for each person. Redis, one hash:
+// Five at a time for each person, one for each conversation. Redis, a hash for each
+// of five places; the first has the key from when there was only one, so that its
+// session goes on, also while an older identity still answers beside this one:
 //
-//	me:cloud:<sub>  {id, tok: token row id, rec: JSON, state, needs, seen,
+//	me:cloud:<sub>, me:cloud:<sub>:2 to :5
+//	                {id, tok: token row id, rec: JSON, state, needs, seen,
 //	                 quiet: ms since when it does nothing, ask: ms, no sleep is asked for before}
 //
 // It outlives the token by 30 days, as the paused sandbox does, so that a session
@@ -27,9 +30,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -47,6 +53,7 @@ const (
 	cloudSandboxKept   = 30 * 24 * time.Hour // the plugin's paused_retention_s
 	cloudSessionKept   = cloudSessionLife + cloudSandboxKept
 	cloudSessionSource = "cloud_session"
+	cloudPlaces        = 5
 	cloudBeatSec       = 60
 )
 
@@ -87,7 +94,19 @@ type cloudSession struct {
 
 // ── store ────────────────────────────────────────────────────────────────────
 
+// cloudWatchKey is the set of everybody the job has to look at (me_cloud_job.go).
+const cloudWatchKey = "me:cloud:watch"
+
 func cloudKey(sub string) string { return "me:cloud:" + sub }
+
+// cloudKeys are KEYS[1] to [5] of every script here, and the watch set is [6].
+func cloudKeys(sub string) []string {
+	keys := []string{cloudKey(sub)}
+	for i := 2; i <= cloudPlaces; i++ {
+		keys = append(keys, fmt.Sprintf("%s:%d", cloudKey(sub), i))
+	}
+	return append(keys, cloudWatchKey)
+}
 
 const cloudRead = `
 local function read(k)
@@ -95,57 +114,68 @@ local function read(k)
   for i = 1, 6 do h[i] = h[i] or '' end
   return h
 end
+local function all()
+  local out = {}
+  for i = 1, 5 do if redis.call('EXISTS', KEYS[i]) == 1 then out[#out + 1] = read(KEYS[i]) end end
+  return out
+end
+local function place(id)
+  for i = 1, 5 do if redis.call('HGET', KEYS[i], 'id') == id then return KEYS[i] end end
+end
 `
 
 var (
-	// KEYS hash | ARGV id rec state seen ttl
+	// ARGV id rec state seen ttl sub conversation : those that are there, when it cannot start
 	cloudStartScript = redis.NewScript(cloudRead + `
-if redis.call('EXISTS', KEYS[1]) == 1 then return read(KEYS[1]) end
-redis.call('HSET', KEYS[1], 'id', ARGV[1], 'rec', ARGV[2], 'state', ARGV[3], 'seen', ARGV[4])
-redis.call('PEXPIRE', KEYS[1], ARGV[5])
+local free
+for i = 1, 5 do
+  local rec = redis.call('HGET', KEYS[i], 'rec')
+  if not rec then free = free or KEYS[i]
+  elseif cjson.decode(rec).claude_session_id == ARGV[7] then return all() end
+end
+if not free then return all() end
+redis.call('HSET', free, 'id', ARGV[1], 'rec', ARGV[2], 'state', ARGV[3], 'seen', ARGV[4])
+redis.call('PEXPIRE', free, ARGV[5])
+redis.call('SADD', KEYS[6], ARGV[6])
 return {}`)
-	cloudGetScript = redis.NewScript(cloudRead + `
-if redis.call('EXISTS', KEYS[1]) == 0 then return {} end
-return read(KEYS[1])`)
-	// KEYS hash | ARGV id tok : false when it was ended in the meantime
-	cloudTokenScript = redis.NewScript(`
-if redis.call('HGET', KEYS[1], 'id') ~= ARGV[1] then return {} end
-redis.call('HSET', KEYS[1], 'tok', ARGV[2])
+	// ARGV sub : reading also puts a session from before the job under its eyes
+	cloudListScript = redis.NewScript(cloudRead + `
+local out = all()
+if #out > 0 then redis.call('SADD', KEYS[6], ARGV[1]) else redis.call('SREM', KEYS[6], ARGV[1]) end
+return out`)
+	// ARGV id tok : nothing when it was ended in the meantime
+	cloudTokenScript = redis.NewScript(cloudRead + `
+local k = place(ARGV[1])
+if not k then return {} end
+redis.call('HSET', k, 'tok', ARGV[2])
 return {1}`)
-	// KEYS hash | ARGV id tok state needs seen now quiet_ms retry_ms
-	// -> the fields as they are now, whether they changed, and the claim to ask for sleep or ''
+	// ARGV id tok state needs seen now : the fields as they are now, and whether they changed
 	//
 	// Asleep stays until it works again: the sandbox goes on for a minute after it was asked.
 	cloudStateScript = redis.NewScript(cloudRead + `
-local old = redis.call('EXISTS', KEYS[1]) == 1 and read(KEYS[1]) or {'', ''}
-if old[1] ~= ARGV[1] or old[2] ~= ARGV[2] then return {} end
-redis.call('HSET', KEYS[1], 'seen', ARGV[5])
+local k = place(ARGV[1])
+local old = k and read(k)
+if not k or old[2] ~= ARGV[2] then return {} end
+redis.call('HSET', k, 'seen', ARGV[5])
 local works = ARGV[3] == 'busy' or ARGV[3] == 'starting'
-local changed, claim = 0, ''
+local changed = 0
 if works or old[4] ~= 'asleep' then
   if old[4] ~= ARGV[3] or old[5] ~= ARGV[4] then
     changed = 1
-    redis.call('HSET', KEYS[1], 'state', ARGV[3], 'needs', ARGV[4])
+    redis.call('HSET', k, 'state', ARGV[3], 'needs', ARGV[4])
   end
-  if works or changed == 1 then redis.call('HDEL', KEYS[1], 'quiet', 'ask') end
-  if not works then
-    redis.call('HSETNX', KEYS[1], 'quiet', ARGV[6])
-    local quiet = tonumber(redis.call('HGET', KEYS[1], 'quiet'))
-    local ask = tonumber(redis.call('HGET', KEYS[1], 'ask') or '0')
-    if ARGV[6] - quiet >= tonumber(ARGV[7]) and tonumber(ARGV[6]) >= ask then
-      claim = string.format('%.0f', ARGV[6] + ARGV[8])
-      redis.call('HSET', KEYS[1], 'ask', claim)
-    end
-  end
+  if works or changed == 1 then redis.call('HDEL', k, 'quiet', 'ask') end
+  if not works then redis.call('HSETNX', k, 'quiet', ARGV[6]) end
 end
-local now = read(KEYS[1])
-now[7], now[8] = changed, claim
+local now = read(k)
+now[#now + 1] = changed
 return now`)
-	// KEYS hash | ARGV id
+	// ARGV id
 	cloudEndScript = redis.NewScript(cloudRead + `
-if redis.call('HGET', KEYS[1], 'id') ~= ARGV[1] then return {} end
-local old = read(KEYS[1])
-redis.call('DEL', KEYS[1])
+local k = place(ARGV[1])
+if not k then return {} end
+local old = read(k)
+redis.call('DEL', k)
 return old`)
 )
 
@@ -158,8 +188,33 @@ func cloudFrom(r []any) (s cloudSession, tokenID string, found bool) {
 	return s, luaStr(r[1]), true
 }
 
-func publishCloudSession(sub string, s *cloudSession) {
-	publishTerminalFrame(sub, gin.H{"type": "cloud_session", "session": s})
+// heldSession is a session with the id of its token's row.
+type heldSession struct {
+	cloudSession
+	tokenID string
+}
+
+// cloudSessions is a script's list, newest first.
+func cloudSessions(r []any) []heldSession {
+	out := make([]heldSession, 0, len(r))
+	for _, v := range r {
+		f, _ := v.([]any)
+		if s, tok, found := cloudFrom(f); found {
+			out = append(out, heldSession{s, tok})
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
+	return out
+}
+
+func listCloudSessions(ctx context.Context, sub string) ([]heldSession, error) {
+	r, err := termEval(ctx, cloudListScript, cloudKeys(sub), sub)
+	return cloudSessions(r), err
+}
+
+// publishCloudSession: a nil session is the end of the one with that id.
+func publishCloudSession(sub, id string, s *cloudSession) {
+	publishTerminalFrame(sub, gin.H{"type": "cloud_session", "session": s, "id": id})
 }
 
 func failCloudStore(c *gin.Context) {
@@ -179,6 +234,28 @@ func revokeCloudToken(ctx context.Context, sub, tokenID string) error {
 	return common.DB.WithContext(ctx).Model(&models.Token{}).
 		Where("id = ? AND user_id = ? AND source IN ? AND revoked_at IS NULL", tokenID, sub, []string{cloudSessionSource, cloudSleepSource}).
 		Update("revoked_at", gorm.Expr("NOW()")).Error
+}
+
+// cloudRef is the ref to keep; one the person cannot name is left out, as for a
+// terminal. answered: it refused.
+func cloudRef(c *gin.Context, sub, said string) (ref string, answered bool) {
+	if said == "" {
+		return "", false
+	}
+	p, err := parseRef(said)
+	if err != nil {
+		fail(c, http.StatusBadRequest, 1400, "ref is not a valid Lumid ref")
+		return "", true
+	}
+	usable, err := heartbeatRefOK(c.Request.Context(), sub, p)
+	if err != nil {
+		failCloudStore(c)
+		return "", true
+	}
+	if usable {
+		ref = p.canonical()
+	}
+	return ref, false
 }
 
 // ── handlers ─────────────────────────────────────────────────────────────────
@@ -210,21 +287,9 @@ func MeCloudSessionStart(c *gin.Context) {
 		fail(c, http.StatusBadRequest, 1400, "claude_session_id must be a UUID")
 		return
 	}
-	ref := ""
-	if b.Ref != "" {
-		p, err := parseRef(b.Ref)
-		if err != nil {
-			fail(c, http.StatusBadRequest, 1400, "ref is not a valid Lumid ref")
-			return
-		}
-		usable, err := heartbeatRefOK(c.Request.Context(), sub, p)
-		if err != nil {
-			failCloudStore(c)
-			return
-		}
-		if usable { // as for a terminal: one we cannot name is left out
-			ref = p.canonical()
-		}
+	ref, answered := cloudRef(c, sub, b.Ref)
+	if answered {
+		return
 	}
 	if !checkPATMintRate(c.Request.Context(), sub) {
 		fail(c, http.StatusTooManyRequests, 1429, "too many new tokens in the last hour; try again later")
@@ -242,20 +307,26 @@ func MeCloudSessionStart(c *gin.Context) {
 	}
 	rec, _ := json.Marshal(s)
 	// The place is taken before the token is made, so that two at once cannot both get one.
-	r, err := termEval(c.Request.Context(), cloudStartScript, []string{cloudKey(sub)},
-		s.ID, rec, s.State, s.LastSeen, cloudSessionKept.Milliseconds())
+	r, err := termEval(c.Request.Context(), cloudStartScript, cloudKeys(sub),
+		s.ID, rec, s.State, s.LastSeen, cloudSessionKept.Milliseconds(), sub, sid)
 	if err != nil {
 		failCloudStore(c)
 		return
 	}
-	if old, _, found := cloudFrom(r); found {
-		c.JSON(http.StatusConflict, gin.H{"ret_code": 1409, "message": "you already have a session in the cloud: bring it back or end it first", "session": old})
+	if old := cloudSessions(r); len(old) > 0 {
+		first, msg := old[0], "you already have five sessions in the cloud: bring one back or end it first"
+		for _, o := range old {
+			if o.ClaudeSessionID == sid {
+				first, msg = o, "this conversation is in the cloud already: bring it back or end it first"
+			}
+		}
+		c.JSON(http.StatusConflict, gin.H{"ret_code": 1409, "message": msg, "session": first, "sessions": old})
 		return
 	}
 	giveUp := func() { // not the request's context: it may be what ended
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_, _ = termEval(ctx, cloudEndScript, []string{cloudKey(sub)}, s.ID)
+		_, _ = termEval(ctx, cloudEndScript, cloudKeys(sub), s.ID)
 	}
 	tok, row, err := mintPATForUser(sub, "Cloud session: "+s.Name, cloudSessionScopes, &ends, cloudSessionSource)
 	if err != nil {
@@ -264,7 +335,7 @@ func MeCloudSessionStart(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, 1500, "could not make the session's token; nothing was started")
 		return
 	}
-	r, err = termEval(c.Request.Context(), cloudTokenScript, []string{cloudKey(sub)}, s.ID, row.ID)
+	r, err = termEval(c.Request.Context(), cloudTokenScript, cloudKeys(sub), s.ID, row.ID)
 	if err != nil || len(r) == 0 {
 		giveUp()
 		if rerr := revokeCloudToken(context.Background(), sub, row.ID); rerr != nil {
@@ -273,35 +344,39 @@ func MeCloudSessionStart(c *gin.Context) {
 		failCloudStore(c)
 		return
 	}
-	publishCloudSession(sub, &s)
+	publishCloudSession(sub, s.ID, &s)
 	c.JSON(http.StatusCreated, gin.H{"session": s, "token": tok, "next_state_sec": cloudBeatSec})
 }
 
-// MeCloudSessionGet — GET /me/cloud-sessions -> {session: null | {...}}
+// MeCloudSessionGet — GET /me/cloud-sessions -> {session: null | {...}, sessions: [...]}
 //
-// A session that stopped reporting cannot start its own sleep, so this does.
+// Newest first. session is the first of them, for a plugin or a Studio from when
+// there was only one.
 func MeCloudSessionGet(c *gin.Context) {
 	sub, allowed := terminalCaller(c, callersOrRun)
 	if !allowed {
 		return
 	}
-	r, err := termEval(c.Request.Context(), cloudGetScript, []string{cloudKey(sub)})
+	list, err := listCloudSessions(c.Request.Context(), sub)
 	if err != nil {
 		failCloudStore(c)
 		return
 	}
-	if s, _, found := cloudFrom(r); found {
-		now := time.Now()
-		s.Silent = (s.State == "busy" || s.State == "starting") && cloudUnheard(s, now) > cloudSilentAfter
-		sleepIfUnheard(c.Request.Context(), sub, s, now)
+	out := make([]cloudSession, 0, len(list))
+	for _, h := range list {
+		s := h.cloudSession
+		s.Silent = (s.State == "busy" || s.State == "starting") && cloudUnheard(s, time.Now()) > cloudSilentAfter
 		if app := c.GetString(ctxReadingRunApp); app != "" { // as for terminals
 			s = cloudSession{ID: s.ID, ClaudeSessionID: s.ClaudeSessionID, Ref: refForRun(s.Ref, app), State: s.State,
 				StartedAt: s.StartedAt, EndsAt: s.EndsAt, LastSeen: s.LastSeen, Silent: s.Silent}
 		}
-		c.JSON(http.StatusOK, gin.H{"session": s})
-		return
+		out = append(out, s)
 	}
-	c.JSON(http.StatusOK, gin.H{"session": nil})
+	var first *cloudSession
+	if len(out) > 0 {
+		first = &out[0]
+	}
+	c.JSON(http.StatusOK, gin.H{"session": first, "sessions": out})
 }
 
 // cloudSessionCaller accepts the one token that was made for a cloud session.
@@ -352,8 +427,8 @@ func MeCloudSessionState(c *gin.Context) {
 		return
 	}
 	now := time.Now()
-	r, err := termEval(c.Request.Context(), cloudStateScript, []string{cloudKey(row.UserID)}, id, row.ID, b.State, b.Needs,
-		now.UTC().Format(time.RFC3339), now.UnixMilli(), cloudQuietFor.Milliseconds(), cloudSleepRetry.Milliseconds())
+	r, err := termEval(c.Request.Context(), cloudStateScript, cloudKeys(row.UserID), id, row.ID, b.State, b.Needs,
+		now.UTC().Format(time.RFC3339), now.UnixMilli())
 	if err != nil {
 		failCloudStore(c)
 		return
@@ -363,11 +438,8 @@ func MeCloudSessionState(c *gin.Context) {
 		failNoCloudSession(c)
 		return
 	}
-	if luaInt(r[6]) == 1 {
-		publishCloudSession(row.UserID, &s)
-	}
-	if claim := luaStr(r[7]); claim != "" {
-		go sleepCloudSession(row.UserID, s, claim)
+	if luaInt(r[len(r)-1]) == 1 {
+		publishCloudSession(row.UserID, s.ID, &s)
 	}
 	c.JSON(http.StatusOK, gin.H{"next_state_sec": cloudBeatSec})
 }
@@ -375,7 +447,8 @@ func MeCloudSessionState(c *gin.Context) {
 // MeCloudSessionEnd — DELETE /me/cloud-sessions/:id
 //
 // The token goes first: if that fails the session is still listed, and the person
-// can try again. The sandbox is the plugin's to delete.
+// can try again. The sandbox is the plugin's to delete; a browser has none beside
+// it, so there the sandbox is at least put to sleep.
 func MeCloudSessionEnd(c *gin.Context) {
 	sub, allowed := terminalCaller(c, callersPATOrBrowser)
 	if !allowed {
@@ -387,16 +460,17 @@ func MeCloudSessionEnd(c *gin.Context) {
 		return
 	}
 	ctx := c.Request.Context()
-	r, err := termEval(ctx, cloudGetScript, []string{cloudKey(sub)})
+	list, err := listCloudSessions(ctx, sub)
 	if err != nil {
 		failCloudStore(c)
 		return
 	}
-	s, tokenID, found := cloudFrom(r)
-	if !found || s.ID != id {
+	i := slices.IndexFunc(list, func(h heldSession) bool { return h.ID == id })
+	if i < 0 {
 		failNoCloudSession(c)
 		return
 	}
+	s, tokenID := list[i], list[i].tokenID
 	if err := revokeCloudToken(ctx, sub, tokenID); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			log.Printf("[cloud-session] token %s not revoked: %v", tokenID, err)
@@ -404,7 +478,8 @@ func MeCloudSessionEnd(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, 1500, "could not stop the session's token; try again")
 		return
 	}
-	if r, err = termEval(ctx, cloudEndScript, []string{cloudKey(sub)}, id); err != nil {
+	r, err := termEval(ctx, cloudEndScript, cloudKeys(sub), id)
+	if err != nil {
 		failCloudStore(c)
 		return
 	}
@@ -413,6 +488,9 @@ func MeCloudSessionEnd(c *gin.Context) {
 			log.Printf("[cloud-session] token %s not revoked: %v", late, err)
 		}
 	}
-	publishCloudSession(sub, nil)
+	publishCloudSession(sub, id, nil)
+	if s.State != "asleep" && !strings.HasPrefix(bearerToken(c), patCleartextPrefix) {
+		go sleepEndedSandbox(sub, s.SandboxID)
+	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "sandbox_id": s.SandboxID})
 }

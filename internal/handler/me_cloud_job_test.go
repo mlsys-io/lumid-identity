@@ -89,6 +89,15 @@ func cloudAgo(t *testing.T, sub, field string, ago time.Duration) {
 	}
 }
 
+// cloudLook is one look of the job, as if the last was a minute ago.
+func cloudLook(t *testing.T) {
+	t.Helper()
+	if err := common.Redis.Set(context.Background(), cloudJobKey, time.Now().Add(-cloudJobEvery).UnixMilli(), 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	lookAtCloud(time.Now())
+}
+
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
@@ -144,31 +153,38 @@ func TestCloudSessionFallsAsleep(t *testing.T) {
 	say(`{"state":"waiting","needs":"Bash"}`)
 	cloudAgo(t, sub, "quiet", 4*time.Minute)
 	say(`{"state":"waiting","needs":"Bash"}`)
+	cloudLook(t)
 	time.Sleep(100 * time.Millisecond)
 	if n := door.count(); n != 0 || session()["state"] != "waiting" {
 		t.Fatalf("too early: %d calls, %v", n, session())
 	}
 
-	// A failure is not the session's problem, and is tried again, but not at every beat.
+	// A failure is not the session's problem, and is tried again, but not at every look.
 	door.say(func(w http.ResponseWriter) bool { w.WriteHeader(502); return true })
 	cloudAgo(t, sub, "quiet", 6*time.Minute)
-	say(`{"state":"waiting","needs":"Bash"}`)
+	cloudLook(t)
 	eventually(t, "first try", func() bool { return door.count() == 1 && sleepTokensGone(db, sub, 1) })
 	say(`{"state":"waiting","needs":"Bash"}`)
+	cloudLook(t)
 	time.Sleep(100 * time.Millisecond)
 	if door.count() != 1 || session()["state"] != "waiting" {
 		t.Fatalf("after a failure: %d calls, %v", door.count(), session())
 	}
 
-	// Two identities at once: one asks.
+	// Two identities at once: one looks, and even if both did, one asks.
 	door.say(nil)
 	cloudAgo(t, sub, "ask", 0)
+	common.Redis.Del(context.Background(), cloudJobKey)
 	var wg sync.WaitGroup
-	for range 4 {
+	for i := range 6 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			termCall(r, own, "POST", "/cloud-sessions/"+id+"/state", `{"state":"waiting","needs":"Bash"}`)
+			if i%2 == 0 {
+				lookAtCloud(time.Now())
+			} else if err := lookAtPerson(context.Background(), sub, time.Now()); err != nil {
+				t.Error(err)
+			}
 		}()
 	}
 	wg.Wait()
@@ -179,6 +195,7 @@ func TestCloudSessionFallsAsleep(t *testing.T) {
 	// The minute it still has changes nothing; working again does, and it can fall asleep again.
 	cloudAgo(t, sub, "ask", 0)
 	say(`{"state":"waiting","needs":"Bash"}`)
+	cloudLook(t)
 	if session()["state"] != "asleep" {
 		t.Fatalf("woken by a beat: %v", session())
 	}
@@ -186,9 +203,9 @@ func TestCloudSessionFallsAsleep(t *testing.T) {
 	if session()["state"] != "busy" {
 		t.Fatalf("still asleep: %v", session())
 	}
-	say(`{"state":"ended"}`)
+	say(`{"state":"ended"}`) // and nothing more, as its runner stops
 	cloudAgo(t, sub, "quiet", 6*time.Minute)
-	say(`{"state":"ended"}`)
+	cloudLook(t)
 	eventually(t, "asleep again", func() bool { return session()["state"] == "asleep" && sleepTokensGone(db, sub, 3) })
 
 	door.mu.Lock()
@@ -221,7 +238,7 @@ func TestCloudSessionBusyWhileAsked(t *testing.T) {
 	door.say(func(http.ResponseWriter) bool { close(asked); <-goOn; return false })
 	termCall(r, own, "POST", state, `{"state":"idle"}`)
 	cloudAgo(t, sub, "quiet", 6*time.Minute)
-	termCall(r, own, "POST", state, `{"state":"idle"}`)
+	cloudLook(t)
 	<-asked
 	termCall(r, own, "POST", state, `{"state":"busy"}`)
 	close(goOn)
@@ -251,6 +268,7 @@ func TestCloudSessionUnheard(t *testing.T) {
 	if s := session(); s["silent"] != true || s["state"] != "starting" {
 		t.Fatalf("six minutes: %v", s)
 	}
+	cloudLook(t)
 	time.Sleep(100 * time.Millisecond)
 	if door.count() != 0 {
 		t.Fatal("asked before ten minutes")
@@ -258,7 +276,8 @@ func TestCloudSessionUnheard(t *testing.T) {
 	termCall(r, own, "POST", "/cloud-sessions/"+id+"/state", `{"state":"busy"}`)
 	cloudAgo(t, sub, "seen", 11*time.Minute)
 	session()
-	session()
+	cloudLook(t)
+	cloudLook(t)
 	eventually(t, "asleep", func() bool { return session()["state"] == "asleep" && sleepTokensGone(db, sub, 1) })
 	if s := session(); s["silent"] != nil || door.count() != 1 {
 		t.Fatalf("%v after %d calls", s, door.count())
@@ -277,11 +296,11 @@ func TestCloudSessionSleepOfGoneSandbox(t *testing.T) {
 	cloudStart(t, r, home)
 	cloudAgo(t, sub, "seen", 11*time.Minute)
 	get := func() termResp { return termCall(r, home, "GET", "/cloud-sessions", "") }
-	get()
+	cloudLook(t)
 	eventually(t, "never again", func() bool {
 		return common.Redis.HGet(context.Background(), cloudKey(sub), "ask").Val() == "9000000000000000"
 	})
-	get()
+	cloudLook(t)
 	time.Sleep(100 * time.Millisecond)
 	if door.count() != 1 || get().m["session"].(map[string]any)["state"] != "starting" || !sleepTokensGone(db, sub, 1) {
 		t.Fatalf("%d calls: %s", door.count(), get().raw)

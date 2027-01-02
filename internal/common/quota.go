@@ -3,7 +3,7 @@ package common
 // Tier-1 quota enforcement — the dogfood gate.
 //
 // Five caps, all per-tenant, all rolled at midnight UTC:
-//   1. cycles/day                                   (kind=cycle_start)
+//   1. cycles/day, except for a super_admin         (kind=cycle_start)
 //   2. LLM input+output tokens/day                  (kind=cycle_llm)
 //   3. Gmail sends/day                              (kind=external_api, endpoint=gmail.send)
 //   4. Slack posts/day                              (kind=external_api, endpoint=slack.post)
@@ -105,7 +105,7 @@ const (
 
 // Limits captures the headline numbers the UI surfaces alongside today's totals.
 type Limits struct {
-	CyclesDaily     int `json:"cycles_daily"`
+	CyclesDaily     int `json:"cycles_daily"` // 0 = no limit
 	LLMTokensDaily  int `json:"llm_tokens_daily"`
 	GmailSendsDaily int `json:"gmail_sends_daily"`
 	SlackPostsDaily int `json:"slack_posts_daily"`
@@ -119,6 +119,17 @@ func DefaultLimits() Limits {
 		GmailSendsDaily: envIntPos("LUMID_QUOTA_GMAIL_DAILY", DefaultGmailSendsDaily),
 		SlackPostsDaily: envIntPos("LUMID_QUOTA_SLACK_DAILY", DefaultSlackPostsDaily),
 	}
+}
+
+// LimitsFor is DefaultLimits as they apply to one person: a super_admin has no daily
+// run count (0 = no limit, as the handlers' personLimit says it). A role that cannot
+// be read keeps the cap.
+func LimitsFor(db *gorm.DB, userSub string) Limits {
+	l := DefaultLimits()
+	if userRole(db, userSub) == "super_admin" {
+		l.CyclesDaily = 0
+	}
+	return l
 }
 
 func envIntPos(key string, def int) int {
@@ -893,7 +904,7 @@ var StorageRefusal func(sub string) (bool, string)
 // writes a usage_events row. Unknown kinds are recorded but ungated.
 func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 	now := time.Now().UTC()
-	limits := DefaultLimits()
+	limits := LimitsFor(db, req.UserSub)
 	totals, err := FetchTodayTotals(db, req.UserSub)
 	if err != nil {
 		return ChargeRes{}, err
@@ -965,7 +976,7 @@ func CheckAndCharge(db *gorm.DB, req ChargeReq) (ChargeRes, error) {
 			n = 1
 		}
 		after.Cycles += n
-		if after.Cycles > limits.CyclesDaily {
+		if limits.CyclesDaily > 0 && after.Cycles > limits.CyclesDaily {
 			deny = "quota_exceeded_cycles_daily"
 		} else if StorageRefusal != nil {
 			// A new app run over the person's storage quota (handler/storage_refusal.go).

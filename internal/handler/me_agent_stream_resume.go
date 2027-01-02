@@ -206,7 +206,13 @@ func MeAgentChatStreamResume(c *gin.Context) {
 	deadline := time.Now().Add(chatStreamFollowMax)
 	var next int64
 	lastWrite := time.Now()
-	for time.Now().Before(deadline) {
+	lastEvent := time.Now()
+	for time.Now().Before(deadline) || codeChatRuns(id) { // one that can ask may wait for the person
+		if codeChatLost(id, lastEvent) {
+			fmt.Fprintf(c.Writer, "data: %s\n\ndata: {\"type\":\"done\"}\n\n", codeChatLostFrame)
+			c.Writer.Flush()
+			return
+		}
 		rctx, done := context.WithTimeout(ctx, 3*time.Second)
 		events, err := common.Redis.LRange(rctx, chatStreamKey(id), next, -1).Result()
 		done()
@@ -227,7 +233,15 @@ func MeAgentChatStreamResume(c *gin.Context) {
 			if len(events) > 0 {
 				c.Writer.Flush()
 				lastWrite = time.Now()
+				lastEvent = lastWrite
 			}
+		}
+		if time.Since(lastEvent) > 20*time.Second && time.Since(lastWrite) > 5*time.Second && codeChatRuns(id) {
+			if _, werr := fmt.Fprint(c.Writer, codeChatQuiet(lastEvent)); werr != nil {
+				return
+			}
+			c.Writer.Flush()
+			lastWrite = time.Now()
 		}
 		// Keep intermediaries from idling the connection out during long tools.
 		if time.Since(lastWrite) > 15*time.Second {

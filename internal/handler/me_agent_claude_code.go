@@ -101,6 +101,11 @@ var (
 var claudeSandboxScopes = []string{"claude:proxy", "xp:git"}
 
 func claudeSandboxPAT(userID string) (string, error) {
+	return claudeSandboxPATFor(userID, claudeSandboxPATFresh)
+}
+
+// claudeSandboxPATFor: one that still lives for at least `left` (a turn that waits for the person is long).
+func claudeSandboxPATFor(userID string, left time.Duration) (string, error) {
 	sandboxPATMu.Lock()
 	if e, ok := sandboxPATCache[userID]; ok && time.Until(e.exp) > claudeSandboxPATFresh {
 		sandboxPATMu.Unlock()
@@ -364,7 +369,12 @@ func streamClaudeCodeViaProxy(
 		sessionID = ""
 	}
 	tm.mark("session_check")
-	pat, err := claudeSandboxPAT(userID)
+	cc := codeChatFrom(ctx) // a turn that can ask (me_chat_code.go); nil = as always
+	patLife := claudeSandboxPATFresh
+	if cc != nil {
+		patLife = codeChatLongest
+	}
+	pat, err := claudeSandboxPATFor(userID, patLife)
 	if err != nil {
 		tm.report("sandbox_pat_error")
 		return fmt.Errorf("sandbox credential mint failed: %w", err)
@@ -403,6 +413,9 @@ func streamClaudeCodeViaProxy(
 	// CHAT_TOOL_PROFILE=safe|all overrides it; "off" omits the field entirely.
 	if tp := chatToolProfile(); tp != "" {
 		reqBody["tool_profile"] = tp
+	}
+	if cc != nil {
+		cc.fill(reqBody, messages, sessionID+newSessionID) // one of the two is empty
 	}
 	body, _ := json.Marshal(reqBody)
 
@@ -461,6 +474,10 @@ func streamClaudeCodeViaProxy(
 		})
 		return nil
 	}
+	if cc != nil && resp.StatusCode == http.StatusConflict {
+		emit(cc.busyFrame(resp.Body))
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("claude sandbox returned HTTP %d", resp.StatusCode)
 	}
@@ -483,7 +500,12 @@ func streamClaudeCodeViaProxy(
 	// running fully privileged while the UI shows a plan badge. For a feature
 	// whose entire value is "it cannot write", the absence of an error is not
 	// evidence; the echo is. An empty header means exactly that older image.
-	if requested := planOnly(permissionMode); requested != "" || resp.Header.Get("X-Permission-Mode") == "plan" {
+	if cc != nil {
+		defer cc.end(emit)
+		if !cc.begin(turnID, resp.Header.Get("X-Permission-Mode"), emit) {
+			return nil
+		}
+	} else if requested := planOnly(permissionMode); requested != "" || resp.Header.Get("X-Permission-Mode") == "plan" {
 		if !emit(map[string]any{
 			"type":      "permission_mode",
 			"mode":      resp.Header.Get("X-Permission-Mode"),
@@ -495,6 +517,7 @@ func streamClaudeCodeViaProxy(
 
 	tr := newClaudeTranslator(userID, emit)
 	tr.stopped = func() bool { return claudeTurnInterrupted(turnID, turn) }
+	tr.cc = cc
 	if turnID != "" {
 		tr.onRunaway = func(steps int) {
 			log.Printf("claude turn %s user=%s: runaway brake after %d search calls", turnID, userID, steps)
@@ -599,6 +622,7 @@ func streamClaudeCodeViaProxy(
 // see claude-sandbox BUILD.md.
 
 type claudeTranslator struct {
+	cc     *codeChat // a turn that can ask: sees every event first; nil = as always
 	userID string
 	emit   func(map[string]any) bool
 	// stopped reports whether the user asked to stop this turn. An interrupted
@@ -683,7 +707,7 @@ func (t *claudeTranslator) noteToolForBrake(name string) bool {
 		return false
 	}
 	t.searchRun++
-	if t.searchRun < runawayLimit {
+	if t.searchRun < runawayLimit || (t.cc != nil && t.searchRun < codeChatSearchLimit) {
 		return false
 	}
 	t.braked = true
@@ -736,6 +760,11 @@ func intField(m map[string]any, k string) int {
 
 func (t *claudeTranslator) handle(event map[string]any) bool {
 	parentID, _ := event["parent_tool_use_id"].(string)
+	if t.cc != nil {
+		if done, ok := t.cc.handle(t, event); done || !ok {
+			return ok
+		}
+	}
 
 	switch event["type"] {
 

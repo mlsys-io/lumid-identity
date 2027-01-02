@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 
@@ -469,4 +470,77 @@ func TestStandbyOfSomebodyElse(t *testing.T) {
 	if got := w.trade(w.code); got.code != 200 {
 		t.Fatalf("mine: %d %s", got.code, got.raw)
 	}
+}
+
+// lum.id is cut off: everybody falls silent together, and nobody's computer is gone.
+func TestStandbyWhenCutOff(t *testing.T) {
+	ctx := context.Background()
+	everybody := func(w *standbyWorld, people, each int, expired time.Duration) {
+		for p := range people {
+			for i := range each {
+				common.Redis.ZAdd(ctx, termEverybodyKey, &redis.Z{Member: fmt.Sprintf("cut-%d:%d", p, i), Score: float64(time.Now().Add(-expired).UnixMilli())})
+			}
+		}
+	}
+	for name, c := range map[string]struct {
+		people, each, here int
+		isCut              bool
+	}{
+		"two people":           {2, 2, 0, true},
+		"more than half":       {3, 1, 2, true},
+		"only half":            {3, 1, 3, false},
+		"too few":              {2, 1, 0, false},
+		"one person's machine": {1, 4, 0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newStandbyWorld(t)
+			clean := func() { common.Redis.Del(ctx, termEverybodyKey, cloudCutKey) }
+			clean()
+			t.Cleanup(clean)
+			for i := range c.here {
+				common.Redis.ZAdd(ctx, termEverybodyKey, &redis.Z{Member: fmt.Sprintf("here:%d", i), Score: float64(time.Now().Add(time.Hour).UnixMilli())})
+			}
+			w.looks(standbyLooks - 1)
+			everybody(w, c.people, c.each, 10*time.Second)
+			w.looks(1)
+			if started := w.session() != nil; started == c.isCut {
+				t.Fatalf("started: %v", started)
+			}
+			if !c.isCut {
+				return
+			}
+			everybody(w, c.people, c.each, time.Hour) // the cut goes on for longer than the looks
+			w.looks(standbyLooks + 2)
+			if w.session() != nil {
+				t.Fatal("started while cut off")
+			}
+			everybody(w, c.people, c.each, -time.Hour) // they are back; this one is not
+			w.looks(standbyLooks - 1)
+			if w.session() != nil {
+				t.Fatal("the looks of the cut count")
+			}
+			w.looks(1)
+			if w.session() == nil {
+				t.Fatal("never started after the cut")
+			}
+		})
+	}
+	t.Run("not for ever, and a clean exit is no cut", func(t *testing.T) {
+		w := newStandbyWorld(t)
+		common.Redis.Del(ctx, termEverybodyKey)
+		common.Redis.Set(ctx, cloudCutKey, 9, cloudCutMost)
+		w.looks(1)
+		if ttl := common.Redis.TTL(ctx, cloudCutKey).Val(); ttl <= 0 || ttl > cloudCutMost {
+			t.Fatalf("%v", ttl)
+		}
+		common.Redis.Del(ctx, cloudCutKey)
+		w.beat("busy")
+		if n := common.Redis.ZCard(ctx, termEverybodyKey).Val(); n != 1 {
+			t.Fatalf("%d", n)
+		}
+		w.leave()
+		if n := common.Redis.ZCard(ctx, termEverybodyKey).Val(); n != 0 {
+			t.Fatalf("%d after a clean exit", n)
+		}
+	})
 }

@@ -40,6 +40,8 @@ const (
 	cloudSleepTimer   = 60 // seconds the sandbox still gets
 	cloudJobEvery     = time.Minute
 	cloudJobKey       = "me:cloud:job" // when it last looked, ms
+	cloudCutKey       = "me:cloud:cut" // there while lum.id seems cut off: how many terminals there were
+	cloudCutMost      = 30 * time.Minute
 )
 
 var (
@@ -49,6 +51,29 @@ local last = tonumber(redis.call('GET', KEYS[1]) or '0')
 if ARGV[1] - last < tonumber(ARGV[2]) then return {0, 0} end
 redis.call('SET', KEYS[1], ARGV[1])
 return {1, last}`)
+	// KEYS everybody cut | ARGV now since most_ms : 1 when terminals are not heard because
+	// lum.id cannot be reached
+	//
+	// More than half of them, at least 3 and of at least two people, fell silent at
+	// once. One person's are often on one computer, which may really be gone. It lasts
+	// until half of them are there again, or most_ms.
+	cloudCutScript = redis.NewScript(`
+local here = redis.call('ZCOUNT', KEYS[1], '(' .. ARGV[1], '+inf')
+local gone = redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. ARGV[2], ARGV[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[2])
+local before = tonumber(redis.call('GET', KEYS[2]) or '0')
+if before > 0 then
+  if here * 2 < before then return {1} end
+  redis.call('DEL', KEYS[2])
+  redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+  return {0}
+end
+if #gone < 3 or #gone <= here then return {0} end
+local first, people = string.match(gone[1], '^[^:]+'), 1
+for _, m in ipairs(gone) do if string.match(m, '^[^:]+') ~= first then people = 2 end end
+if people < 2 then return {0} end
+redis.call('SET', KEYS[2], here + #gone, 'PX', ARGV[3])
+return {1}`)
 	// ARGV id seen is_unheard now quiet_ms retry_ms : the claim, when it is time, nobody
 	// has it, and nothing was heard since it was read
 	cloudDueScript = redis.NewScript(cloudRead + `
@@ -123,6 +148,17 @@ func lookAtCloud(now time.Time) {
 	}
 	// After a pause of the job nobody was heard, and nobody was listened to either.
 	isBack := now.UnixMilli()-luaInt(r[1]) > (cloudJobEvery * 5 / 2).Milliseconds()
+	// Two looks, since those of one cut can end on both sides of a look.
+	cut, err := termEval(ctx, cloudCutScript, []string{termEverybodyKey, cloudCutKey}, now.UnixMilli(),
+		now.Add(-2*cloudJobEvery).UnixMilli(), cloudCutMost.Milliseconds())
+	if err != nil {
+		log.Printf("[cloud-session] job: %v", err)
+		return
+	}
+	if luaInt(cut[0]) == 1 {
+		log.Printf("[cloud-session] most terminals fell silent at once: lum.id may be cut off, nothing is started")
+		isBack = true
+	}
 	for _, sub := range subs {
 		if err := lookAtPerson(ctx, sub, now, isBack); err != nil {
 			log.Printf("[cloud-session] job: %v", err)

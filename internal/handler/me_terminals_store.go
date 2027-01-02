@@ -4,6 +4,7 @@ package handler
 // change is one Lua script: check and write cannot be split by the other replica.
 //
 //	me:term:idx:<sub>              zset  terminal id → expiry (ms)
+//	me:term:everybody              zset  "<sub>:<terminal id>" → expiry (ms), for cutOff
 //	me:term:rec:<sub>:<id>         JSON terminalRec, 150 s
 //	me:term:req:<sub>:<id>         hash {id, ref}: the one waiting request, 10 min
 //	me:term:end:<sub>:<id>:<rid>   how a request ended, 10 min (makes repeats safe)
@@ -81,7 +82,9 @@ func luaStrs(v any) []string {
 
 // ── terminals ────────────────────────────────────────────────────────────────
 
-// KEYS idx rec req stream | ARGV now id json max ttl idxttl
+const termEverybodyKey = "me:term:everybody"
+
+// KEYS idx rec req stream everybody | ARGV now id json max ttl idxttl sub
 var heartbeatScript = redis.NewScript(`
 local gone = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
 if #gone > 0 then redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', ARGV[1]) end
@@ -94,6 +97,7 @@ local old = known and redis.call('GET', KEYS[2]) or ''
 redis.call('SET', KEYS[2], ARGV[3], 'PX', ARGV[5])
 redis.call('ZADD', KEYS[1], tonumber(ARGV[1]) + tonumber(ARGV[5]), ARGV[2])
 redis.call('PEXPIRE', KEYS[1], ARGV[6])
+redis.call('ZADD', KEYS[5], tonumber(ARGV[1]) + tonumber(ARGV[5]), ARGV[7] .. ':' .. ARGV[2])
 return {1, old, redis.call('HGET', KEYS[3], 'id') or '', redis.call('HGET', KEYS[3], 'ref') or '',
   redis.call('EXISTS', KEYS[4]), gone}`)
 
@@ -111,8 +115,8 @@ func storeHeartbeat(ctx context.Context, sub string, rec terminalRec, now time.T
 	}
 	id := rec.TerminalID
 	r, err := termEval(ctx, heartbeatScript,
-		[]string{termIdxKey(sub), termRecKey(sub, id), termReqKey(sub, id), streamOpenKey(sub)},
-		now.UnixMilli(), id, b, terminalMaxPerUser, terminalTTL.Milliseconds(), terminalIndexTTL.Milliseconds())
+		[]string{termIdxKey(sub), termRecKey(sub, id), termReqKey(sub, id), streamOpenKey(sub), termEverybodyKey},
+		now.UnixMilli(), id, b, terminalMaxPerUser, terminalTTL.Milliseconds(), terminalIndexTTL.Milliseconds(), sub)
 	if err != nil {
 		return heartbeatResult{}, err
 	}
@@ -192,8 +196,9 @@ func listTerminals(ctx context.Context, sub string, now time.Time) ([]terminalRe
 	return out, nil
 }
 
-// KEYS idx rec req | ARGV now id endprefix endttl
+// KEYS idx rec req everybody | ARGV now id endprefix endttl sub
 var deleteScript = redis.NewScript(`
+redis.call('ZREM', KEYS[4], ARGV[5] .. ':' .. ARGV[2])
 local exp = redis.call('ZSCORE', KEYS[1], ARGV[2])
 local rec = redis.call('GET', KEYS[2])
 if not exp or tonumber(exp) <= tonumber(ARGV[1]) or not rec then return {0, '', ''} end
@@ -204,8 +209,8 @@ redis.call('DEL', KEYS[2], KEYS[3])
 return {1, rec, rid}`)
 
 func deleteTerminal(ctx context.Context, sub, id string, now time.Time) (rec terminalRec, pending string, found bool, err error) {
-	r, err := termEval(ctx, deleteScript, []string{termIdxKey(sub), termRecKey(sub, id), termReqKey(sub, id)},
-		now.UnixMilli(), id, termEndPrefix(sub, id), terminalRequestTTL.Milliseconds())
+	r, err := termEval(ctx, deleteScript, []string{termIdxKey(sub), termRecKey(sub, id), termReqKey(sub, id), termEverybodyKey},
+		now.UnixMilli(), id, termEndPrefix(sub, id), terminalRequestTTL.Milliseconds(), sub)
 	if err != nil || len(r) != 3 || luaInt(r[0]) == 0 {
 		return rec, "", false, err
 	}

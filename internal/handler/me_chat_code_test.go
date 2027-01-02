@@ -87,7 +87,7 @@ func newCodeSandbox(t *testing.T) *codeSandbox {
 		io.WriteString(w, out)
 	})
 	s.Server = httptest.NewServer(mux)
-	t.Cleanup(s.Close)
+	t.Cleanup(func() { s.CloseClientConnections(); s.Close() }) // a failed test must not wait for an open turn
 	t.Setenv("CLAUDE_SANDBOX_URL", s.URL)
 	t.Setenv("LUMID_CHAT_ENGINE", "")
 	return s

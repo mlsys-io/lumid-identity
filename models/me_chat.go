@@ -35,6 +35,8 @@ type MeChat struct {
 	// Claude CLI session id backing this thread, so --resume continuity
 	// survives a reload (and, now, a different replica).
 	ClaudeSessionID string `gorm:"column:claude_session_id;size:128" json:"claude_session_id,omitempty"`
+	// Where the chat went on, as JSON (chatSession); "" while it is only a chat.
+	Session string `gorm:"column:session;size:512" json:"-"`
 
 	MsgCount int `gorm:"column:msg_count" json:"msg_count"`
 	// Messages as stored JSON. longtext: transcripts with tool results and

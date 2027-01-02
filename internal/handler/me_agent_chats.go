@@ -73,6 +73,8 @@ type chatRecord struct {
 	// showing every thread for the app, because attributing another
 	// strategy's conversation to this one is worse than an empty table.
 	StrategyID string `json:"strategy_id,omitempty"`
+	// Session: where the chat went on, told by the plugin (me_chat_session.go).
+	Session *chatSession `json:"session,omitempty"`
 }
 
 func chatsDir(userID string) string {
@@ -140,6 +142,8 @@ func MeChatsList(c *gin.Context) {
 		MsgCount   int    `json:"msg_count"`
 		CreatedAt  string `json:"created_at"`
 		UpdatedAt  string `json:"updated_at"`
+
+		Session *chatSession `json:"session,omitempty"`
 	}
 	rows := make([]listRow, 0, len(recs))
 	for _, r := range recs {
@@ -147,6 +151,7 @@ func MeChatsList(c *gin.Context) {
 			ID: r.ID, Title: r.Title, Model: r.Model, Mode: r.Mode, App: r.App,
 			StrategyID: r.StrategyID,
 			MsgCount:   len(r.Messages), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+			Session: r.Session,
 		})
 	}
 	// Newest-updated first. chatStoreList already orders by updated_at, but any

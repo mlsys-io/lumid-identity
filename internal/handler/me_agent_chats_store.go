@@ -69,6 +69,9 @@ func fromRow(m *models.MeChat) *chatRecord {
 		CreatedAt:       m.CreatedAt.UTC().Format(chatTimeFmt),
 		UpdatedAt:       m.UpdatedAt.UTC().Format(chatTimeFmt),
 	}
+	if m.Session != "" {
+		_ = json.Unmarshal([]byte(m.Session), &r.Session)
+	}
 	if m.Messages != "" {
 		// A row whose blob failed to parse still lists (title, timestamps are
 		// columns) — better a thread with no body than a 500 on the whole list.
@@ -77,13 +80,20 @@ func fromRow(m *models.MeChat) *chatRecord {
 	return r
 }
 
-// chatStoreSave upserts one transcript.
+// chatStoreSave upserts one transcript. Where it went on is written by chatStoreSession alone, so a save
+// that read the row before that cannot put the old value back.
 func chatStoreSave(userSub string, r *chatRecord) error {
 	row, err := toRow(userSub, r)
 	if err != nil {
 		return err
 	}
-	return common.DB.Save(row).Error
+	return common.DB.Omit("Session").Save(row).Error
+}
+
+// chatStoreSession writes where a chat went on, without making the chat look newly used.
+func chatStoreSession(userSub, id string, v chatSession) error {
+	b, _ := json.Marshal(v)
+	return common.DB.Model(&models.MeChat{}).Where("id = ? AND user_sub = ?", id, userSub).UpdateColumn("session", string(b)).Error
 }
 
 // chatStoreGet returns one transcript, migrating a legacy file on first read.

@@ -461,10 +461,12 @@ func lastRunDetailFromDB(userSub, app, loop string) (float64, bool, string, *boo
 // RunResult is what a run that checks something found (CLAUDE-CODE.md section
 // 12.10). A number the run did not record is absent, not 0.
 type RunResult struct {
-	Failing *int   `json:"failing,omitempty"`
-	Checks  *int   `json:"checks,omitempty"`
-	Skipped *int   `json:"skipped,omitempty"`
-	Summary string `json:"summary,omitempty"` // the app's own words: untrusted text
+	Failing *int `json:"failing,omitempty"`
+	Checks  *int `json:"checks,omitempty"`
+	Skipped *int `json:"skipped,omitempty"`
+	// What the run says it cost; not always whole, unlike the counts.
+	CostUSD *float64 `json:"cost_usd,omitempty"`
+	Summary string   `json:"summary,omitempty"` // the app's own words: untrusted text
 }
 
 // runResultOf reads the run's own metrics, top level only: the same names deeper in
@@ -481,6 +483,9 @@ func runResultOf(metrics map[string]any) *RunResult {
 	}
 	summary, _ := metrics["result_summary"].(string)
 	r := RunResult{Failing: count("failing"), Checks: count("checks"), Skipped: count("skipped"), Summary: cleanLabel(summary, 300)}
+	if f, isNum := metrics["cost_usd"].(float64); isNum && f >= 0 { // JSON has no NaN or infinity
+		r.CostUSD = &f
+	}
 	if r == (RunResult{}) {
 		return nil
 	}

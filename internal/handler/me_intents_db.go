@@ -44,12 +44,13 @@ var actionsNeedingBearer = map[string]bool{
 	"add_skill":      true,
 	// Git-backed edits commit AS the user (CLAUDE-CODE.md section 1), so the
 	// scheduler needs their bearer to push, and their name/email to author.
-	"patch_experiment": true,
-	"patch_loop":       true,
-	"app_file_write":   true,
-	"remove_loop":      true, // a trash-icon delete on a git install is the user's commit
-	"sync_install":     true, // clones main or the published tag of the installed repo
-	"run_loop":         true, // cycle's auto_publish pushes to the user's xpcloud repo
+	"patch_experiment":   true,
+	"experiment_control": true, // experiments/<id>.yaml is a file of its own: its status is a commit
+	"patch_loop":         true,
+	"app_file_write":     true,
+	"remove_loop":        true, // a trash-icon delete on a git install is the user's commit
+	"sync_install":       true, // clones main or the published tag of the installed repo
+	"run_loop":           true, // cycle's auto_publish pushes to the user's xpcloud repo
 }
 
 const (
@@ -473,7 +474,7 @@ func InternalMeIntentResult(c *gin.Context) {
 // commitsAsUser: intents whose scheduler side writes git as the caller.
 var commitsAsUser = map[string]bool{
 	"patch_experiment": true, "patch_loop": true, "app_file_write": true, "sync_install": true,
-	"remove_loop": true,
+	"remove_loop": true, "experiment_control": true,
 }
 
 // commitAuthor is the git author for a user: username, else display name,

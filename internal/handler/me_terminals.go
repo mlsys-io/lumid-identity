@@ -5,11 +5,11 @@ package handler
 // and ask one of them to move to another session.
 //
 //	POST   /me/terminals/heartbeat          PAT with mcp, or browser
-//	GET    /me/terminals                    PAT with mcp, or browser
+//	GET    /me/terminals                    PAT with mcp, or browser, or a run (runMayRead)
 //	POST   /me/terminals/:id/open           signed-in browser ONLY
 //	POST   /me/terminals/:id/requests/:rid  PAT with mcp
 //	DELETE /me/terminals/:id                PAT with mcp, or browser
-//	GET    /me/apps/:app/work               PAT with mcp, or browser
+//	GET    /me/apps/:app/work               PAT with mcp, or browser, or a run of that app
 //	PUT    /me/apps/:app/repos              PAT with mcp (me_app_repos.go)
 //	GET    /me/apps/:app/repos              PAT with mcp, or browser
 //	POST   /me/deliveries/:run/approve      signed-in browser ONLY, admin (me_work_approve.go)
@@ -86,13 +86,14 @@ const (
 	callersPATOrBrowser terminalCallers = iota
 	callersPATOnly
 	callersBrowserOnly
+	callersOrRun // as callersPATOrBrowser, and a live run of the person's app: reads only
 )
 
 // terminalCaller authenticates one terminal route and answers when it refuses.
 // It is an allow-list of exactly two credentials: a PAT with scope mcp, and a
 // browser login. Every other token lum.id issues (OAuth access tokens, a tenant
 // run's bearer, internally minted ones, the chat sandbox's PAT, and any kind
-// added later) gets 403.
+// added later) gets 403. Three reads also take a run's bearer: see runMayRead.
 func terminalCaller(c *gin.Context, allow terminalCallers) (string, bool) {
 	tok := bearerToken(c)
 	if strings.HasPrefix(tok, "lm_pat_") || strings.HasPrefix(tok, "rm_pat_") {
@@ -130,11 +131,57 @@ func terminalCaller(c *gin.Context, allow terminalCallers) (string, bool) {
 		fail(c, http.StatusServiceUnavailable, 1503, "could not check your sign-in right now; try again")
 		return "", false
 	}
+	if !web && allow == callersOrRun {
+		app, err := runMayRead(c, tok, sub)
+		if err != nil {
+			fail(c, http.StatusServiceUnavailable, 1503, "could not check this run right now; try again")
+			return "", false
+		}
+		if app != "" {
+			c.Set(ctxReadingRunApp, app)
+			return sub, true
+		}
+	}
 	if !web {
 		fail(c, http.StatusForbidden, 1403, "this kind of token is not accepted here: use a signed-in browser or a token with scope mcp")
 		return "", false
 	}
 	return sub, true
+}
+
+// ctxReadingRunApp: set when the caller is a run; the value is the app it runs.
+const ctxReadingRunApp = "reading_run_app"
+
+// runMayRead returns the app of the run that tok was minted for, or "" when tok is
+// not the bearer of one of sub's runs that is still going on (run_credential.go).
+// An app's own check needs to know what is open before it puts a session to sleep.
+// The bearer is held by app code, so this is for GET only and the handlers give it
+// no more than that.
+func runMayRead(c *gin.Context, tok, sub string) (string, error) {
+	claims, err := common.VerifyJWTFor(tok, common.AudienceEcosystem)
+	if c.Request.Method != http.MethodGet || err != nil || claims.Subject != sub || claims.App == "" || claims.RunID == "" {
+		return "", nil
+	}
+	if common.DB == nil {
+		return "", errors.New("no database")
+	}
+	var row models.RunCredential
+	res := common.DB.Where("id = ?", claims.RunID).Limit(1).Find(&row)
+	if res.Error != nil || res.RowsAffected == 0 {
+		return "", res.Error
+	}
+	if row.UserID != sub || row.App != claims.App || row.RevokedAt != nil || !row.ExpiresAt.After(time.Now()) {
+		return "", nil
+	}
+	return row.App, nil
+}
+
+// refForRun hides a ref that is not of the run's own app.
+func refForRun(ref, app string) string {
+	if p, err := parseRef(ref); err != nil || p.App != app {
+		return ""
+	}
+	return ref
 }
 
 func scopesHaveMCP(scopes string) bool {
@@ -512,7 +559,7 @@ func MeTerminalHeartbeat(c *gin.Context) {
 
 // MeTerminalsList — GET /me/terminals
 func MeTerminalsList(c *gin.Context) {
-	sub, allowed := terminalCaller(c, callersPATOrBrowser)
+	sub, allowed := terminalCaller(c, callersOrRun)
 	if !allowed {
 		return
 	}
@@ -520,6 +567,13 @@ func MeTerminalsList(c *gin.Context) {
 	if err != nil {
 		failTerminalStore(c)
 		return
+	}
+	if app := c.GetString(ctxReadingRunApp); app != "" {
+		// Every terminal counts as open, but its computer, folder and other apps are not the run's business.
+		for i, t := range list {
+			list[i] = terminalRec{TerminalID: t.TerminalID, ClaudeSessionID: t.ClaudeSessionID,
+				Ref: refForRun(t.Ref, app), State: t.State, LastSeen: t.LastSeen}
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"terminals": list})
 }
@@ -655,13 +709,17 @@ func MeTerminalDelete(c *gin.Context) {
 // MeAppWork — GET /me/apps/:app/work. Always the caller's own reports; an app with
 // none (or one the caller does not have) is an empty map.
 func MeAppWork(c *gin.Context) {
-	sub, allowed := terminalCaller(c, callersPATOrBrowser)
+	sub, allowed := terminalCaller(c, callersOrRun)
 	if !allowed {
 		return
 	}
 	app := c.Param("app")
 	if !refSlugRe.MatchString(app) {
 		fail(c, http.StatusNotFound, 1404, "no such app")
+		return
+	}
+	if run := c.GetString(ctxReadingRunApp); run != "" && run != app {
+		fail(c, http.StatusForbidden, 1403, "a run may only read the work of its own app")
 		return
 	}
 	work, err := listWork(c.Request.Context(), sub, app, time.Now())

@@ -250,7 +250,7 @@ func MeCloudSessionStart(c *gin.Context) {
 
 // MeCloudSessionGet — GET /me/cloud-sessions -> {session: null | {...}}
 func MeCloudSessionGet(c *gin.Context) {
-	sub, allowed := terminalCaller(c, callersPATOrBrowser)
+	sub, allowed := terminalCaller(c, callersOrRun)
 	if !allowed {
 		return
 	}
@@ -260,6 +260,10 @@ func MeCloudSessionGet(c *gin.Context) {
 		return
 	}
 	if s, _, found := cloudFrom(r); found {
+		if app := c.GetString(ctxReadingRunApp); app != "" { // as for terminals
+			s = cloudSession{ID: s.ID, ClaudeSessionID: s.ClaudeSessionID, Ref: refForRun(s.Ref, app), State: s.State,
+				StartedAt: s.StartedAt, EndsAt: s.EndsAt, LastSeen: s.LastSeen}
+		}
 		c.JSON(http.StatusOK, gin.H{"session": s})
 		return
 	}

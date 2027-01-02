@@ -73,6 +73,7 @@ func registerCloudSessionRoutes(v1 *gin.RouterGroup) {
 	g.GET("", MeCloudSessionGet)
 	g.POST("/:id/state", MeCloudSessionState)
 	g.DELETE("/:id", MeCloudSessionEnd)
+	registerCloudStandbyRoutes(v1)
 }
 
 type cloudSession struct {
@@ -89,7 +90,8 @@ type cloudSession struct {
 	LastSeen        string `json:"last_seen"`
 	// The sandbox is kept for 30 days from when it fell asleep, so never less than this.
 	KeptUntil string `json:"kept_until,omitempty"`
-	Silent    bool   `json:"silent,omitempty"` // said to work, but not heard from
+	Silent    bool   `json:"silent,omitempty"`    // said to work, but not heard from
+	ByItself  bool   `json:"by_itself,omitempty"` // lum.id started it from a standby
 }
 
 // ── store ────────────────────────────────────────────────────────────────────
@@ -99,19 +101,24 @@ const cloudWatchKey = "me:cloud:watch"
 
 func cloudKey(sub string) string { return "me:cloud:" + sub }
 
-// cloudKeys are KEYS[1] to [5] of every script here, and the watch set is [6].
+// cloudKeys are the KEYS of every script here: [1] to [5] sessions, [6] the watch set,
+// [7] to [11] standbys (me_cloud_standby.go), [12] the person's terminals.
 func cloudKeys(sub string) []string {
 	keys := []string{cloudKey(sub)}
 	for i := 2; i <= cloudPlaces; i++ {
 		keys = append(keys, fmt.Sprintf("%s:%d", cloudKey(sub), i))
 	}
-	return append(keys, cloudWatchKey)
+	keys = append(keys, cloudWatchKey)
+	for i := 1; i <= cloudPlaces; i++ {
+		keys = append(keys, fmt.Sprintf("me:standby:%s:%d", sub, i))
+	}
+	return append(keys, termIdxKey(sub))
 }
 
 const cloudRead = `
 local function read(k)
-  local h = redis.call('HMGET', k, 'id', 'tok', 'rec', 'state', 'needs', 'seen')
-  for i = 1, 6 do h[i] = h[i] or '' end
+  local h = redis.call('HMGET', k, 'id', 'tok', 'rec', 'state', 'needs', 'seen', 'time_up')
+  for i = 1, 7 do h[i] = h[i] or '' end
   return h
 end
 local function all()
@@ -122,18 +129,21 @@ end
 local function place(id)
   for i = 1, 5 do if redis.call('HGET', KEYS[i], 'id') == id then return KEYS[i] end end
 end
+-- The place, from KEYS[from] on, of the record of a conversation.
+local function talk(from, conversation)
+  for i = from, from + 4 do
+    local rec = redis.call('HGET', KEYS[i], 'rec')
+    if rec and cjson.decode(rec).claude_session_id == conversation then return KEYS[i] end
+  end
+end
 `
 
 var (
 	// ARGV id rec state seen ttl sub conversation : those that are there, when it cannot start
 	cloudStartScript = redis.NewScript(cloudRead + `
 local free
-for i = 1, 5 do
-  local rec = redis.call('HGET', KEYS[i], 'rec')
-  if not rec then free = free or KEYS[i]
-  elseif cjson.decode(rec).claude_session_id == ARGV[7] then return all() end
-end
-if not free then return all() end
+for i = 1, 5 do if redis.call('EXISTS', KEYS[i]) == 0 then free = free or KEYS[i] end end
+if not free or talk(1, ARGV[7]) then return all() end
 redis.call('HSET', free, 'id', ARGV[1], 'rec', ARGV[2], 'state', ARGV[3], 'seen', ARGV[4])
 redis.call('PEXPIRE', free, ARGV[5])
 redis.call('SADD', KEYS[6], ARGV[6])
@@ -141,7 +151,9 @@ return {}`)
 	// ARGV sub : reading also puts a session from before the job under its eyes
 	cloudListScript = redis.NewScript(cloudRead + `
 local out = all()
-if #out > 0 then redis.call('SADD', KEYS[6], ARGV[1]) else redis.call('SREM', KEYS[6], ARGV[1]) end
+local some = #out > 0
+for i = 7, 11 do some = some or redis.call('EXISTS', KEYS[i]) == 1 end
+redis.call(some and 'SADD' or 'SREM', KEYS[6], ARGV[1])
 return out`)
 	// ARGV id tok : nothing when it was ended in the meantime
 	cloudTokenScript = redis.NewScript(cloudRead + `
@@ -149,7 +161,7 @@ local k = place(ARGV[1])
 if not k then return {} end
 redis.call('HSET', k, 'tok', ARGV[2])
 return {1}`)
-	// ARGV id tok state needs seen now : the fields as they are now, and whether they changed
+	// ARGV id tok state needs seen now is_time_up : the fields as they are now, and whether they changed
 	//
 	// Asleep stays until it works again: the sandbox goes on for a minute after it was asked.
 	cloudStateScript = redis.NewScript(cloudRead + `
@@ -166,15 +178,18 @@ if works or old[4] ~= 'asleep' then
   end
   if works or changed == 1 then redis.call('HDEL', k, 'quiet', 'ask') end
   if not works then redis.call('HSETNX', k, 'quiet', ARGV[6]) end
+  redis.call('HSET', k, 'time_up', ARGV[7])
 end
 local now = read(k)
 now[#now + 1] = changed
 return now`)
-	// ARGV id
+	// ARGV id : a person ended it, so its standby waits for a terminal before it starts another
 	cloudEndScript = redis.NewScript(cloudRead + `
 local k = place(ARGV[1])
 if not k then return {} end
 local old = read(k)
+local standby = talk(7, cjson.decode(old[3]).claude_session_id)
+if standby then redis.call('HSET', standby, 'armed', '0', 'session', '') end
 redis.call('DEL', k)
 return old`)
 )
@@ -191,7 +206,8 @@ func cloudFrom(r []any) (s cloudSession, tokenID string, found bool) {
 // heldSession is a session with the id of its token's row.
 type heldSession struct {
 	cloudSession
-	tokenID string
+	tokenID  string
+	isTimeUp bool // it would have gone on, but its 8 hours were over
 }
 
 // cloudSessions is a script's list, newest first.
@@ -200,7 +216,7 @@ func cloudSessions(r []any) []heldSession {
 	for _, v := range r {
 		f, _ := v.([]any)
 		if s, tok, found := cloudFrom(f); found {
-			out = append(out, heldSession{s, tok})
+			out = append(out, heldSession{s, tok, luaStr(f[6]) == "1"})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
@@ -215,6 +231,14 @@ func listCloudSessions(ctx context.Context, sub string) ([]heldSession, error) {
 // publishCloudSession: a nil session is the end of the one with that id.
 func publishCloudSession(sub, id string, s *cloudSession) {
 	publishTerminalFrame(sub, gin.H{"type": "cloud_session", "session": s, "id": id})
+}
+
+// flag is how a yes or no reaches a script.
+func flag(is bool) string {
+	if is {
+		return "1"
+	}
+	return "0"
 }
 
 func failCloudStore(c *gin.Context) {
@@ -398,7 +422,7 @@ func cloudSessionCaller(c *gin.Context) (*models.Token, bool) {
 	return row, true
 }
 
-// MeCloudSessionState — POST /me/cloud-sessions/:id/state {state, needs}
+// MeCloudSessionState — POST /me/cloud-sessions/:id/state {state, needs, time_up}
 //
 // The sandbox runs whatever Claude runs there, so this is untrusted: it can change
 // two words of its own session and nothing else. 401 or 404 tells it to stop.
@@ -408,8 +432,9 @@ func MeCloudSessionState(c *gin.Context) {
 		return
 	}
 	var b struct {
-		State string `json:"state"`
-		Needs string `json:"needs"`
+		State  string `json:"state"`
+		Needs  string `json:"needs"`
+		TimeUp bool   `json:"time_up"`
 	}
 	if !bindTerminalBody(c, &b) {
 		return
@@ -428,7 +453,7 @@ func MeCloudSessionState(c *gin.Context) {
 	}
 	now := time.Now()
 	r, err := termEval(c.Request.Context(), cloudStateScript, cloudKeys(row.UserID), id, row.ID, b.State, b.Needs,
-		now.UTC().Format(time.RFC3339), now.UnixMilli())
+		now.UTC().Format(time.RFC3339), now.UnixMilli(), flag(b.TimeUp && b.State == "ended"))
 	if err != nil {
 		failCloudStore(c)
 		return
@@ -490,7 +515,7 @@ func MeCloudSessionEnd(c *gin.Context) {
 	}
 	publishCloudSession(sub, id, nil)
 	if s.State != "asleep" && !strings.HasPrefix(bearerToken(c), patCleartextPrefix) {
-		go sleepEndedSandbox(sub, s.SandboxID)
+		inCloudWork(func() { sleepEndedSandbox(sub, s.SandboxID) })
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "sandbox_id": s.SandboxID})
 }

@@ -21,6 +21,7 @@ type fakeSandboxDoor struct {
 	mu     sync.Mutex
 	calls  int
 	tokens []models.Token
+	tools  []string
 	wrong  []string
 	answer func(w http.ResponseWriter) bool // true: it answered
 }
@@ -54,7 +55,9 @@ func sandboxDoor(t *testing.T, owner string) *fakeSandboxDoor {
 			return
 		}
 		f.tokens = append(f.tokens, *row)
-		if r.URL.Path != "/mcp/" || q.Method != "tools/call" || q.Params.Name != "sandbox_set_timeout" || q.Params.Arguments["timeout_s"] != float64(60) {
+		f.tools = append(f.tools, q.Params.Name)
+		want := map[string]float64{"sandbox_set_timeout": 60, "sandbox_resume": 8 * 3600}[q.Params.Name]
+		if r.URL.Path != "/mcp/" || q.Method != "tools/call" || want == 0 || q.Params.Arguments["timeout_s"] != want {
 			f.wrong = append(f.wrong, r.URL.Path+" "+q.Params.Name)
 		}
 		if f.answer != nil && f.answer(w) {
@@ -69,6 +72,7 @@ func sandboxDoor(t *testing.T, owner string) *fakeSandboxDoor {
 	}))
 	t.Cleanup(srv.Close)
 	t.Setenv("MEASURE_LLM_PROXY_URL", srv.URL)
+	t.Cleanup(cloudWork.Wait) // first of all: what still goes on needs the address
 	return f
 }
 
@@ -182,7 +186,7 @@ func TestCloudSessionFallsAsleep(t *testing.T) {
 			defer wg.Done()
 			if i%2 == 0 {
 				lookAtCloud(time.Now())
-			} else if err := lookAtPerson(context.Background(), sub, time.Now()); err != nil {
+			} else if err := lookAtPerson(context.Background(), sub, time.Now(), false); err != nil {
 				t.Error(err)
 			}
 		}()

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -18,7 +19,8 @@ import (
 	"lumid_identity/internal/common"
 )
 
-// Once a minute one identity looks at every cloud session.
+// Once a minute one identity looks at every cloud session, and at every standby
+// (me_cloud_standby.go).
 //
 // One where nothing happens goes to sleep: identity sets its sandbox's timer to a
 // minute, and the sandbox, made with auto_pause, pauses and keeps everything. The
@@ -69,6 +71,22 @@ redis.call('HSET', k, 'ask', ARGV[4])
 return read(k)`)
 )
 
+// cloudWork are the calls to sandboxes that go on beside the requests; tests wait for them.
+var cloudWork sync.WaitGroup
+
+func inCloudWork(f func()) {
+	cloudWork.Add(1)
+	go func() {
+		defer cloudWork.Done()
+		defer func() {
+			if p := recover(); p != nil {
+				log.Printf("[cloud-session] background work panicked: %v", p)
+			}
+		}()
+		f()
+	}()
+}
+
 func cloudUnheard(s cloudSession, now time.Time) time.Duration {
 	seen, err := time.Parse(time.RFC3339, s.LastSeen)
 	if err != nil {
@@ -103,24 +121,29 @@ func lookAtCloud(now time.Time) {
 		log.Printf("[cloud-session] job: %v", err)
 		return
 	}
+	// After a pause of the job nobody was heard, and nobody was listened to either.
+	isBack := now.UnixMilli()-luaInt(r[1]) > (cloudJobEvery * 5 / 2).Milliseconds()
 	for _, sub := range subs {
-		if err := lookAtPerson(ctx, sub, now); err != nil {
+		if err := lookAtPerson(ctx, sub, now, isBack); err != nil {
 			log.Printf("[cloud-session] job: %v", err)
 		}
 	}
 }
 
-func lookAtPerson(ctx context.Context, sub string, now time.Time) error {
+func lookAtPerson(ctx context.Context, sub string, now time.Time, isBack bool) error {
 	list, err := listCloudSessions(ctx, sub)
 	if err != nil {
 		return err
 	}
 	for _, s := range list {
+		if s.ByItself && s.tokenID == "" { // started, and its code was not traded yet: lookAtStandbys
+			continue
+		}
 		if err := sleepIfDue(ctx, sub, s.cloudSession, now); err != nil {
 			return err
 		}
 	}
-	return nil
+	return lookAtStandbys(ctx, sub, list, now, isBack)
 }
 
 // sleepIfDue: after the 8 hours the sandbox's own timer has run out already.
@@ -129,14 +152,10 @@ func sleepIfDue(ctx context.Context, sub string, s cloudSession, now time.Time) 
 	if err != nil || now.After(ends) || s.State == "asleep" {
 		return nil
 	}
-	unheard := 0
-	if cloudUnheard(s, now) > cloudUnheardSleep {
-		unheard = 1
-	}
-	r, err := termEval(ctx, cloudDueScript, cloudKeys(sub), s.ID, s.LastSeen, unheard, now.UnixMilli(),
+	r, err := termEval(ctx, cloudDueScript, cloudKeys(sub), s.ID, s.LastSeen, flag(cloudUnheard(s, now) > cloudUnheardSleep), now.UnixMilli(),
 		cloudQuietFor.Milliseconds(), cloudSleepRetry.Milliseconds())
 	if err == nil && len(r) == 1 {
-		go sleepCloudSession(sub, s, luaStr(r[0]))
+		inCloudWork(func() { sleepCloudSession(sub, s, luaStr(r[0])) })
 	}
 	return err
 }
@@ -144,11 +163,6 @@ func sleepIfDue(ctx context.Context, sub string, s cloudSession, now time.Time) 
 // sleepCloudSession runs in the background, for the one caller that got the claim.
 // A failure leaves the claim to run out, and a later look tries again.
 func sleepCloudSession(sub string, s cloudSession, claim string) {
-	defer func() {
-		if p := recover(); p != nil {
-			log.Printf("[cloud-session] sleep of %s panicked: %v", s.ID, p)
-		}
-	}()
 	err := sandboxSleep(sub, s.SandboxID)
 	state, ask := "asleep", claim
 	if err != nil {

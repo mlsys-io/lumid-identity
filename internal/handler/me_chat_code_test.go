@@ -237,7 +237,7 @@ func (s *codeStream) saw(typ string) (out []map[string]any) {
 	return out
 }
 
-const askLine = `{"type":"lumid_ask","ask_id":"a1","turn_id":"t-1","tool_use_id":"tu1","kind":"permission","tool":"Bash","input":{"command":"touch 'a  b' && echo \"$X\""},"description":"","reason":"","rules":[{"id":"r1","label":"touch *"}],"expires_at":"2027-01-02T10:00:00Z"}`
+const askLine = `{"type":"lumid_ask","ask_id":"a1","turn_id":"t-1","tool_use_id":"tu1","kind":"permission","tool":"Bash","input":{"command":"touch 'a  b' && echo \"$X\""},"description":"","reason":"","places":3,"rules":[{"id":"r1","label":"touch *"}],"expires_at":"2027-01-02T10:00:00Z"}`
 
 // The whole way of a question: asked, shown again after a reload, answered once, remembered for this chat only.
 func TestCodeChatQuestionIsAskedAndAnsweredOnce(t *testing.T) {
@@ -257,7 +257,7 @@ func TestCodeChatQuestionIsAskedAndAnsweredOnce(t *testing.T) {
 	ask := s.until("ask")
 	var line map[string]any
 	_ = json.Unmarshal([]byte(askLine), &line)
-	if !reflect.DeepEqual(ask["input"], line["input"]) || ask["turn_id"] != "t-1" || ask["tool_use_id"] != "tu1" || ask["reason"] != nil {
+	if !reflect.DeepEqual(ask["input"], line["input"]) || ask["turn_id"] != "t-1" || ask["tool_use_id"] != "tu1" || ask["reason"] != nil || ask["places"] != 3.0 {
 		t.Fatalf("ask %v", ask)
 	}
 	// A reload finds the open question.

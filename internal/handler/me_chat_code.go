@@ -419,6 +419,9 @@ func (cc *codeChat) handle(t *claudeTranslator, ev map[string]any) (done, ok boo
 				out[k] = ev[k]
 			}
 		}
+		if n := intField(ev, "places"); n > 0 {
+			out["places"] = n
+		}
 		return true, t.send(out, cc.parents[str(ev, "tool_use_id")])
 	case "lumid_ask_done":
 		delete(cc.open, str(ev, "ask_id"))

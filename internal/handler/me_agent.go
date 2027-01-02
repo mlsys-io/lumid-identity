@@ -1382,6 +1382,8 @@ func MeAgentModels(c *gin.Context) {
 		// broken. Reported as a capability so the UI can warn rather than
 		// name-matching "claude-code" in the frontend.
 		AppTools bool `json:"app_tools"`
+		// Vision: can it see pictures in the chat? Only said where the chat can carry one (me_chat_code.go).
+		Vision *bool `json:"vision,omitempty"`
 	}
 	role := currentUserRole(c)
 	pa := poolAccessFor(c)
@@ -1403,9 +1405,18 @@ func MeAgentModels(c *gin.Context) {
 		if codeOnly {
 			name = strings.TrimSuffix(name, " (Code)") // every entry is Code now
 		}
-		out = append(out, item{ID: p.id, DisplayName: name, Default: p.id == def, AppTools: codeOnly || !isClaudeCodeProvider(p)})
+		it := item{ID: p.id, DisplayName: name, Default: p.id == def, AppTools: codeOnly || !isClaudeCodeProvider(p)}
+		if codeChatOn(role) {
+			v := codeVision(p)
+			it.Vision = &v
+		}
+		out = append(out, it)
 	}
-	c.JSON(http.StatusOK, gin.H{"models": out})
+	res := gin.H{"models": out}
+	if codeChatOn(role) {
+		res["claude_code_chat"] = true
+	}
+	c.JSON(http.StatusOK, res)
 }
 
 // providerSupportsVision returns true for providers that can read
@@ -2211,6 +2222,9 @@ type meAgentChatBody struct {
 	// (me_agent_stream_resume.go): a reload no longer kills it. Absent = the old
 	// request-bound behaviour.
 	StreamID string `json:"stream_id,omitempty"`
+	// Asks: this browser shows Claude's questions and can answer them (me_chat_code.go). Without it, or with
+	// CHAT_CLAUDE_CODE off, the turn runs as before and PermissionMode means only "plan".
+	Asks bool `json:"asks,omitempty"`
 	// Optional structured "what the user is looking at" payload from the
 	// Studio shell (ViewingContext in StudioContext.ts). Rendered into a
 	// per-request system block + tool grounding hints so "this run" /

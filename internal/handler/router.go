@@ -503,6 +503,9 @@ func Register(r *gin.Engine) {
 			me.POST("/agent/chat/prewarm", MeAgentChatPrewarm)
 			// "Continue in terminal": sandbox commits + pushes cc/<thread> (me_agent_chat_continue.go).
 			me.POST("/agent/chat/:thread/continue-in-terminal", MeAgentChatContinueInTerminal)
+			// The chat as Claude Code (me_chat_code.go). Here :thread is the turn's stream_id. Browser only.
+			me.POST("/agent/chat/:thread/answer", MeAgentChatAnswer)
+			me.POST("/agent/chat/:thread/steer", MeAgentChatSteer)
 			// Session transcript as .jsonl for `claude --resume` on the user's machine.
 			me.GET("/claude-sessions/:conv/export", MeClaudeSessionExport)
 			// Tool approval — unblocks a destructive tool pending user consent.

@@ -181,7 +181,7 @@ func MeChatGet(c *gin.Context) {
 		fail(c, http.StatusInternalServerError, 1500, "read: "+err.Error())
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": rec})
+	c.JSON(http.StatusOK, gin.H{"ret_code": 0, "message": "ok", "data": chatWithMode(c, userID, rec)})
 }
 
 // MeChatSave — POST /api/v1/me/chats — upsert.

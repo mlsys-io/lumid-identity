@@ -105,7 +105,7 @@ func MeAgentChatStream(c *gin.Context) {
 	tm.field("body_kb", c.Request.ContentLength/1024)
 	// Cap the body BEFORE decode — an unbounded JSON document is an OOM
 	// lever on the auth authority.
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, chatStreamMaxBodyBytes)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, chatBodyLimit(c))
 	var body meAgentChatBody
 	if err := c.ShouldBindJSON(&body); err != nil {
 		fail(c, http.StatusBadRequest, 1400, "invalid body: "+err.Error())
@@ -153,6 +153,11 @@ func MeAgentChatStream(c *gin.Context) {
 		}
 		tm.mark("sink")
 	}
+	cc, status, words := newCodeChat(c, userID, role, &body, sink) // nil: the turn runs as it always did (me_chat_code.go)
+	if words != "" {
+		failCannotAsk(c, status, words)
+		return
+	}
 	provider, providerNote, anyOpen := resolveProviderForCaller(body.Model, role, pa)
 	if !anyOpen {
 		fail(c, http.StatusForbidden, 1005, "no model is available to your Claude pool — ask an operator to enable on-prem for it")
@@ -164,8 +169,21 @@ func MeAgentChatStream(c *gin.Context) {
 		log.Printf("me_agent: provider downgrade: %s", providerNote)
 	}
 	tm.mark("resolve")
-	provider, autoRouted := autoRouteForCaller(userID, body.Messages, provider, role, pa, body.Context, body.Mode)
+	autoRouted := false
+	if cc == nil { // a chat as Claude Code keeps the model it was given
+		provider, autoRouted = autoRouteForCaller(userID, body.Messages, provider, role, pa, body.Context, body.Mode)
+	}
 	provider = codeOnlyProvider(provider, role, pa) // Studio chat is Claude Code only (me_agent_code_only.go)
+	if cc != nil && !isClaudeCodeProvider(provider) {
+		failCannotAsk(c, http.StatusConflict, cannotAskWords)
+		return
+	}
+	if cc != nil {
+		if words := cc.useModel(provider, body.Messages); words != "" {
+			fail(c, http.StatusBadRequest, 1400, words)
+			return
+		}
+	}
 	tm.mark("autoroute")
 	tm.field("provider", provider.id)
 	tm.field("auto_routed", autoRouted)
@@ -303,7 +321,11 @@ func MeAgentChatStream(c *gin.Context) {
 	// 30 min — deep agentic loops (50 iterations), long claude-code Opus
 	// runs, and pause-for-approval all need headroom; SSE keeps the
 	// connection alive with deltas.
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Minute)
+	longest := 30 * time.Minute
+	if cc != nil {
+		longest = codeChatLongest
+	}
+	ctx, cancel := context.WithTimeout(withCodeChat(c.Request.Context(), cc), longest)
 	defer cancel()
 
 	// Surface the routing decision immediately. When auto_routed=true,

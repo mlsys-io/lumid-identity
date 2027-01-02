@@ -487,7 +487,7 @@ func introspectNative(token string) *IntrospectResponse {
 	// Expand flowmesh:read/write shortcuts to the fine-grained vocab
 	// FlowMesh's plugin v0.2.0+ requires. See common/scopes.go.
 	scopes := common.ExpandFlowmeshScopes(strings.Fields(row.Scopes))
-	if u.Role == "admin" || u.Role == "super_admin" {
+	if (u.Role == "admin" || u.Role == "super_admin") && !isModelOnly(row.Scopes) {
 		scopes = ensureAdminFlowmeshScopes(scopes)
 	}
 	var exp int64

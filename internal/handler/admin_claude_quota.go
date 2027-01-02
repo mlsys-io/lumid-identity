@@ -2254,7 +2254,7 @@ func claudeUserUsageCompute() (gin.H, error) {
 		return nil, fmt.Errorf("query usage: %w", err)
 	}
 
-	// Also find users who hold a claude:proxy (or wildcard) PAT used recently
+	// Also find users who hold a claude:proxy, claude:model (or wildcard) PAT used recently
 	// — they show even if chargeUser failed (0/0 token rows).
 	var patHolders []struct {
 		UserSub    string
@@ -2270,10 +2270,8 @@ func claudeUserUsageCompute() (gin.H, error) {
 		WHERE  t.revoked_at IS NULL
 		  AND  t.last_used_at >= ?
 		  AND (t.scopes = '*'
-		       OR t.scopes = 'claude:proxy'
-		       OR t.scopes LIKE 'claude:proxy %'
-		       OR t.scopes LIKE '% claude:proxy'
-		       OR t.scopes LIKE '% claude:proxy %')
+		       OR CONCAT(' ', t.scopes, ' ') LIKE '% claude:proxy %'
+		       OR CONCAT(' ', t.scopes, ' ') LIKE '% claude:model %')
 		GROUP  BY t.user_id, u.email, u.role`,
 		now.Add(-7*24*time.Hour)).Scan(&patHolders)
 

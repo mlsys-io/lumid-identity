@@ -59,7 +59,7 @@ func TestCloudSessionLife(t *testing.T) {
 	if err := db.Where("user_id = ? AND source = ?", sub, cloudSessionSource).First(&row).Error; err != nil {
 		t.Fatal(err)
 	}
-	if left := time.Until(*row.ExpiresAt); row.Scopes != "claude:proxy" || row.Name != "Cloud session: fix login" ||
+	if left := time.Until(*row.ExpiresAt); row.Scopes != "claude:model" || row.Name != "Cloud session: fix login" ||
 		left > cloudSessionLife || left < cloudSessionLife-time.Minute {
 		t.Fatalf("token: %q %q %v", row.Scopes, row.Name, left)
 	}

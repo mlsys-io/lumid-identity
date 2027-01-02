@@ -168,7 +168,7 @@ func TestStandbyGoesOnByItself(t *testing.T) {
 	}
 	tok, next := got.m["token"].(string), got.m["code"].(string)
 	row, usable := lookupPAT(tok)
-	if !usable || row.Scopes != "claude:proxy" || row.UserID != w.sub || time.Until(*row.ExpiresAt) > cloudSessionLife {
+	if !usable || row.Scopes != "claude:model" || row.UserID != w.sub || time.Until(*row.ExpiresAt) > cloudSessionLife {
 		t.Fatalf("token: %+v", row)
 	}
 	if got := w.trade(w.code); got.code != 404 {

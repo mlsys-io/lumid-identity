@@ -653,6 +653,10 @@ var capabilityScopes = map[string]bool{
 	// Code requests through the pooled org accounts; it confers no platform
 	// access here.
 	"claude:proxy": true,
+	// The model and nothing else: claude-proxy takes it on the model path only, and
+	// lum.id itself not at all (isModelOnly). For a token that lies where any command
+	// can read it, such as a cloud session's sandbox.
+	scopeModelOnly: true,
 	// Claude Code integration (docs/architecture/CLAUDE-CODE.md section 9).
 	// `mcp` authorizes lum.id/mcp/ and claude-proxy's non-model routes
 	// (/xp /fm /ll /data); `xp:git` authorizes xp.io smart-HTTP git (private
@@ -806,6 +810,8 @@ type capabilityInfo struct {
 var capabilityCatalog = []capabilityInfo{
 	{"claude:proxy", "Claude proxy",
 		"Route Claude Code through the org account pool at lum.id/claude."},
+	{scopeModelOnly, "Claude model only",
+		"Use Claude at lum.id/claude and nothing else: no apps, data, jobs or Lumid tools."},
 	{"mcp", "Lumid MCP",
 		"Use lum.id/mcp/ (Studio and sandbox tools) and the non-model routes of the Claude proxy from Claude Code. No model access."},
 	{"xp:git", "xp.io git",

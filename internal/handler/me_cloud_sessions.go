@@ -60,7 +60,7 @@ const (
 var (
 	// The model routes only. Notes were saved before the conversation left, and
 	// code travels with the plugin, so nothing in the sandbox needs git or the tools.
-	cloudSessionScopes = []string{"claude:proxy"}
+	cloudSessionScopes = []string{scopeModelOnly}
 	cloudSandboxIDRe   = regexp.MustCompile(`^[a-z0-9]{8,64}$`)
 	// ended: Claude stopped there (it finished, failed, or its time ran out).
 	cloudStates = map[string]bool{"starting": true, "busy": true, "waiting": true, "idle": true, "ended": true}
